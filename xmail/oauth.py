@@ -48,15 +48,16 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "userinfo_url": "https://graph.microsoft.com/oidc/userinfo",
         "scope": "offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
         # 授权页一次收集两个资源的同意；令牌按资源分别获取（Microsoft 不允许单个令牌跨资源）
-        "authorize_scope": "offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send https://graph.microsoft.com/Mail.Send",
-        "graph_scope": "https://graph.microsoft.com/Mail.Send offline_access",
+        # 发信先建草稿再发送：建草稿需要 Mail.ReadWrite，发送需要 Mail.Send（sendMail 动作不返回邮件 ID，且不允许自定义 Message-ID）
+        "authorize_scope": "offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Mail.ReadWrite",
+        "graph_scope": "https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/Mail.ReadWrite offline_access",
         "imap_host": "outlook.office365.com",
         "imap_port": "993",
         "imap_security": "ssl",
         "smtp_host": "smtp.office365.com",
         "smtp_port": "587",
         "smtp_security": "starttls",
-        "help": "在 Azure Portal 注册应用（Web 平台，账户类型需支持个人 Microsoft 账户），授予 Microsoft Graph 委托权限 offline_access、openid、email、profile、Mail.Send 以及 Office 365 Exchange Online 的 IMAP.AccessAsUser.All、SMTP.Send，并创建客户端密码。",
+        "help": "在 Azure Portal 注册应用（Web 平台，账户类型需支持个人 Microsoft 账户），授予 Microsoft Graph 委托权限 offline_access、openid、email、profile、Mail.Send、Mail.ReadWrite 以及 Office 365 Exchange Online 的 IMAP.AccessAsUser.All、SMTP.Send，并创建客户端密码。",
     },
 }
 

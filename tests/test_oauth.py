@@ -88,6 +88,7 @@ def test_build_auth_url(service):
     assert ms.netloc == "login.microsoftonline.com"
     assert "offline_access" in mq["scope"][0] and "IMAP.AccessAsUser.All" in mq["scope"][0] and "SMTP.Send" in mq["scope"][0]
     assert "profile" in mq["scope"][0] and "https://graph.microsoft.com/Mail.Send" in mq["scope"][0]
+    assert "https://graph.microsoft.com/Mail.ReadWrite" in mq["scope"][0]
     assert "graph.microsoft.com" not in oauth_module.PROVIDERS["microsoft"]["scope"]  # 换取令牌时只能单一资源
     assert "access_type" not in mq and "login_hint" not in mq
 
