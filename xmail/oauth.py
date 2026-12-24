@@ -335,20 +335,30 @@ def _graph_request(method: str, url: str, access_token: str, payload: dict[str, 
     headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json", "User-Agent": "x-mail/1.0"}
     if body is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
+    raw = ""
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            err = json.loads(raw).get("error") or {}
-            desc = err.get("message") or raw
-        except Exception:  # noqa: BLE001
-            desc = raw
-        raise GraphError(f"Microsoft Graph 返回错误（{exc.code}）：{str(desc)[:240]}", exc.code) from exc
-    except Exception as exc:  # noqa: BLE001
-        raise GraphError(f"无法连接 Microsoft Graph 服务：{exc}") from exc
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            last_exc = None
+            break
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            last_exc = None
+            try:
+                err = json.loads(raw).get("error") or {}
+                desc = err.get("message") or raw
+            except Exception:  # noqa: BLE001
+                desc = raw
+            raise GraphError(f"Microsoft Graph 返回错误（{exc.code}）：{str(desc)[:240]}", exc.code) from exc
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+    if last_exc is not None:
+        raise GraphError(f"无法连接 Microsoft Graph 服务：{last_exc}") from last_exc
     if not raw.strip():
         return {}
     try:

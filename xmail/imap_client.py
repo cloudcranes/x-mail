@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import imaplib
 import re
+import select
 import socket
 import ssl
+import threading
+import time
 from typing import Any
 
 from .imap_utf7 import decode_mutf7, encode_mutf7
@@ -239,6 +242,60 @@ def select_folder(imap: imaplib.IMAP4, name: str, readonly: bool = False) -> int
     except Exception:  # noqa: BLE001
         uidvalidity = 0
     return uidvalidity
+
+
+def idle_wait(imap: imaplib.IMAP4, stop: threading.Event | None = None, max_wait: int = 1680, poll: float = 0.5) -> bool:
+    """在已选中的邮箱上进入 IMAP IDLE，等待新邮件推送；返回是否收到 EXISTS/RECENT。
+
+    直接读原始 socket（不经过 imaplib 的缓冲读取器），停止时向服务器发送 DONE，连接由调用方注销。
+    """
+    sock = imap.socket()
+    tag = imap._new_tag()
+    imap.send(tag + b" IDLE\r\n")
+    deadline = time.monotonic() + max_wait
+    buf = b""
+    started = False
+    try:
+        while time.monotonic() < deadline:
+            if stop is not None and stop.is_set():
+                return False
+            pending = getattr(sock, "pending", None)
+            if not (pending and pending()):
+                try:
+                    readable, _, _ = select.select([sock], [], [], poll)
+                except (OSError, ValueError) as exc:
+                    raise MailError(f"IMAP IDLE 连接异常：{exc}") from exc
+                if not readable:
+                    continue
+            try:
+                chunk = sock.recv(4096)
+            except (BlockingIOError, socket.timeout):
+                continue
+            except OSError as exc:
+                raise MailError(f"IMAP IDLE 连接异常：{exc}") from exc
+            if not chunk:
+                raise MailError("IMAP IDLE 连接已断开")
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                line = line.strip()
+                upper = line.upper()
+                if line.startswith(b"+"):
+                    started = True
+                    continue
+                if b" BYE" in upper:
+                    raise MailError("IMAP IDLE 连接已被服务器关闭")
+                if line.startswith(tag):
+                    detail = line[len(tag):].decode("utf-8", "replace").strip()
+                    raise MailError(f"IMAP IDLE 被拒绝：{detail[:120]}")
+                if started and (b" EXISTS" in upper or b" RECENT" in upper):
+                    return True
+        return False
+    finally:
+        try:
+            imap.send(b"DONE\r\n")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _parse_uids(data: Any) -> list[int]:

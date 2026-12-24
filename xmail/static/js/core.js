@@ -431,6 +431,15 @@
     S.overviewSig = overviewSig(S.overview);
     if (XM.onAppReady) await XM.onAppReady();
     handleOAuthReturn();
+    if (!S.visibilityBound) {
+      S.visibilityBound = true;
+      document.addEventListener('visibilitychange', async () => {
+        if (document.hidden || !S.auth || !S.auth.authenticated) return;
+        try { await pollOverview(); } catch (e) { /* ignore */ }
+        const busy = S.overview && S.overview.sync && S.overview.sync.syncing && S.overview.sync.syncing.length;
+        schedulePoll(busy ? 1500 : 15000);
+      });
+    }
     schedulePoll(8000);
   }
   XM.enterApp = enterApp;

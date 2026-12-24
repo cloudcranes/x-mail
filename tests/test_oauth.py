@@ -403,3 +403,36 @@ def test_graph_send_mail(monkeypatch):
     with pytest.raises(oauth_module.GraphError) as ei:
         oauth_module.graph_send_mail("bad", {"subject": "x"})
     assert ei.value.status == 401 and "Access token has expired" in str(ei.value)
+
+
+def test_graph_request_retries_network_error(monkeypatch):
+    monkeypatch.setattr(oauth_module.time, "sleep", lambda _s: None)
+    state = {"n": 0}
+
+    class FakeResp:
+        def read(self) -> bytes:
+            return b'{"id":"ok"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def flaky(req, timeout=30):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise urllib.error.URLError("ssl eof")
+        return FakeResp()
+
+    monkeypatch.setattr(oauth_module.urllib.request, "urlopen", flaky)
+    assert oauth_module._graph_request("GET", "https://graph.microsoft.com/v1.0/me", "tok") == {"id": "ok"}
+    assert state["n"] == 2
+
+    def always_fail(req, timeout=30):
+        raise urllib.error.URLError("ssl eof")
+
+    monkeypatch.setattr(oauth_module.urllib.request, "urlopen", always_fail)
+    with pytest.raises(oauth_module.GraphError) as ei:
+        oauth_module._graph_request("GET", "https://graph.microsoft.com/v1.0/me", "tok")
+    assert ei.value.status == 0 and "无法连接" in str(ei.value)

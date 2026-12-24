@@ -1,12 +1,16 @@
 """IMAP 同步与远端操作测试（基于本机假 IMAP 服务器）。"""
 from __future__ import annotations
 
+import socket
+import threading
 import time
 
 import pytest
 
 from fakes import FakeIMAPServer, FakeSMTPServer
 from helpers import add_account, make_raw
+from xmail import imap_client
+from xmail.imap_client import MailError
 
 
 @pytest.fixture
@@ -259,3 +263,153 @@ def test_service_test_account_with_fake_servers(service, fake_imap):
             service.test_account({**base, "secret": ""})
         with pytest.raises(Exception):
             service.test_account({**base, "imap_port": 70000})
+
+
+def test_idle_wait_returns_on_push_and_stop():
+    client_sock, server_sock = socket.socketpair()
+    sent = []
+
+    class FakeImap:
+        def socket(self):
+            return client_sock
+
+        def _new_tag(self):
+            return b"T1"
+
+        def send(self, data):
+            sent.append(data)
+            if b"IDLE" in data:
+                server_sock.sendall(b"+ idling\r\n")
+
+    def push_later():
+        time.sleep(0.05)
+        server_sock.sendall(b"* 42 EXISTS\r\n")
+
+    threading.Thread(target=push_later, daemon=True).start()
+    try:
+        assert imap_client.idle_wait(FakeImap(), None, max_wait=2, poll=0.05) is True
+        assert sent[0] == b"T1 IDLE\r\n"
+        assert any(b"DONE" in s for s in sent)
+    finally:
+        client_sock.close()
+        server_sock.close()
+
+    client_sock, server_sock = socket.socketpair()
+    sent = []
+
+    class FakeImap2(FakeImap):
+        def socket(self):
+            return client_sock
+
+        def send(self, data):
+            sent.append(data)
+            if b"IDLE" in data:
+                server_sock.sendall(b"+ idling\r\n")
+
+    stop = threading.Event()
+    threading.Timer(0.05, stop.set).start()
+    try:
+        assert imap_client.idle_wait(FakeImap2(), stop, max_wait=5, poll=0.02) is False
+        assert any(b"DONE" in s for s in sent)
+    finally:
+        client_sock.close()
+        server_sock.close()
+
+    client_sock, server_sock = socket.socketpair()
+
+    class FakeImap3(FakeImap):
+        def socket(self):
+            return client_sock
+
+        def send(self, data):
+            sent.append(data)
+            if b"IDLE" in data:
+                server_sock.sendall(b"T1 BAD IDLE not supported\r\n")
+
+    try:
+        with pytest.raises(MailError) as ei:
+            imap_client.idle_wait(FakeImap3(), None, max_wait=2, poll=0.05)
+        assert "IDLE" in str(ei.value)
+    finally:
+        client_sock.close()
+        server_sock.close()
+
+
+def test_idle_watcher_triggers_sync_on_push(service, fake_imap, monkeypatch):
+    acc = _account(service, fake_imap)
+    events = []
+    calls = {"idle": 0}
+
+    class FakeIdleImap:
+        capabilities = ("IMAP4REV1", "IDLE")
+
+        def logout(self):
+            events.append("logout")
+
+    monkeypatch.setattr(service.sync, "_connect", lambda account: FakeIdleImap())
+    monkeypatch.setattr(imap_client, "select_folder", lambda imap, name, readonly=False: events.append(("select", name, readonly)) or 1)
+
+    stop_ev = threading.Event()
+
+    def fake_idle(imap, stop=None, max_wait=0):
+        calls["idle"] += 1
+        if calls["idle"] == 1:
+            return True
+        stop_ev.set()
+        return False
+
+    monkeypatch.setattr(imap_client, "idle_wait", fake_idle)
+    monkeypatch.setattr(service.sync, "request_sync", lambda aid: events.append(("sync", aid)) or [aid])
+    service.sync._idle_account(int(acc["id"]), stop_ev)
+    assert ("select", "INBOX", True) in events
+    assert ("sync", int(acc["id"])) in events
+    assert calls["idle"] == 2
+
+
+def test_idle_watcher_skips_when_not_supported(service, fake_imap, monkeypatch):
+    acc = _account(service, fake_imap)
+
+    class NoIdleImap:
+        capabilities = ("IMAP4REV1",)
+
+        def logout(self):
+            pass
+
+    monkeypatch.setattr(service.sync, "_connect", lambda account: NoIdleImap())
+    service.sync._idle_account(int(acc["id"]), threading.Event())
+    assert int(acc["id"]) in service.sync._idle_skip
+
+
+def test_request_sync_pending_while_already_syncing(service, fake_imap):
+    acc = _account(service, fake_imap)
+    aid = int(acc["id"])
+    with service.sync._lock:
+        service.sync._syncing.add(aid)
+    try:
+        assert service.sync.request_sync(aid) == []
+        assert aid in service.sync._pending
+    finally:
+        with service.sync._lock:
+            service.sync._syncing.discard(aid)
+            service.sync._pending.discard(aid)
+
+
+def test_sync_account_runs_pending_followup(service, fake_imap, monkeypatch):
+    acc = _account(service, fake_imap)
+    calls = []
+    orig = service.sync.sync_account
+
+    def counting(account_id, force=False):
+        calls.append(account_id)
+        return orig(account_id, force)
+
+    monkeypatch.setattr(service.sync, "sync_account", counting)
+    with service.sync._lock:
+        service.sync._pending.add(int(acc["id"]))
+    counting(int(acc["id"]))
+    deadline = time.time() + 3
+    while time.time() < deadline and len(calls) < 2:
+        time.sleep(0.02)
+    assert len(calls) >= 2
+    while time.time() < deadline and service.sync.is_syncing(int(acc["id"])):
+        time.sleep(0.02)

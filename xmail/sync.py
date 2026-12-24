@@ -26,9 +26,15 @@ class SyncManager:
         self.config = config
         self._lock = threading.Lock()
         self._syncing: set[int] = set()
+        self._pending: set[int] = set()
         self._errors: dict[int, str] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._idle_thread: threading.Thread | None = None
+        self._idle_lock = threading.Lock()
+        self._idle_stops: dict[int, threading.Event] = {}
+        self._idle_threads: dict[int, threading.Thread] = {}
+        self._idle_skip: set[int] = set()
 
     # ---------- 后台调度 ----------
     def start(self) -> None:
@@ -37,9 +43,15 @@ class SyncManager:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="xmail-sync", daemon=True)
         self._thread.start()
+        if self.config.idle_enabled and not (self._idle_thread and self._idle_thread.is_alive()):
+            self._idle_thread = threading.Thread(target=self._idle_loop, name="xmail-idle-supervisor", daemon=True)
+            self._idle_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        with self._idle_lock:
+            for ev in self._idle_stops.values():
+                ev.set()
 
     def _loop(self) -> None:
         if self._stop.wait(1.5):
@@ -80,11 +92,19 @@ class SyncManager:
         for aid in targets:
             with self._lock:
                 if aid in self._syncing:
+                    # 当前同步结束后自动再同步一次，避免推送触发恰好撞上进行中的同步而丢失
+                    self._pending.add(aid)
                     continue
-            t = threading.Thread(target=self.sync_account, args=(aid,), name=f"xmail-sync-{aid}", daemon=True)
+            t = threading.Thread(target=self._request_sync_worker, args=(aid,), name=f"xmail-sync-{aid}", daemon=True)
             t.start()
             started.append(aid)
         return started
+
+    def _request_sync_worker(self, account_id: int) -> None:
+        res = self.sync_account(account_id)
+        if res.get("skipped") and res.get("reason") == "正在同步":
+            with self._lock:
+                self._pending.add(int(account_id))
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -93,6 +113,71 @@ class SyncManager:
     def is_syncing(self, account_id: int) -> bool:
         with self._lock:
             return int(account_id) in self._syncing
+
+    # ---------- IMAP IDLE 推送 ----------
+    def _idle_loop(self) -> None:
+        """守护线程：为每个启用的账户维持一个 IDLE 监听连接，新邮件到达时立即触发同步。"""
+        while not self._stop.is_set():
+            try:
+                rows = self.db.query("SELECT id FROM accounts WHERE enabled=1 AND provider<>'demo' ORDER BY id")
+                with self._idle_lock:
+                    wanted = {int(r["id"]) for r in rows} - self._idle_skip
+                    alive = {aid for aid, t in self._idle_threads.items() if t.is_alive()}
+                    for aid in list(self._idle_threads):
+                        if aid not in alive:
+                            self._idle_threads.pop(aid, None)
+                            self._idle_stops.pop(aid, None)
+                    for aid in wanted - alive:
+                        ev = threading.Event()
+                        t = threading.Thread(target=self._idle_account, args=(aid, ev), name=f"xmail-idle-{aid}", daemon=True)
+                        self._idle_stops[aid] = ev
+                        self._idle_threads[aid] = t
+                        t.start()
+                    for aid in alive - wanted:
+                        ev = self._idle_stops.get(aid)
+                        if ev:
+                            ev.set()
+            except Exception:  # noqa: BLE001
+                log.exception("idle supervisor failed")
+            self._stop.wait(10)
+
+    def _idle_account(self, account_id: int, stop_ev: threading.Event) -> None:
+        backoff = 5
+        while not self._stop.is_set() and not stop_ev.is_set():
+            imap = None
+            pushed = False
+            try:
+                account = self.db.query_one("SELECT * FROM accounts WHERE id=?", (account_id,))
+                if account is None or not account["enabled"] or account["provider"] == "demo":
+                    return
+                imap = self._connect(account)
+                if "IDLE" not in (getattr(imap, "capabilities", ()) or ()):
+                    log.info("account %s IMAP server does not support IDLE; using polling only", account_id)
+                    with self._idle_lock:
+                        self._idle_skip.add(account_id)
+                    return
+                imap_client.select_folder(imap, "INBOX", readonly=True)
+                pushed = imap_client.idle_wait(imap, stop_ev)
+                backoff = 5
+            except Exception as exc:  # noqa: BLE001
+                if self._stop.is_set() or stop_ev.is_set():
+                    break
+                log.warning("idle watcher account %s: %s", account_id, exc)
+                if stop_ev.wait(backoff):
+                    break
+                backoff = min(backoff * 2, 60)
+                continue
+            finally:
+                if imap is not None:
+                    try:
+                        imap.logout()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if pushed and not self._stop.is_set() and not stop_ev.is_set():
+                try:
+                    self.request_sync(account_id)
+                except Exception:  # noqa: BLE001
+                    log.warning("idle trigger sync failed for account %s", account_id, exc_info=True)
 
     # ---------- 同步单个账户 ----------
     def _auth_for(self, account: Any, force_refresh: bool = False) -> tuple[str, str]:
@@ -177,8 +262,17 @@ class SyncManager:
                     imap.logout()
                 except Exception:  # noqa: BLE001
                     pass
+            again = False
             with self._lock:
                 self._syncing.discard(account_id)
+                if account_id in self._pending:
+                    self._pending.discard(account_id)
+                    again = True
+            if again and not self._stop.is_set():
+                try:
+                    self.request_sync(account_id)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _sync_folder(self, imap: Any, account_id: int, folder: str, initial_limit: int, category_override: str | None) -> int:
         uidvalidity = imap_client.select_folder(imap, folder, readonly=False)

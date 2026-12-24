@@ -50,6 +50,7 @@ python app.py
 | `XMAIL_MASTER_KEY` | 空 | 32 字节密钥的 urlsafe base64；留空则自动生成 `data/master.key` |
 | `XMAIL_PUBLIC_URL` | 空 | 对外基地址，用于生成 OAuth 回调地址（反向代理后必填） |
 | `XMAIL_SYNC_INTERVAL` | `300` | 后台同步间隔（秒，最小 30） |
+| `XMAIL_IDLE` | `1` | 用 IMAP IDLE 实时监听新邮件，到达后立即同步；服务器不支持时自动退回定时同步 |
 | `XMAIL_INITIAL_SYNC` | `80` | 首次同步每个文件夹拉取的最新邮件数（10–500） |
 | `XMAIL_SYNC_ON_START` | `1` | 启动后是否立即同步一次 |
 | `XMAIL_GOOGLE_CLIENT_ID` / `XMAIL_GOOGLE_CLIENT_SECRET` | 空 | Google OAuth 应用凭据（也可在页面设置中填写） |

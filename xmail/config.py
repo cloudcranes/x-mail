@@ -59,6 +59,7 @@ class Config:
     initial_sync: int = 80
     demo: bool = False
     sync_on_start: bool = True
+    idle_enabled: bool = True
     google_client_id: str = ""
     google_client_secret: str = ""
     microsoft_client_id: str = ""
@@ -88,6 +89,7 @@ class Config:
             sync_interval=max(30, _int_env("XMAIL_SYNC_INTERVAL", 300)),
             initial_sync=max(10, min(500, _int_env("XMAIL_INITIAL_SYNC", 80))),
             sync_on_start=_bool_env("XMAIL_SYNC_ON_START", True),
+            idle_enabled=_bool_env("XMAIL_IDLE", True),
             google_client_id=os.environ.get("XMAIL_GOOGLE_CLIENT_ID", "").strip(),
             google_client_secret=os.environ.get("XMAIL_GOOGLE_CLIENT_SECRET", "").strip(),
             microsoft_client_id=os.environ.get("XMAIL_MICROSOFT_CLIENT_ID", "").strip(),
