@@ -5,7 +5,7 @@ import smtplib
 import ssl
 from typing import Any
 
-from .imap_client import MailError, describe_error, xoauth2_b64
+from .imap_client import MailError, describe_error, xoauth2_sasl
 
 
 def connect(
@@ -39,7 +39,7 @@ def connect(
         if auth_type == "oauth2":
             if not oauth_token:
                 raise MailError("OAuth 访问令牌为空")
-            auth_str = xoauth2_b64(username, oauth_token)
+            auth_str = xoauth2_sasl(username, oauth_token)
             smtp.auth("XOAUTH2", lambda *args: auth_str)
         else:
             if not secret:

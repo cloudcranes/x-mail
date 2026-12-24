@@ -1,7 +1,6 @@
 """IMAP 连接、文件夹发现、拉取与操作。"""
 from __future__ import annotations
 
-import base64
 import imaplib
 import re
 import socket
@@ -17,9 +16,22 @@ class MailError(Exception):
     """面向用户的可读错误。"""
 
 
-def xoauth2_b64(user: str, access_token: str) -> str:
-    raw = f"user={user}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
-    return base64.b64encode(raw).decode("ascii")
+def xoauth2_sasl(user: str, access_token: str) -> str:
+    """XOAUTH2 初始响应原文（imaplib/smtplib 的 authenticate/auth 会自行做 base64）。"""
+    return f"user={user}\x01auth=Bearer {access_token}\x01\x01"
+
+
+def _sasl_once(value: str):
+    """IMAP SASL 应答：首次返回初始响应；服务端再发挑战（通常是报错详情）时回 None 中止。"""
+    state = {"sent": False}
+
+    def respond(_challenge: Any = None) -> str | None:
+        if state["sent"]:
+            return None
+        state["sent"] = True
+        return value
+
+    return respond
 
 
 def quote_mailbox(name: str) -> str:
@@ -92,16 +104,14 @@ def connect(
         if auth_type == "oauth2":
             if not oauth_token:
                 raise MailError("OAuth 访问令牌为空")
-            auth_str = xoauth2_b64(username, oauth_token)
-            imap.authenticate("XOAUTH2", lambda _challenge=None: auth_str)
+            imap.authenticate("XOAUTH2", _sasl_once(xoauth2_sasl(username, oauth_token)))
         else:
             if not secret:
                 raise MailError("邮箱授权码/密码为空")
             try:
                 imap.login(username, secret)
             except UnicodeEncodeError:
-                auth_str = base64.b64encode(f"\x00{username}\x00{secret}".encode("utf-8")).decode("ascii")
-                imap.authenticate("PLAIN", lambda _challenge=None: auth_str)
+                imap.authenticate("PLAIN", _sasl_once(f"\x00{username}\x00{secret}"))
     except MailError:
         try:
             imap.logout()

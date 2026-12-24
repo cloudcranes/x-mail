@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import imaplib
 import json
 import time
 
@@ -10,6 +11,18 @@ import pytest
 from helpers import add_account, make_raw
 from xmail import classifier, crypto, imap_utf7, parser, store
 from xmail.config import Config
+
+
+def test_xoauth2_sasl_encoded_once_by_imaplib():
+    from xmail.imap_client import _sasl_once, xoauth2_sasl
+
+    raw = xoauth2_sasl("user@gmail.com", "tok-123")
+    assert raw == "user=user@gmail.com\x01auth=Bearer tok-123\x01\x01"
+    auth = imaplib._Authenticator(_sasl_once(raw))
+    sent = auth.process(b"")
+    assert base64.b64decode(sent).decode("utf-8") == raw
+    # 服务端再次发挑战（通常是错误详情）时以 * 中止
+    assert auth.process(base64.b64encode(b'{"status":"400"}')) == b"*"
 
 
 # ---------------- crypto ----------------
