@@ -113,7 +113,7 @@ docker compose up -d
 
 - **凭据加密**：邮箱授权码/密码、OAuth 刷新令牌、OAuth 客户端密钥均以 AES-256-GCM 加密后存入 SQLite；主密钥位于 `data/master.key`（或 `XMAIL_MASTER_KEY`），请妥善备份并限制数据目录访问权限。
 - **访问控制**：监听非回环地址时必须设置 `XMAIL_PASSWORD`，否则拒绝启动；会话 Cookie 为 HttpOnly、SameSite=Lax，经 HTTPS 反向代理（`X-Forwarded-Proto: https`）时自动加 `Secure`；同一 IP 连续 8 次密码错误后限制 5 分钟。
-- **CSRF**：所有写操作校验 `Origin` 与 `Sec-Fetch-Site`。
+- **CSRF**：所有写操作校验 `Origin` 与 `Sec-Fetch-Site`；`Origin` 需匹配请求 `Host` 或已配置的对外地址（`XMAIL_PUBLIC_URL` / 设置中的回调基地址），以便 CDN 回源改写 `Host` 时仍可正常登录。
 - **邮件内容隔离**：邮件 HTML 经白名单清洗（移除脚本、事件属性、iframe、表单、危险 URL 与 CSS），在 `sandbox` iframe 的 `srcdoc` 中渲染并附带严格 CSP；远程图片默认替换为占位图，点击「显示图片」后才加载。
 - **上传与路径**：附件上传限制单个 20 MB、总计 25 MB、最多 20 个，24 小时后自动清理；静态文件与原始邮件路径均做目录穿越校验。
 - **部署建议**：对外提供服务时请置于 HTTPS 反向代理之后，设置强 `XMAIL_PASSWORD` 与 `XMAIL_PUBLIC_URL`，并确保代理转发 `Host` 与 `X-Forwarded-Proto`。本应用为单用户设计，请勿作为多租户服务公开给不可信用户。

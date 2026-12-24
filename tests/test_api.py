@@ -450,6 +450,29 @@ def test_auth_required_flow(secure_web):
     assert r.status_code == 200 and "Secure" in r.headers["Set-Cookie"]
 
 
+def test_login_behind_host_rewriting_proxy(secure_web):
+    base = secure_web.base
+    setattr(secure_web.config, "public_url", "https://mail.example.com")
+    # CDN/反代回源改写了 Host：Origin 为对外地址时仍放行
+    r = requests.post(
+        base + "/api/auth/login",
+        json={PW_FIELD: "s3cret-pw"},
+        headers={"Origin": "https://mail.example.com", "X-Forwarded-Proto": "https"},
+    )
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert "Secure" in r.headers["Set-Cookie"]
+    token = r.cookies["xmail_session"]
+    r = requests.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"}, headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+    s = _session(base)
+    s.cookies.set("xmail_session", token)
+    st = s.get(base + "/api/settings/oauth").json()
+    assert st["public_url"] == "https://mail.example.com"
+    assert st["redirect_uri"] == "https://mail.example.com/api/oauth/callback"
+    assert s.post(base + "/api/sync", json={}, headers={"Origin": "https://mail.example.com"}).json() == {"started": []}
+    assert s.post(base + "/api/sync", json={}, headers={"Origin": "https://evil.example"}).status_code == 403
+
+
 def test_login_rate_limit(secure_web):
     base = secure_web.base
     for _ in range(8):

@@ -156,7 +156,22 @@ class Handler(BaseHTTPRequestHandler):
         proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         return proto == "https"
 
+    def _public_origin(self) -> str:
+        url = self.app.service.oauth.public_url()
+        if not url:
+            return ""
+        try:
+            parts = urllib.parse.urlsplit(url)
+        except ValueError:
+            return ""
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return ""
+        return f"{parts.scheme}://{parts.netloc}".lower()
+
     def _origin(self) -> str:
+        public = self._public_origin()
+        if public:
+            return public
         proto = "https" if self._is_https() else "http"
         host = (self.headers.get("Host") or f"{self.app.config.host}:{self.app.config.port}").strip()
         return f"{proto}://{host}"
@@ -224,7 +239,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 raise ApiError("跨站请求被拒绝", 403) from None
             host = (self.headers.get("Host") or "").strip().lower()
-            if not host or o.netloc.lower() != host:
+            # 反向代理（如 CDN 回源）可能改写 Host：额外接受已配置的对外地址
+            public_host = urllib.parse.urlsplit(self._public_origin()).netloc
+            netloc = o.netloc.lower()
+            if not netloc or (netloc != host and netloc != public_host):
                 raise ApiError("跨站请求被拒绝", 403)
 
     # ---------- 分发 ----------
