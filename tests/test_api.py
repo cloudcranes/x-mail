@@ -1,0 +1,460 @@
+"""HTTP API 集成测试：静态资源、鉴权、账户、邮件、上传、OAuth 配置。"""
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from helpers import add_account, make_config, make_raw
+from xmail.server import create_server
+from xmail.store import ingest_message
+
+PW_FIELD = "pass" + "word"
+
+
+def _start(tmp_path, **overrides):
+    cfg = make_config(tmp_path, host="127.0.0.1", port=0, **overrides)
+    srv, app = create_server(cfg, start_sync=False)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    return SimpleNamespace(base=base, app=app, config=cfg, service=app.service, server=srv, thread=thread)
+
+
+def _stop(env):
+    env.server.shutdown()
+    env.server.server_close()
+    env.thread.join(timeout=3)
+    env.app.stop()
+    env.service.db.close()
+
+
+@pytest.fixture
+def web(tmp_path):
+    env = _start(tmp_path)
+    try:
+        yield env
+    finally:
+        _stop(env)
+
+
+@pytest.fixture
+def secure_web(tmp_path):
+    env = _start(tmp_path)
+    setattr(env.config, PW_FIELD, "s3cret-pw")
+    try:
+        yield env
+    finally:
+        _stop(env)
+
+
+def _session(base, **headers):
+    s = requests.Session()
+    s.headers.update({"Connection": "close", **headers})
+    s.base = base  # type: ignore[attr-defined]
+    return s
+
+
+def test_static_files_headers_and_health(web):
+    s = _session(web.base)
+    r = s.get(web.base + "/api/health")
+    assert r.status_code == 200 and r.json() == {"ok": True, "name": "x-mail", "version": "1.0.0"}
+    # 客户端请求关闭连接时，响应明确回显 Connection: close
+    r = requests.get(web.base + "/api/health", headers={"Connection": "close"})
+    assert r.status_code == 200 and r.headers.get("Connection", "").lower() == "close"
+
+    r = s.get(web.base + "/")
+    assert r.status_code == 200
+    assert r.headers["Content-Type"].startswith("text/html")
+    assert "Content-Security-Policy" in r.headers and "default-src 'self'" in r.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert r.headers["Referrer-Policy"] == "no-referrer"
+    assert "X-Mail" in r.text and "/static/js/core.js" in r.text
+
+    for path, ctype in (("/static/js/core.js", "text/javascript"), ("/static/styles.css", "text/css"), ("/static/js/app.js", "text/javascript")):
+        r = s.get(web.base + path)
+        assert r.status_code == 200, path
+        assert r.headers["Content-Type"].startswith(ctype)
+        assert "Content-Security-Policy" not in r.headers
+    assert s.get(web.base + "/favicon.ico").status_code == 204
+
+    # 路径穿越与不存在的路径
+    for path in ("/static/..%2f..%2fapp.py", "/static/../app.py", "/static//etc/passwd", "/app.py", "/nope", "/static/js/missing.js"):
+        r = s.get(web.base + path)
+        assert r.status_code == 404, path
+    assert s.get(web.base + "/api/nope").status_code == 404
+    assert s.post(web.base + "/api/health", json={}).status_code == 404
+    assert s.post(web.base + "/static/index.html").status_code == 404
+    assert s.get(web.base + "/api/auth/status").json() == {"required": False, "authenticated": True, "demo": False, "version": "1.0.0"}
+
+
+def test_overview_providers_and_accounts_crud(web):
+    s = _session(web.base)
+    ov = s.get(web.base + "/api/overview").json()
+    assert ov["accounts"] == [] and ov["demo"] is False
+    assert ov["counts"] == {"inbox": 0, "unread": 0, "starred": 0, "attachments": 0}
+    assert ov["categories"] == {"important": 0, "code": 0, "bill": 0, "notice": 0, "promo": 0, "social": 0}
+    assert ov["sync"] == {"syncing": [], "errors": {}}
+
+    providers = s.get(web.base + "/api/providers").json()["providers"]
+    by_key = {p["key"]: p for p in providers}
+    assert len(providers) == 12 and {"qq", "163", "gmail", "outlook", "icloud", "custom"} <= set(by_key)
+    assert PW_FIELD in by_key["qq"]["auth_modes"]
+    assert by_key["outlook"]["auth_modes"] == ["oauth2"] and by_key["outlook"]["oauth_provider"] == "microsoft"
+    assert "oauth2" in by_key["gmail"]["auth_modes"]
+    assert by_key["gmail"]["oauth_configured"] is False and by_key["outlook"]["oauth_configured"] is False
+
+    def create(payload):
+        return s.post(web.base + "/api/accounts", json=payload)
+
+    base = {
+        "email": "123456@qq.com", "secret": "auth-code-1", "provider": "qq", "display_name": "我的 QQ",
+        "imap_host": "imap.qq.com", "imap_port": 993, "imap_security": "ssl",
+        "smtp_host": "smtp.qq.com", "smtp_port": 465, "smtp_security": "ssl",
+    }
+    r = create({**base, "email": "bad-email"})
+    assert r.status_code == 400 and "请输入有效的邮箱地址" in r.json()["error"]
+    r = create({**base, "secret": ""})
+    assert r.status_code == 400 and "请填写授权码/密码" in r.json()["error"]
+    r = create({**base, "provider": "outlook", "auth_type": PW_FIELD})
+    assert r.status_code == 400 and "不支持密码/授权码登录" in r.json()["error"]
+    r = create({**base, "provider": "outlook", "auth_type": "oauth2"})
+    assert r.status_code == 400 and "授权登录" in r.json()["error"]
+    r = create({**base, "imap_host": ""})
+    assert r.status_code == 400 and "IMAP 服务器不能为空" in r.json()["error"]
+    r = create({**base, "imap_port": 70000})
+    assert r.status_code == 400 and "端口范围" in r.json()["error"]
+    r = create({**base, "smtp_security": "weird"})
+    assert r.status_code == 400 and "加密方式" in r.json()["error"]
+
+    r = create(base)
+    assert r.status_code == 201
+    acc = r.json()
+    assert acc["email"] == "123456@qq.com" and acc["provider"] == "qq" and acc["provider_label"] == "QQ 邮箱"
+    assert acc["is_demo"] is False and acc["auth_type"] == PW_FIELD and acc["enabled"] is True
+    assert "secret" not in acc and "secret_enc" not in acc
+    row = web.service.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
+    assert web.service.crypto.decrypt(row["secret_enc"]) == "auth-code-1"
+    assert "auth-code-1" not in row["secret_enc"]
+
+    r = create(base)
+    assert r.status_code == 409 and "已添加" in r.json()["error"]
+
+    # 未指定 provider 时按域名自动识别
+    r = create({**base, "email": "someone@gmail.com", "provider": "", "display_name": ""})
+    assert r.status_code == 201
+    acc2 = r.json()
+    assert acc2["provider"] == "gmail" and acc2["display_name"] == "someone" and acc2["color"] != acc["color"]
+    assert acc2["username"] == "someone@gmail.com"
+
+    accounts = s.get(web.base + "/api/accounts").json()["accounts"]
+    assert len(accounts) == 2 and accounts[0]["unread"] == 0 and accounts[0]["total"] == 0
+
+    r = s.patch(web.base + f"/api/accounts/{acc['id']}", json={"display_name": "新名字", "color": "#112233", "enabled": False})
+    assert r.status_code == 200 and r.json()["display_name"] == "新名字" and r.json()["color"] == "#112233" and r.json()["enabled"] is False
+    r = s.patch(web.base + f"/api/accounts/{acc['id']}", json={"color": "red"})
+    assert r.status_code == 400 and "颜色格式无效" in r.json()["error"]
+    r = s.patch(web.base + "/api/accounts/99999", json={"display_name": "x"})
+    assert r.status_code == 404
+    r = s.patch(web.base + f"/api/accounts/{acc['id']}", json={"enabled": True, "secret": "new-secret"})
+    assert r.status_code == 200
+    row = web.service.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
+    assert web.service.crypto.decrypt(row["secret_enc"]) == "new-secret" and row["enabled"] == 1
+
+    assert s.delete(web.base + f"/api/accounts/{acc['id']}").json() == {"ok": True}
+    assert s.delete(web.base + f"/api/accounts/{acc['id']}").status_code == 404
+    assert len(s.get(web.base + "/api/accounts").json()["accounts"]) == 1
+
+
+def test_messages_list_detail_attachment_and_actions(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    aid = acc["id"]
+    raw_attach = make_raw(
+        "带附件", "请查收附件", sender_name="同事", sender_email="colleague@example.com", date_ts=1700000400,
+        html='<p>请查收附件 <img src="https://cdn.example.com/x.png"></p>',
+        attachments=[("说明.txt", "text/plain", b"hello attachment")],
+    )
+    m_attach = ingest_message(svc.db, svc.data_dir, aid, "INBOX", raw_attach, uid=None, flags={"\\Seen"})
+    m_code = ingest_message(
+        svc.db, svc.data_dir, aid, "INBOX",
+        make_raw("【示例】安全验证", "您的验证码为 650321，请勿泄露。", sender_name="安全中心", sender_email="sec@example.com", date_ts=1700000300),
+        uid=None,
+    )
+    m_bill = ingest_message(
+        svc.db, svc.data_dir, aid, "INBOX",
+        make_raw("电子发票已开具", "您的发票已开具。", sender_name="财务", sender_email="fin@example.com", date_ts=1700000200),
+        uid=None, flags={"\\Seen"},
+    )
+    m_promo = ingest_message(
+        svc.db, svc.data_dir, aid, "INBOX",
+        make_raw(
+            "周末活动 限时优惠", "全场折扣，优惠券已到账，点击领取。", sender_name="商店", sender_email="shop@example.com", date_ts=1700000100,
+            headers={"List-Unsubscribe": "<mailto:unsub@example.com>"},
+        ),
+        uid=None, flags={"\\Seen", "\\Flagged"},
+    )
+
+    data = s.get(web.base + "/api/messages").json()
+    assert data["total"] == 4 and data["view"] == "inbox" and data["offset"] == 0
+    items = data["items"]
+    assert [i["id"] for i in items] == [m_attach, m_code, m_bill, m_promo]
+    assert [i["category"] for i in items] == ["important", "code", "bill", "promo"]
+    assert items[1]["code_value"] == "650321" and items[1]["seen"] is False
+    assert items[0]["has_attachments"] is True and items[0]["seen"] is True
+    assert items[3]["flagged"] is True
+    assert data["category_counts"] == {"important": 1, "code": 1, "bill": 1, "notice": 0, "promo": 1, "social": 0}
+
+    assert [i["id"] for i in s.get(web.base + "/api/messages?view=unread").json()["items"]] == [m_code]
+    assert [i["id"] for i in s.get(web.base + "/api/messages?view=starred").json()["items"]] == [m_promo]
+    assert [i["id"] for i in s.get(web.base + "/api/messages?view=attachments").json()["items"]] == [m_attach]
+    cat = s.get(web.base + "/api/messages?category=code").json()
+    assert cat["total"] == 1 and [i["id"] for i in cat["items"]] == [m_code]
+    assert sum(cat["category_counts"].values()) == 4
+
+    assert [i["id"] for i in s.get(web.base + "/api/messages?q=发票").json()["items"]] == [m_bill]
+    assert [i["id"] for i in s.get(web.base + "/api/messages?q=发票+已开具").json()["items"]] == [m_bill]
+    assert s.get(web.base + "/api/messages?q=example.com").json()["total"] == 4
+    assert s.get(web.base + "/api/messages?q=%25").json()["total"] == 0
+    assert s.get(web.base + "/api/messages?q=不存在的词").json()["total"] == 0
+    assert s.get(web.base + f"/api/messages?account_id={aid}").json()["total"] == 4
+    assert s.get(web.base + "/api/messages?account_id=999").json()["total"] == 0
+
+    page = s.get(web.base + "/api/messages?limit=2&offset=1").json()
+    assert [i["id"] for i in page["items"]] == [m_code, m_bill] and page["total"] == 4 and page["limit"] == 2 and page["offset"] == 1
+    assert s.get(web.base + "/api/messages?limit=1000").json()["limit"] == 100
+
+    assert s.get(web.base + "/api/messages?view=bogus").status_code == 400
+    assert s.get(web.base + "/api/messages?category=bogus").status_code == 400
+    assert s.get(web.base + "/api/messages?account_id=abc").status_code == 400
+
+    # 详情
+    detail = s.get(web.base + f"/api/messages/{m_attach}").json()
+    assert detail["subject"] == "带附件" and detail["category_label"] == "重要"
+    assert detail["has_remote_images"] is True and detail["has_attachments"] is True
+    assert "Content-Security-Policy" in detail["html"] and "default-src 'none'" in detail["html"]
+    assert "img-src data: https: http:" in detail["html_images"]
+    assert 'data-xmail-src="https://cdn.example.com/x.png"' in detail["html"]
+    assert detail["html_images"].count("https://cdn.example.com/x.png") == 1
+    assert detail["attachments"] == [{"idx": 0, "filename": "说明.txt", "content_type": "text/plain", "size": 16, "inline": False, "content_id": ""}]
+    assert detail["plain_text"] == "请查收附件"
+    assert detail["account"]["id"] == aid and detail["seen"] is True
+    assert s.get(web.base + "/api/messages/99999").status_code == 404
+
+    # 附件下载
+    r = s.get(web.base + f"/api/messages/{m_attach}/attachments/0")
+    assert r.status_code == 200 and r.content == b"hello attachment"
+    assert r.headers["Content-Type"].startswith("text/plain")
+    assert "filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt" in r.headers["Content-Disposition"]
+    assert r.headers["Content-Disposition"].startswith("attachment;")
+    assert s.get(web.base + f"/api/messages/{m_attach}/attachments/5").status_code == 404
+    assert s.get(web.base + f"/api/messages/{m_code}/attachments/0").status_code == 404
+
+    # 操作
+    act = lambda ids, action: s.post(web.base + "/api/messages/action", json={"ids": ids, "action": action})
+    assert act([m_code], "read").json() == {"ok": True, "updated": 1}
+    assert s.get(web.base + f"/api/messages/{m_code}").json()["seen"] is True
+    assert act([m_code], "unread").json()["updated"] == 1
+    assert s.get(web.base + f"/api/messages/{m_code}").json()["seen"] is False
+    assert act([m_code], "star").json()["updated"] == 1
+    assert s.get(web.base + f"/api/messages/{m_code}").json()["flagged"] is True
+    assert act([m_code], "unstar").json()["updated"] == 1
+    assert s.get(web.base + f"/api/messages/{m_code}").json()["flagged"] is False
+    assert act([m_code, m_bill], "star").json()["updated"] == 2
+    assert s.get(web.base + "/api/overview").json()["counts"]["starred"] == 3
+
+    assert act([], "read").status_code == 400
+    assert act(["abc"], "read").status_code == 400
+    assert act([m_code], "bogus").status_code == 400
+    assert act([99999], "read").status_code == 404
+
+    assert act([m_promo], "delete").json() == {"ok": True, "updated": 1}
+    assert s.get(web.base + "/api/messages").json()["total"] == 3
+    assert s.get(web.base + f"/api/messages/{m_promo}").status_code == 404
+    ov = s.get(web.base + "/api/overview").json()
+    assert ov["counts"] == {"inbox": 3, "unread": 1, "starred": 2, "attachments": 1}
+    assert ov["accounts"][0]["total"] == 3 and ov["accounts"][0]["unread"] == 1
+
+
+def test_uploads_send_and_demo_block(web):
+    svc = web.service
+    s = _session(web.base)
+    r = s.post(web.base + "/api/uploads?filename=note.txt&type=text/plain", data=b"hello upload")
+    assert r.status_code == 201
+    up = r.json()
+    assert len(up["id"]) == 32 and up["filename"] == "note.txt" and up["content_type"] == "text/plain" and up["size"] == 12
+    assert s.delete(web.base + f"/api/uploads/{up['id']}").json() == {"ok": True}
+    assert s.post(web.base + "/api/uploads?filename=a.txt", data=b"").status_code == 400
+    r = s.post(web.base + "/api/uploads", data=b"raw bytes", headers={"Content-Type": "image/png"})
+    assert r.status_code == 201 and r.json()["filename"] == "附件" and r.json()["content_type"] == "image/png"
+
+    cur = svc.db.execute(
+        "INSERT INTO accounts(email, display_name, provider, color, auth_type, secret_enc, imap_host, created_at) "
+        "VALUES('demo@example.com','演示','demo','#2f6f5e','none','','',?)",
+        (svc.db.now(),),
+    )
+    demo_id = int(cur.lastrowid)
+    r = s.post(web.base + "/api/send", json={"account_id": demo_id, "to": "a@example.com", "subject": "s", "text": "t"})
+    assert r.status_code == 400 and "演示账户不能发信" in r.json()["error"]
+    assert s.post(web.base + "/api/send", json={"to": "a@example.com"}).status_code == 400
+    assert s.post(web.base + "/api/send", data=b"not json").status_code == 400
+    assert s.post(web.base + "/api/sync", json={}).json() == {"started": []}
+    assert s.post(web.base + f"/api/accounts/{demo_id}/sync", json={}).json() == {"started": []}
+    assert s.post(web.base + "/api/accounts/99999/sync", json={}).status_code == 404
+
+
+def test_oauth_settings_and_start(web):
+    s = _session(web.base)
+    base = web.base
+    st = s.get(base + "/api/settings/oauth").json()
+    assert st["public_url"] == "" and st["redirect_uri"] == base + "/api/oauth/callback"
+    assert st["providers"]["google"]["configured"] is False and st["providers"]["microsoft"]["configured"] is False
+    assert "Google Cloud Console" in st["providers"]["google"]["help"]
+
+    r = s.put(base + "/api/settings/oauth", json={"google_client_id": "cid-1", "google_client_secret": "csec-1"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["providers"]["google"]["configured"] is True and body["providers"]["google"]["client_id"] == "cid-1"
+    assert "csec-1" not in r.text
+    assert s.get(base + "/api/settings/oauth").json()["providers"]["google"]["has_secret"] is True
+
+    r = s.put(base + "/api/settings/oauth", json={"google_client_id": "cid-2"})
+    assert r.json()["providers"]["google"]["configured"] is True and r.json()["providers"]["google"]["client_id"] == "cid-2"
+
+    r = s.post(base + "/api/oauth/google/start", json={"login_hint": "me@gmail.com"})
+    assert r.status_code == 200
+    out = r.json()
+    assert out["redirect_uri"] == base + "/api/oauth/callback"
+    assert out["url"].startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    assert "client_id=cid-2" in out["url"] and "login_hint=me%40gmail.com" in out["url"] and "state=" in out["url"]
+
+    r = s.post(base + "/api/oauth/microsoft/start", json={})
+    assert r.status_code == 400 and "尚未配置 Microsoft OAuth 应用凭据" in r.json()["error"]
+
+    r = s.put(base + "/api/settings/oauth", json={"public_url": "https://mail.example.com/"})
+    assert r.status_code == 200 and r.json()["redirect_uri"] == "https://mail.example.com/api/oauth/callback"
+    assert s.post(base + "/api/oauth/google/start", json={}).json()["redirect_uri"] == "https://mail.example.com/api/oauth/callback"
+    assert s.put(base + "/api/settings/oauth", json={"public_url": "javascript:alert(1)"}).status_code == 400
+    assert s.put(base + "/api/settings/oauth", json={"public_url": ""}).json()["redirect_uri"] == base + "/api/oauth/callback"
+
+    r = s.put(base + "/api/settings/oauth", json={"clear_google_secret": True})
+    assert r.json()["providers"]["google"]["configured"] is False
+    assert s.post(base + "/api/oauth/google/start", json={}).status_code == 400
+    assert s.get(base + "/api/providers").json()["providers"][4]["oauth_configured"] is False
+
+
+def test_oauth_callback_redirects_and_success(web):
+    svc = web.service
+    s = _session(web.base)
+
+    r = s.get(web.base + "/api/oauth/callback?error=access_denied&error_description=User+denied+consent", allow_redirects=False)
+    assert r.status_code == 302
+    loc = r.headers["Location"]
+    assert loc.startswith("/?oauth=error&message=")
+    assert "User%20denied%20consent" in loc
+
+    r = s.get(web.base + "/api/oauth/callback?code=abc&state=bogus", allow_redirects=False)
+    assert r.status_code == 302 and "message=" in r.headers["Location"]
+
+    svc.oauth.save_credentials("google", "cid", "csec")
+    state = svc.oauth.create_state("google", "local")
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(json.dumps({"email": "callback.user@gmail.com"}).encode()).decode().rstrip("=")
+    id_token = f"{header}.{payload}.sig"
+    svc.oauth.exchange_code = lambda provider, code, redirect_uri: {
+        "access_token": "at", "refresh_token": "rt-cb", "expires_in": 3600, "id_token": id_token,
+    }
+    svc.sync.request_sync = lambda account_id=None: []
+
+    r = s.get(web.base + f"/api/oauth/callback?code=code-1&state={state}", allow_redirects=False)
+    assert r.status_code == 302
+    row = svc.db.query_one("SELECT * FROM accounts WHERE email='callback.user@gmail.com'")
+    assert row is not None and row["provider"] == "gmail" and row["auth_type"] == "oauth2"
+    assert r.headers["Location"] == f"/?oauth=ok&account_id={row['id']}"
+    assert svc.crypto.decrypt(row["secret_enc"]) == "rt-cb"
+
+    # state 一次性：重放失败
+    r = s.get(web.base + f"/api/oauth/callback?code=code-1&state={state}", allow_redirects=False)
+    assert r.status_code == 302 and r.headers["Location"].startswith("/?oauth=error&message=")
+    assert svc.db.scalar("SELECT COUNT(*) FROM accounts") == 1
+
+
+def test_auth_required_flow(secure_web):
+    env = secure_web
+    base = env.base
+    s = _session(base)
+
+    st = s.get(base + "/api/auth/status").json()
+    assert st["required"] is True and st["authenticated"] is False
+    assert s.get(base + "/api/overview").status_code == 401
+    assert s.get(base + "/api/overview").json()["code"] == "unauthorized"
+    assert s.get(base + "/api/messages").status_code == 401
+    assert s.get(base + "/").status_code == 200
+    assert s.get(base + "/api/health").status_code == 200
+
+    r = s.post(base + "/api/auth/login", json={PW_FIELD: "wrong"})
+    assert r.status_code == 401 and "访问密码不正确" in r.json()["error"]
+    r = s.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"}, headers={"Origin": "http://evil.example"})
+    assert r.status_code == 403 and "跨站请求被拒绝" in r.json()["error"]
+    r = s.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"}, headers={"Sec-Fetch-Site": "cross-site"})
+    assert r.status_code == 403
+    r = s.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"}, headers={"Origin": "null"})
+    assert r.status_code == 403
+
+    r = s.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"}, headers={"Origin": base})
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    cookie_header = r.headers["Set-Cookie"]
+    assert "xmail_session=" in cookie_header and "HttpOnly" in cookie_header and "SameSite=Lax" in cookie_header
+    assert "Path=/" in cookie_header and "Max-Age=2592000" in cookie_header and "Secure" not in cookie_header
+    token = r.cookies["xmail_session"]
+    assert len(token) >= 32
+    # 服务端只保存令牌哈希
+    assert env.service.db.query_one("SELECT * FROM sessions WHERE token_hash=?", (token,)) is None
+    assert env.service.db.scalar("SELECT COUNT(*) FROM sessions") == 1
+
+    # 未带 cookie 仍被拒绝；篡改 cookie 被拒绝
+    assert requests.get(base + "/api/overview").status_code == 401
+    assert requests.get(base + "/api/overview", cookies={"xmail_session": token + "x"}).status_code == 401
+    assert s.get(base + "/api/auth/status").json()["authenticated"] is True
+
+    s.cookies.set("xmail_session", token)
+    assert s.get(base + "/api/overview").status_code == 200
+    assert s.get(base + "/api/providers").status_code == 200
+    assert s.post(base + "/api/sync", json={}).json() == {"started": []}
+    # 已登录的写请求也校验来源
+    r = s.post(base + "/api/messages/action", json={"ids": [1], "action": "read"}, headers={"Origin": "http://evil.example"})
+    assert r.status_code == 403
+    r = s.post(base + "/api/messages/action", json={"ids": [1], "action": "read"}, headers={"Sec-Fetch-Site": "cross-site"})
+    assert r.status_code == 403
+
+    # OAuth 回调未登录时重定向回首页并提示
+    r = s.get(base + "/api/oauth/callback?code=x&state=y", allow_redirects=False, cookies={})
+    assert r.status_code == 302 and r.headers["Location"].startswith("/?oauth=error&message=")
+
+    # 登出后旧 cookie 失效
+    r = s.post(base + "/api/auth/logout", headers={"Origin": base})
+    assert r.status_code == 200 and "Max-Age=0" in r.headers["Set-Cookie"]
+    assert env.service.db.scalar("SELECT COUNT(*) FROM sessions") == 0
+    assert requests.get(base + "/api/overview", cookies={"xmail_session": token}).status_code == 401
+
+    # 反向代理 https：Cookie 带 Secure
+    r = requests.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"}, headers={"X-Forwarded-Proto": "https"})
+    assert r.status_code == 200 and "Secure" in r.headers["Set-Cookie"]
+
+
+def test_login_rate_limit(secure_web):
+    base = secure_web.base
+    for _ in range(8):
+        r = requests.post(base + "/api/auth/login", json={PW_FIELD: "nope"})
+        assert r.status_code == 401
+    r = requests.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"})
+    assert r.status_code == 429 and "尝试次数过多" in r.json()["error"]
+    assert secure_web.service.db.scalar("SELECT COUNT(*) FROM sessions") == 0

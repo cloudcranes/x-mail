@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#16241f">
+  <meta name="description" content="X-Mail：把所有邮箱收进一个安静、清晰的收件箱。">
+  <title>X-Mail · 聚合邮箱</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/icons.js" defer></script>
+  <script src="/static/js/core.js" defer></script>
+  <script src="/static/js/mail.js" defer></script>
+  <script src="/static/js/compose.js" defer></script>
+  <script src="/static/js/settings.js" defer></script>
+  <script src="/static/js/app.js" defer></script>
+</head>
+<body>
+  <!-- 登录 -->
+  <div id="login-view" class="login-view" hidden>
+    <div class="login-art" aria-hidden="true">
+      <div class="login-art-inner">
+        <div class="brand brand-lg">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none"><rect x="2" y="2" width="36" height="36" rx="11" fill="currentColor"/><path d="M12 14.5 20 21l8-6.5M12 26.5l5.4-4.6M28 26.5l-5.4-4.6" stroke="#16241f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="brand-text"><strong>X-Mail</strong><small>聚合邮箱</small></span>
+        </div>
+        <h1>所有邮箱，<br>一处读完。</h1>
+        <p>把散落在 Gmail、Outlook、QQ、163 里的信件收进同一个安静的收件箱。自动分类、验证码直达、远程图片默认拦截。</p>
+        <div class="login-art-tags">
+          <span>统一收件箱</span><span>智能分类</span><span>多账户发信</span><span>本地优先</span>
+        </div>
+      </div>
+      <div class="login-art-lines"></div>
+    </div>
+    <div class="login-panel">
+      <form id="login-form" class="login-card" autocomplete="off">
+        <div class="login-card-head">
+          <span class="login-lock" id="login-lock-icon"></span>
+          <h2>欢迎回来</h2>
+          <p>请输入访问密码，解锁你的聚合收件箱。</p>
+        </div>
+        <label class="field">
+          <span>访问密码</span>
+          <div class="pw-wrap">
+            <input id="login-password" name="password" type="password" placeholder="输入 XMAIL_PASSWORD" autocomplete="current-password" required>
+            <button type="button" class="pw-toggle" id="login-pw-toggle" aria-label="显示或隐藏密码"></button>
+          </div>
+        </label>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button type="submit" class="btn btn-primary btn-block" id="login-submit">进入 X-Mail</button>
+        <p class="login-foot">凭据与邮件只保存在这台服务器上，不会上传到第三方。</p>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主应用 -->
+  <div id="app" class="app" hidden>
+    <div id="sidebar-overlay" class="sidebar-overlay"></div>
+    <aside id="sidebar" class="sidebar" aria-label="导航与账户"></aside>
+
+    <section class="list-pane" aria-label="邮件列表">
+      <header class="list-head">
+        <div class="list-title-row">
+          <div class="list-title-left">
+            <button id="menu-btn" class="icon-btn menu-btn" type="button" aria-label="打开导航" title="导航"></button>
+            <div>
+              <h1 id="list-title">统一收件箱</h1>
+              <p id="list-subtitle" class="list-subtitle"></p>
+            </div>
+          </div>
+          <div class="list-title-actions">
+            <button id="sync-btn" class="icon-btn" type="button" aria-label="同步邮件" title="同步全部邮箱"></button>
+            <button id="compose-mini-btn" class="icon-btn compose-mini" type="button" aria-label="写邮件" title="写邮件"></button>
+          </div>
+        </div>
+
+        <div class="search-box" id="search-box">
+          <span class="search-icon" id="search-icon"></span>
+          <input id="search-input" type="search" placeholder="搜索发件人、主题、正文…" aria-label="搜索邮件" autocomplete="off" spellcheck="false">
+          <button id="search-clear" class="search-clear" type="button" aria-label="清除搜索" hidden></button>
+          <kbd class="search-kbd">/</kbd>
+        </div>
+
+        <div id="category-tabs" class="category-tabs" role="tablist" aria-label="智能分类"></div>
+        <div id="active-filters" class="active-filters" hidden></div>
+        <div id="bulk-bar" class="bulk-bar" hidden></div>
+      </header>
+
+      <div id="message-list" class="message-list" tabindex="-1"></div>
+    </section>
+
+    <main id="reader-pane" class="reader-pane" aria-label="邮件阅读"></main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="sr-status" class="sr-only" aria-live="polite"></div>
+</body>
+</html>

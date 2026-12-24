@@ -1,0 +1,96 @@
+"""运行配置：读取 .env 与环境变量。"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_dotenv(path: Path) -> None:
+    """极简 .env 读取；已存在的环境变量优先。"""
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def is_loopback(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+@dataclass
+class Config:
+    data_dir: Path
+    host: str = "127.0.0.1"
+    port: int = 8790
+    password: str = ""
+    master_key: str = ""
+    public_url: str = ""
+    sync_interval: int = 300
+    initial_sync: int = 80
+    demo: bool = False
+    sync_on_start: bool = True
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    microsoft_client_id: str = ""
+    microsoft_client_secret: str = ""
+    root: Path = ROOT
+
+    @property
+    def auth_required(self) -> bool:
+        return bool(self.password)
+
+    @classmethod
+    def from_env(cls, root: Path | None = None) -> "Config":
+        root = root or ROOT
+        load_dotenv(root / ".env")
+        data_raw = os.environ.get("XMAIL_DATA_DIR", "").strip()
+        data_dir = Path(data_raw).expanduser() if data_raw else root / "data"
+        if not data_dir.is_absolute():
+            data_dir = (root / data_dir).resolve()
+        host = os.environ.get("XMAIL_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        return cls(
+            data_dir=data_dir,
+            host=host,
+            port=_int_env("XMAIL_PORT", 8790),
+            password=os.environ.get("XMAIL_PASSWORD", ""),
+            master_key=os.environ.get("XMAIL_MASTER_KEY", "").strip(),
+            public_url=os.environ.get("XMAIL_PUBLIC_URL", "").strip().rstrip("/"),
+            sync_interval=max(30, _int_env("XMAIL_SYNC_INTERVAL", 300)),
+            initial_sync=max(10, min(500, _int_env("XMAIL_INITIAL_SYNC", 80))),
+            sync_on_start=_bool_env("XMAIL_SYNC_ON_START", True),
+            google_client_id=os.environ.get("XMAIL_GOOGLE_CLIENT_ID", "").strip(),
+            google_client_secret=os.environ.get("XMAIL_GOOGLE_CLIENT_SECRET", "").strip(),
+            microsoft_client_id=os.environ.get("XMAIL_MICROSOFT_CLIENT_ID", "").strip(),
+            microsoft_client_secret=os.environ.get("XMAIL_MICROSOFT_CLIENT_SECRET", "").strip(),
+            root=root,
+        )

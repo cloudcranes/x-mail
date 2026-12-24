@@ -1,0 +1,170 @@
+# X-Mail · 聚合邮箱 Web 应用
+
+把多个邮箱账号（QQ、网易、Gmail、Outlook、iCloud、企业邮等）汇总到一个自托管的网页里：三栏式阅读、统一收件箱、验证码/账单/通知自动分类、多账户发信。后端只依赖 Python 标准库 + `cryptography`，前端零构建（原生 JS/CSS），数据全部保存在本机 SQLite 与磁盘。
+
+## 功能
+
+- **多账户聚合**：主流服务商预设（QQ、163、126、Yeah、Gmail、Outlook / Microsoft 365、iCloud、Yahoo、腾讯企业邮、阿里邮箱、新浪、自定义 IMAP），一个页面查看全部未读。
+- **增量同步**：后台线程按 UID 增量拉取收件箱与已发送，处理 UIDVALIDITY 变化、同步服务器端已读/星标，网易系邮箱自动发送 IMAP `ID` 命令。
+- **三栏阅读**：侧栏（视图 / 分类 / 账户）— 列表 — 阅读窗格；支持搜索、分类筛选、分页加载、星标/已读/删除、移动端自适应。
+- **安全渲染**：HTML 邮件经白名单清洗后在沙箱 iframe 中展示；默认拦截远程图片（可一键显示），支持 `cid:` 内嵌图片与普通附件下载。
+- **智能分类**：启发式识别验证码（并提取验证码）、账单、通知、推广、社交、重要，共六类。
+- **多账户发信**：富文本/纯文本撰写、回复/全部回复/转发（带引用）、抄送密送、附件上传、SMTP 发送并保存本地已发送副本（下次同步按 Message-ID 去重合并）。
+- **鉴权与 OAuth**：Google / Microsoft OAuth2 授权登录（授权码 + 刷新令牌轮换 + XOAUTH2）；可选的访问密码登录；登录限速、CSRF 来源校验。
+- **演示模式**：`--demo` 使用独立数据目录并预置演示账户与邮件，不连接网络，方便先看效果。
+
+## 快速开始
+
+要求 Python 3.10+。
+
+```bash
+pip install -r requirements.txt
+
+# 1) 先看演示（独立 data-demo 目录，演示账户不发信、不联网）
+python app.py --demo
+# 打开 http://127.0.0.1:8790
+
+# 2) 正式使用（数据保存在 ./data）
+python app.py
+```
+
+正式使用时打开页面 → 侧栏「添加邮箱账户」按向导选择服务商并填写授权码，或在「设置 → 邮箱账户」中管理。所有配置也可通过 `.env` 或环境变量提供，见 `.env.example`。
+
+### 命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--demo` | 演示模式：默认使用 `./data-demo`，写入演示数据，跳过真实同步与发信 |
+| `--host` | 监听地址，默认 `127.0.0.1`；非回环地址必须设置 `XMAIL_PASSWORD` |
+| `--port` | 监听端口，默认 `8790` |
+| `--data-dir` | 数据目录，默认 `./data`（演示模式 `./data-demo`） |
+| `--no-sync` | 不启动后台定时同步 |
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `XMAIL_PASSWORD` | 空 | 访问密码。设置后需登录；不设置时无需登录但只允许监听回环地址 |
+| `XMAIL_HOST` / `XMAIL_PORT` | `127.0.0.1` / `8790` | 监听地址与端口 |
+| `XMAIL_DATA_DIR` | `./data` | 数据目录（SQLite、原始邮件、附件上传、主密钥） |
+| `XMAIL_MASTER_KEY` | 空 | 32 字节密钥的 urlsafe base64；留空则自动生成 `data/master.key` |
+| `XMAIL_PUBLIC_URL` | 空 | 对外基地址，用于生成 OAuth 回调地址（反向代理后必填） |
+| `XMAIL_SYNC_INTERVAL` | `300` | 后台同步间隔（秒，最小 30） |
+| `XMAIL_INITIAL_SYNC` | `80` | 首次同步每个文件夹拉取的最新邮件数（10–500） |
+| `XMAIL_SYNC_ON_START` | `1` | 启动后是否立即同步一次 |
+| `XMAIL_GOOGLE_CLIENT_ID` / `XMAIL_GOOGLE_CLIENT_SECRET` | 空 | Google OAuth 应用凭据（也可在页面设置中填写） |
+| `XMAIL_MICROSOFT_CLIENT_ID` / `XMAIL_MICROSOFT_CLIENT_SECRET` | 空 | Microsoft OAuth 应用凭据（也可在页面设置中填写） |
+| `XMAIL_LOG_LEVEL` | `INFO` | 日志级别 |
+
+## Docker 部署
+
+仓库推送 `main` 后，GitHub Actions（`.github/workflows/ci.yml`）先运行离线测试，再构建镜像并推送到 `ghcr.io/cloudcranes/x-mail`（标签 `latest`、`sha-<短哈希>`，推送 `v*` 标签时附带版本号）。
+
+在 NAS / 服务器上：
+
+```bash
+git clone https://github.com/cloudcranes/x-mail.git && cd x-mail
+cat > .env <<'EOF'
+XMAIL_PASSWORD=请换成一个强密码
+# XMAIL_PUBLIC_URL=http://192.168.1.170:8790
+EOF
+# 若挂载已有数据目录（容器以 uid 10001 运行）
+# sudo chown -R 10001:10001 data
+docker compose pull
+docker compose up -d
+```
+
+- 访问 `http://<主机>:8790`，使用 `.env` 中的 `XMAIL_PASSWORD` 登录；`XMAIL_HOST_PORT` 可改宿主机端口（容器内固定 8790）。
+- 数据持久化在 `./data`（SQLite、原始邮件、上传附件、`master.key`），备份该目录即可。
+- 镜像内置健康检查（`/api/health`），`docker compose ps` 可查看状态；`docker compose logs -f` 查看日志。
+- 更新：`git pull && docker compose pull && docker compose up -d`。
+
+## 各邮箱的登录方式
+
+| 服务商 | 认证方式 | 说明 |
+| --- | --- | --- |
+| QQ 邮箱 / Foxmail | 授权码 | 网页端「设置 → 账户」开启 IMAP/SMTP 后生成 16 位授权码，不是 QQ 密码 |
+| 网易 163 / 126 / Yeah | 授权码 | 设置中开启 IMAP/SMTP，使用「客户端授权密码」 |
+| Gmail | OAuth2 或应用专用密码 | 推荐 OAuth 登录；也可开启两步验证后生成应用专用密码 |
+| Outlook / Microsoft 365 | OAuth2 | 微软已停用基本认证，必须配置 Azure 应用后授权登录 |
+| iCloud | App 专用密码 | 在 Apple ID 账户安全设置中生成 |
+| Yahoo | 应用密码 | 在账号安全设置中生成 |
+| 腾讯企业邮 / 阿里邮箱 / 新浪 | 密码或专用密码 | 需在邮箱设置中开启 IMAP/SMTP |
+| 其他 | 自定义 IMAP/SMTP | 需服务商支持标准 IMAP 与 SMTP |
+
+### 配置 Google OAuth
+
+1. 在 [Google Cloud Console](https://console.cloud.google.com/) 创建项目，启用 **Gmail API**。
+2. 配置 OAuth 同意屏幕（外部 / 测试用户中加入自己的邮箱）。
+3. 创建「OAuth 客户端 ID」→ 应用类型 **Web 应用**，在「已获授权的重定向 URI」中加入页面显示的 `http(s)://<你的地址>/api/oauth/callback`。
+4. 把 Client ID 与 Client Secret 填入页面「设置 → 授权登录 → Google」（或写入环境变量），然后在「添加邮箱账户 → Gmail → 使用 Google 授权登录」完成授权。
+
+### 配置 Microsoft OAuth
+
+1. 在 [Azure Portal](https://portal.azure.com/) → Microsoft Entra ID → 应用注册，新建应用。
+2. 添加 **Web** 平台重定向 URI：`http(s)://<你的地址>/api/oauth/callback`。
+3. 在 API 权限中添加委托权限：`offline_access`、`openid`、`email`，以及 Office 365 Exchange Online 的 `IMAP.AccessAsUser.All`、`SMTP.Send`，并授予管理员同意。
+4. 在「证书和密码」创建客户端密码，把应用程序(客户端) ID 与密码值填入页面「设置 → 授权登录 → Microsoft」（或环境变量）。
+5. 在「添加邮箱账户 → Outlook → 使用 Microsoft 授权登录」完成授权。
+
+> OAuth 回调地址由当前请求的 `Host`（或 `XMAIL_PUBLIC_URL`）生成，可在「设置 → 授权登录」顶部看到并复制。
+
+## 安全说明
+
+- **凭据加密**：邮箱授权码/密码、OAuth 刷新令牌、OAuth 客户端密钥均以 AES-256-GCM 加密后存入 SQLite；主密钥位于 `data/master.key`（或 `XMAIL_MASTER_KEY`），请妥善备份并限制数据目录访问权限。
+- **访问控制**：监听非回环地址时必须设置 `XMAIL_PASSWORD`，否则拒绝启动；会话 Cookie 为 HttpOnly、SameSite=Lax，经 HTTPS 反向代理（`X-Forwarded-Proto: https`）时自动加 `Secure`；同一 IP 连续 8 次密码错误后限制 5 分钟。
+- **CSRF**：所有写操作校验 `Origin` 与 `Sec-Fetch-Site`。
+- **邮件内容隔离**：邮件 HTML 经白名单清洗（移除脚本、事件属性、iframe、表单、危险 URL 与 CSS），在 `sandbox` iframe 的 `srcdoc` 中渲染并附带严格 CSP；远程图片默认替换为占位图，点击「显示图片」后才加载。
+- **上传与路径**：附件上传限制单个 20 MB、总计 25 MB、最多 20 个，24 小时后自动清理；静态文件与原始邮件路径均做目录穿越校验。
+- **部署建议**：对外提供服务时请置于 HTTPS 反向代理之后，设置强 `XMAIL_PASSWORD` 与 `XMAIL_PUBLIC_URL`，并确保代理转发 `Host` 与 `X-Forwarded-Proto`。本应用为单用户设计，请勿作为多租户服务公开给不可信用户。
+
+## 测试
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+测试覆盖 42 个用例，全部离线运行：
+
+- `tests/test_core.py`：加解密、IMAP 修改版 UTF-7、分类与验证码提取、HTML 清洗与 CSP、MIME 解析、落库去重。
+- `tests/test_imap_sync.py`：基于本机假 IMAP 服务器的首次/增量同步、UIDVALIDITY 重置、标记同步、远端操作（STORE/MOVE）、演示账户跳过。
+- `tests/test_smtp_send.py`：基于本机假 SMTP 服务器的发信、附件、回复头、本地已发送副本、上传清理与校验。
+- `tests/test_oauth.py`：OAuth 授权 URL、state 生命周期、换取/刷新令牌、令牌缓存与轮换、错误处理（网络调用打桩）。
+- `tests/test_api.py`：静态资源与安全响应头、鉴权/CSRF/限速、账户与邮件 API、附件下载、上传、OAuth 配置与回调。
+
+## 目录结构
+
+```
+app.py                  启动入口（参数解析、演示数据、启动服务）
+xmail/
+  config.py             配置与 .env 读取
+  db.py                 SQLite 结构与数据访问（WAL）
+  crypto.py             AES-256-GCM 凭据加密
+  providers.py          邮箱服务商预设
+  imap_utf7.py          IMAP 修改版 UTF-7
+  imap_client.py        IMAP 连接、文件夹发现、拉取与操作
+  smtp_client.py        SMTP 发信
+  oauth.py              Google / Microsoft OAuth2
+  parser.py             邮件解析、HTML 清洗、正文文档渲染
+  classifier.py         启发式分类与验证码提取
+  store.py              邮件落库与去重
+  sync.py               后台同步引擎
+  service.py            业务服务层（账户、查询、操作、发信、附件）
+  auth.py               访问密码会话与限速
+  server.py             HTTP 服务与 JSON API
+  demo.py               演示数据
+  static/               前端（index.html、styles.css、icons.js、js/*.js）
+tests/                  离线测试与假 IMAP/SMTP 服务器
+Dockerfile              镜像构建（python:3.12-slim，非 root 运行，数据卷 /data）
+docker-compose.yml      自托管部署（ghcr.io/cloudcranes/x-mail）
+.github/workflows/ci.yml  测试 + 构建推送 GHCR
+```
+
+## 已知限制
+
+- 同步范围为收件箱与已发送；垃圾箱、归档、自定义文件夹仅在删除邮件时作为目标使用，不拉取展示。
+- 搜索基于本地 SQLite 的子串匹配（`LIKE`），不做分词或全文索引；首次同步之前的旧邮件不在本地。
+- 不提供草稿保存、定时发送、撤回、富文本内嵌图片（正文图片以附件形式发送）等高级撰写功能。
+- 仅支持标准 IMAP/SMTP 的邮箱；仅提供 POP3/Exchange Web Service 的服务无法使用。
+- OAuth 登录需自行申请并配置 Google / Microsoft 应用凭据；未配置时 Gmail 仍可用应用专用密码登录，Outlook 无法登录。

@@ -1,0 +1,315 @@
+"""核心模块测试：加密、文件夹编码、分类、清洗、解析、落库。"""
+from __future__ import annotations
+
+import base64
+import json
+import time
+
+import pytest
+
+from helpers import add_account, make_raw
+from xmail import classifier, crypto, imap_utf7, parser, store
+from xmail.config import Config
+
+
+# ---------------- crypto ----------------
+def test_crypto_roundtrip_and_tamper(tmp_path):
+    c = crypto.Crypto(tmp_path)
+    token = c.encrypt("授权码-123")
+    assert token.startswith("v1:")
+    assert "授权码" not in token
+    assert c.decrypt(token) == "授权码-123"
+    assert c.encrypt("") == "" and c.decrypt("") == ""
+
+    # 同一明文两次加密结果不同（随机 nonce）
+    assert c.encrypt("same") != c.encrypt("same")
+
+    # 主密钥文件持久化，重开后仍可解密
+    assert (tmp_path / "master.key").is_file()
+    c2 = crypto.Crypto(tmp_path)
+    assert c2.decrypt(token) == "授权码-123"
+
+    # 错误密钥 / 篡改密文
+    key = base64.urlsafe_b64encode(b"k" * 32).decode("ascii")
+    c3 = crypto.Crypto(tmp_path, master_key=key)
+    with pytest.raises(ValueError):
+        c3.decrypt(token)
+    with pytest.raises(ValueError):
+        c3.decrypt("v1:not-valid-base64!!!")
+    with pytest.raises(ValueError):
+        c3.decrypt("plain-text")
+
+
+def test_crypto_master_key_validation(tmp_path):
+    with pytest.raises(ValueError):
+        crypto.Crypto(tmp_path / "a", master_key="short")
+    with pytest.raises(ValueError):
+        crypto.Crypto(tmp_path / "b", master_key="not base64 ***")
+    key = base64.urlsafe_b64encode(b"z" * 32).decode("ascii")
+    c = crypto.Crypto(tmp_path / "c", master_key=key)
+    assert c.decrypt(c.encrypt("hello")) == "hello"
+
+
+# ---------------- imap utf-7 ----------------
+def test_mutf7_roundtrip():
+    assert imap_utf7.encode_mutf7("已发送") == "&XfJT0ZAB-"
+    assert imap_utf7.decode_mutf7("&XfJT0ZAB-") == "已发送"
+    assert imap_utf7.encode_mutf7("INBOX") == "INBOX"
+    assert imap_utf7.encode_mutf7("A&B") == "A&-B"
+    assert imap_utf7.decode_mutf7("A&-B") == "A&B"
+    for name in ("垃圾箱", "Sent Messages", "[Gmail]/已发邮件", "草稿箱 & 归档", "Mixed 中文/abc"):
+        assert imap_utf7.decode_mutf7(imap_utf7.encode_mutf7(name)) == name
+    # 非法序列原样保留，不抛异常
+    assert imap_utf7.decode_mutf7("&a-") == "&a-"
+    assert imap_utf7.decode_mutf7("no-end&") == "no-end&"
+
+
+# ---------------- classifier ----------------
+def test_classifier_and_code_extraction():
+    assert classifier.extract_code("验证码", "您的验证码是 482913，5 分钟内有效") == "482913"
+    assert classifier.extract_code("登录提醒", "Your verification code: A7B9C2") == "A7B9C2"
+    assert classifier.extract_code("普通邮件", "会议纪要 2024") == ""
+
+    cat, code = classifier.classify("【GitHub】验证码", "Your one-time code is 731502. Do not share.", headers={})
+    assert cat == "code" and code == "731502"
+
+    assert classifier.classify("电子发票已开具", "您本月的话费发票已开具，请查收。")[0] == "bill"
+    assert classifier.classify("系统维护通知", "今晚 23:00 进行系统升级维护。")[0] == "notice"
+    assert classifier.classify("张三 评论了你的文章", "张三 评论了你的文章：写得好")[0] == "social"
+    assert classifier.classify("限时优惠 立即领取", "全场折扣，优惠券已到账", headers={"list-unsubscribe": "<mailto:u@x>"})[0] == "promo"
+    assert classifier.classify("周末读书会", "本周六下午三点，老地方见。")[0] == "important"
+    # 推广文案但属于交易类，不判为 promo
+    assert classifier.classify("您的订单已发货", "订单 123 已发出，限时优惠券下次可用")[0] == "bill"
+    # 社交 + 推广 → 不判 social
+    assert classifier.classify("评论了你", "好友评论了你，限时优惠券领取")[0] == "promo"
+
+
+# ---------------- sanitizer / render ----------------
+def test_sanitizer_blocks_dangerous_content():
+    evil = (
+        '<script>alert("x")</script>'
+        '<img src="https://track.example.com/p.gif" onerror="alert(1)">'
+        '<a href="javascript:alert(1)">bad</a>'
+        '<a href="https://example.com/a?b=1&c=2" onclick="evil()">good</a>'
+        '<iframe src="https://evil.example"></iframe>'
+        '<svg onload="alert(1)"><script>alert(2)</script></svg>'
+        '<form action="https://evil.example"><input name="pw"></form>'
+        '<div style="background:url(https://evil.example/x.png);color:red" onmouseover="x()">text</div>'
+        '<p>safe tail</p>'
+    )
+    blocked, allowed = parser.sanitize_email_html(evil)
+    for out in (blocked, allowed):
+        low = out.lower()
+        assert "<script" not in low and "alert(" not in low
+        assert "onerror" not in low and "onclick" not in low and "onmouseover" not in low
+        assert "javascript:" not in low
+        assert "<iframe" not in low and "<svg" not in low and "<form" not in low and "<input" not in low
+        assert "safe tail" in out
+    assert 'href="https://example.com/a?b=1&amp;c=2"' in blocked
+    assert 'target="_blank"' in blocked and 'rel="noopener noreferrer nofollow"' in blocked
+    assert "color:red" in blocked and "url(" not in blocked
+
+
+def test_sanitizer_self_closing_skip_tags_do_not_stick():
+    html = '<script src="x.js" /><p>visible after script</p><iframe src="y"/><p>after iframe</p>'
+    blocked, _ = parser.sanitize_email_html(html)
+    assert "visible after script" in blocked
+    assert "after iframe" in blocked
+    assert "<script" not in blocked and "<iframe" not in blocked
+
+
+def test_sanitizer_styles_and_remote_images():
+    html = (
+        "<style>@import url(https://evil.example/a.css); body{background:url(javascript:alert(1));color:#123}</style>"
+        '<img src="https://cdn.example.com/a.png" alt="pic">'
+        '<img src="data:image/svg+xml;base64,PHN2Zz4=">'
+        '<img src="data:image/png;base64,AAAA">'
+    )
+    blocked, allowed = parser.sanitize_email_html(html)
+    assert "@import" not in blocked and "url(" not in blocked
+    assert "color:#123" in blocked
+    assert 'data-xmail-src="https://cdn.example.com/a.png"' in blocked
+    assert "data-xmail-blocked" in blocked
+    assert 'src="data:image/gif;base64,' in blocked
+    assert "https://cdn.example.com/a.png" not in blocked.split("data-xmail-src=")[0]
+    assert 'src="https://cdn.example.com/a.png"' in allowed
+    assert "data-xmail-src" not in allowed
+    # svg data URI 被拒绝，png data URI 保留
+    assert "svg+xml" not in allowed
+    assert 'src="data:image/png;base64,AAAA"' in allowed
+
+
+def test_sanitizer_cid_inline_image():
+    inline = {"logo1": "data:image/png;base64,QUJD"}
+    blocked, allowed = parser.sanitize_email_html('<p><img src="cid:logo1"></p><img src="cid:missing">', inline)
+    assert 'src="data:image/png;base64,QUJD"' in blocked
+    assert 'src="data:image/png;base64,QUJD"' in allowed
+    assert "cid:missing" not in allowed and allowed.count("<img") == 1
+
+
+def test_render_email_document_csp():
+    doc = parser.render_email_document("<p>hi</p>", allow_remote=False)
+    assert 'http-equiv="Content-Security-Policy"' in doc
+    assert "default-src 'none'" in doc
+    assert "img-src data:;" in doc
+    assert "<p>hi</p>" in doc
+    doc2 = parser.render_email_document("<p>hi</p>", allow_remote=True)
+    assert "img-src data: https: http:;" in doc2
+    assert "<script" not in doc
+
+
+def test_strip_html_and_text_to_html():
+    text = parser.strip_html("<style>x{}</style><p>Hello <b>world</b></p><script>bad()</script><p>line2</p>")
+    assert "Hello world" in text and "line2" in text
+    assert "bad()" not in text and "x{}" not in text
+    html = parser.text_to_html("see https://example.com/a?b=1&c=2.\n<script>x</script>")
+    assert "&lt;script&gt;" in html
+    assert 'href="https://example.com/a?b=1&amp;c=2"' in html
+    assert "<br>" in html
+
+
+# ---------------- parse_raw_message ----------------
+def test_parse_html_with_inline_image_and_attachment():
+    raw = make_raw(
+        "季度报告",
+        "纯文本正文",
+        sender_name="周岚",
+        sender_email="zhoulan@example.com",
+        to="林间 <linjian@example.com>",
+        cc="抄送人 <cc@example.com>",
+        html='<p>你好 <img src="cid:logo1"> <img src="https://cdn.example.com/x.png"></p><script>alert(1)</script>',
+        date_ts=1700000000,
+        message_id="<report-1@example.com>",
+        in_reply_to="<orig-1@example.com>",
+        references="<root@example.com> <orig-1@example.com>",
+        inline_images=[("logo1", "image/png", b"\x89PNG\r\n\x1a\nDATA")],
+        attachments=[("季度报告.pdf", "application/pdf", b"%PDF-1.4 hello")],
+    )
+    p = parser.parse_raw_message(raw)
+    assert p["subject"] == "季度报告"
+    assert p["sender_name"] == "周岚" and p["sender_email"] == "zhoulan@example.com"
+    assert p["recipients_to"] == [{"name": "林间", "email": "linjian@example.com"}]
+    assert p["recipients_cc"] == [{"name": "抄送人", "email": "cc@example.com"}]
+    assert p["message_id"] == "report-1@example.com"
+    assert p["in_reply_to"] == "orig-1@example.com"
+    assert p["refs"] == "root@example.com orig-1@example.com"
+    assert p["date_ts"] == 1700000000
+    assert p["body_text"] == "纯文本正文"
+    assert "data:image/png;base64," in p["body_html"]
+    assert 'data-xmail-src="https://cdn.example.com/x.png"' in p["body_html"]
+    assert "alert(1)" not in p["body_html"]
+    assert "data:image/png;base64," in p["body_html_images"]
+    assert 'src="https://cdn.example.com/x.png"' in p["body_html_images"]
+    assert p["has_attachments"] is True
+    atts = p["attachments"]
+    assert len(atts) == 2
+    inline = [a for a in atts if a["inline"]]
+    real = [a for a in atts if not a["inline"]]
+    assert len(inline) == 1 and inline[0]["content_id"] == "logo1"
+    assert real[0]["filename"] == "季度报告.pdf" and real[0]["content_type"] == "application/pdf" and real[0]["size"] == len(b"%PDF-1.4 hello")
+    found = parser.extract_attachment(raw, real[0]["idx"])
+    assert found == ("季度报告.pdf", "application/pdf", b"%PDF-1.4 hello")
+    assert parser.extract_attachment(raw, 99) is None
+
+
+def test_parse_plain_text_only_and_inline_only():
+    raw = make_raw("纯文本", "访问 https://example.com 查看详情\n第二行")
+    p = parser.parse_raw_message(raw)
+    assert p["has_attachments"] is False
+    assert p["attachments"] == []
+    assert 'href="https://example.com"' in p["body_html"]
+    assert p["snippet"].startswith("访问 https://example.com")
+    assert p["category"] == "important"
+    assert p["sender_name"] == "发件人" and p["sender_email"] == "sender@example.com"
+
+    raw2 = make_raw("内嵌图", "hi", html='<p><img src="cid:c1"></p>', inline_images=[("c1", "image/gif", b"GIF89a")])
+    p2 = parser.parse_raw_message(raw2)
+    assert p2["has_attachments"] is False
+    assert p2["attachments"][0]["inline"] is True
+    assert "data:image/gif;base64," in p2["body_html"]
+
+
+def test_parse_code_and_promo_detection():
+    raw = make_raw("【示例】安全验证", "您的验证码为 650321，请勿泄露。")
+    p = parser.parse_raw_message(raw)
+    assert p["category"] == "code" and p["code_value"] == "650321"
+
+    promo_raw = make_raw(
+        "秋季上新 限时优惠",
+        "全场折扣，领取优惠券",
+        headers={"List-Unsubscribe": "<mailto:unsub@example.com>", "Precedence": "bulk"},
+    )
+    assert parser.parse_raw_message(promo_raw)["category"] == "promo"
+
+
+def test_parse_gbk_encoded_body():
+    subject = base64.b64encode("中文主题".encode("gbk")).decode("ascii")
+    raw = (
+        "From: a@example.com\r\nTo: b@example.com\r\n"
+        f"Subject: =?gbk?B?{subject}?=\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=gbk\r\n"
+        "Content-Transfer-Encoding: 8bit\r\n\r\n"
+    ).encode("ascii") + "中文正文内容".encode("gbk")
+    p = parser.parse_raw_message(raw)
+    assert "中文" in p["subject"]
+    assert "中文正文内容" in p["body_text"]
+
+
+# ---------------- store ----------------
+def test_store_ingest_dedupe_flags_and_raw_files(service):
+    svc = service
+    acc = add_account(svc)
+    raw1 = make_raw("第一封", "正文一", date_ts=1700000100)
+    mid1 = store.ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", raw1, uid=1, uidvalidity=100, flags={"\\Seen", "\\Flagged"})
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (mid1,))
+    assert row["seen"] == 1 and row["flagged"] == 1
+    assert row["folder"] == "INBOX" and row["uid"] == 1 and row["uidvalidity"] == 100
+    raw_path = svc.data_dir / row["raw_path"]
+    assert raw_path.is_file()
+
+    # 相同 UID 再次落库：更新而非重复
+    raw1b = make_raw("第一封（更新）", "正文一改", date_ts=1700000100)
+    mid1b = store.ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", raw1b, uid=1, uidvalidity=100, flags={"\\Seen"})
+    assert mid1b == mid1
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (mid1,))
+    assert row["subject"] == "第一封（更新）" and row["flagged"] == 0
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages") == 1
+    # 旧原始文件被清理
+    emls = list((svc.data_dir / "mail" / str(acc["id"])).glob("*.eml"))
+    assert len(emls) == 1 and emls[0].name == raw_path.name
+
+    # 本地已发送副本被远端同 Message-ID 邮件合并
+    sent_raw = make_raw("已发送邮件", "内容", sender_email="user@example.com", message_id="<sent-1@example.com>", date_ts=1700000200)
+    local_id = store.ingest_message(
+        svc.db, svc.data_dir, acc["id"], "Sent", sent_raw, uid=None, flags=None, seen_override=1, category_override="sent",
+    )
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (local_id,))
+    assert row["uid"] is None and row["seen"] == 1 and row["category"] == "sent"
+    remote_id = store.ingest_message(
+        svc.db, svc.data_dir, acc["id"], "Sent", sent_raw, uid=9, uidvalidity=100, flags={"\\Seen"},
+        category_override="sent",
+    )
+    assert remote_id == local_id
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (local_id,))
+    assert row["uid"] == 9 and row["category"] == "sent" and row["seen"] == 1
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='Sent'") == 1
+    # 本地副本文件被清理，只剩远端那份
+    emls = list((svc.data_dir / "mail" / str(acc["id"])).glob("*.eml"))
+    assert len(emls) == 2
+
+    # 删除文件夹邮件同时清理原始文件
+    store.delete_folder_messages(svc.db, svc.data_dir, acc["id"], "Sent")
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='Sent'") == 0
+    emls = list((svc.data_dir / "mail" / str(acc["id"])).glob("*.eml"))
+    assert len(emls) == 1
+
+
+def test_store_no_message_id_dedupe_ignored(service):
+    svc = service
+    acc = add_account(svc)
+    raw = make_raw("无 ID", "正文")
+    raw = raw.replace(b"Message-ID:", b"X-Removed-Message-ID:")
+    a = store.ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", raw, uid=None)
+    b = store.ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", raw, uid=None)
+    assert a != b
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages") == 2

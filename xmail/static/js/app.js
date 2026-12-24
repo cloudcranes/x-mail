@@ -1,0 +1,135 @@
+/* X-Mail · 入口：全局快捷键、弹窗焦点管理、启动 */
+(function () {
+  'use strict';
+
+  const XM = window.XM;
+  const { S } = XM;
+
+  function modalOpen() {
+    return !!S.modalType;
+  }
+
+  function isTyping(target) {
+    if (!target || !target.tagName) return false;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function activeModal() {
+    return document.querySelector('#modal-root .modal');
+  }
+
+  function trapTab(e) {
+    const modal = activeModal();
+    if (!modal) return;
+    const selector = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+    const nodes = Array.from(modal.querySelectorAll(selector)).filter((el) => {
+      if (el.hasAttribute('hidden')) return false;
+      const rects = el.getClientRects();
+      return rects.length > 0;
+    });
+    if (!nodes.length) return;
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    const active = document.activeElement;
+    const inside = active && modal.contains(active);
+    if (e.shiftKey) {
+      if (!inside || active === first) { e.preventDefault(); last.focus(); }
+    } else if (!inside || active === last) {
+      e.preventDefault(); first.focus();
+    }
+  }
+
+  function selectedIndex() {
+    return S.items.findIndex((i) => i.id === S.selectedId);
+  }
+
+  function moveSelection(delta) {
+    if (!S.items.length) return;
+    const cur = selectedIndex();
+    let next;
+    if (cur === -1) next = delta > 0 ? 0 : S.items.length - 1;
+    else next = Math.max(0, Math.min(S.items.length - 1, cur + delta));
+    const item = S.items[next];
+    if (!item) return;
+    if (item.id === S.selectedId) {
+      const row = document.querySelector('.msg-row.active');
+      if (row) row.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    XM.selectMessage(item.id);
+    requestAnimationFrame(() => {
+      const row = document.querySelector('.msg-row.active');
+      if (row) row.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function onKeydown(e) {
+    if (e.defaultPrevented) return;
+
+    /* 确认框自行处理按键 */
+    if (document.querySelector('.confirm-modal')) return;
+
+    if (e.key === 'Escape') {
+      if (S.modalType === 'compose') { e.preventDefault(); XM.requestCloseCompose(); return; }
+      if (S.modalType === 'wizard') { e.preventDefault(); XM.closeWizard(); return; }
+      if (S.modalType === 'settings') { e.preventDefault(); XM.closeSettings(); return; }
+      if (S.sidebarOpen) { e.preventDefault(); XM.closeSidebar(); return; }
+      if (document.body.classList.contains('reading')) { e.preventDefault(); XM.closeReader(); return; }
+      return;
+    }
+
+    if (e.key === 'Tab' && modalOpen()) {
+      trapTab(e);
+      return;
+    }
+
+    if (modalOpen()) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (S.auth && S.auth.required && !S.auth.authenticated) return;
+    if (isTyping(e.target)) return;
+
+    const key = e.key;
+    const onControl = e.target && e.target.closest && e.target.closest('button, a, [role="button"], [role="tab"]');
+    if (onControl && (key === 'Enter' || key === ' ')) return;
+
+    if (key === 'j') { e.preventDefault(); moveSelection(1); return; }
+    if (key === 'k') { e.preventDefault(); moveSelection(-1); return; }
+    if (key === 'Enter') {
+      if (!S.selectedId && S.items.length) { e.preventDefault(); XM.selectMessage(S.items[0].id); }
+      return;
+    }
+    if (key === 's') {
+      if (S.selectedId != null) { e.preventDefault(); XM.toggleFlag(S.selectedId, 'star'); }
+      return;
+    }
+    if (key === 'u') {
+      if (S.selectedId != null) { e.preventDefault(); XM.toggleFlag(S.selectedId, 'read'); }
+      return;
+    }
+    if (key === 'r') {
+      if (S.detail) { e.preventDefault(); XM.openCompose('reply', S.detail); }
+      return;
+    }
+    if (key === 'f') {
+      if (S.detail) { e.preventDefault(); XM.openCompose('forward', S.detail); }
+      return;
+    }
+    if (key === 'c') { e.preventDefault(); XM.openCompose('new'); return; }
+    if (key === '/') {
+      const inp = document.getElementById('search-input');
+      if (inp) { e.preventDefault(); inp.focus(); inp.select(); }
+      return;
+    }
+  }
+
+  function init() {
+    document.addEventListener('keydown', onKeydown);
+    if (XM.bindSettings) XM.bindSettings();
+    if (XM.bindCompose) XM.bindCompose();
+    XM.boot();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

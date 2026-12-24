@@ -1,0 +1,261 @@
+"""IMAP 同步与远端操作测试（基于本机假 IMAP 服务器）。"""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from fakes import FakeIMAPServer, FakeSMTPServer
+from helpers import add_account, make_raw
+
+
+@pytest.fixture
+def fake_imap():
+    with FakeIMAPServer() as srv:
+        yield srv
+
+
+def _account(service, fake_imap, **kw):
+    return add_account(
+        service,
+        imap_host="127.0.0.1",
+        imap_port=fake_imap.port,
+        imap_security="none",
+        smtp_host="127.0.0.1",
+        smtp_port=fake_imap.port,
+        smtp_security="none",
+        **kw,
+    )
+
+
+def _wait_sync(service, account_id, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not service.sync.is_syncing(account_id):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_initial_sync_folders_limit_and_id_command(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"邮件{i}", f"正文{i}", date_ts=1700000000 + i))
+    state.add_message("已发送", make_raw("已发1", "x", sender_email="user@example.com", date_ts=1700001000))
+    state.add_message("已发送", make_raw("已发2", "y", sender_email="user@example.com", date_ts=1700001001))
+    state.add_message("垃圾箱", make_raw("垃圾", "z", date_ts=1700002000))
+    acc = _account(svc, fake_imap)
+    svc.config.initial_sync = 3
+
+    res = svc.sync.sync_account(acc["id"])
+    assert res == {"ok": True, "fetched": 5}
+
+    inbox = svc.db.query("SELECT * FROM messages WHERE folder='INBOX' ORDER BY date_ts")
+    assert [r["subject"] for r in inbox] == ["邮件2", "邮件3", "邮件4"]
+    assert all(r["uid"] is not None and r["uidvalidity"] == 100 for r in inbox)
+    sent = svc.db.query("SELECT * FROM messages WHERE folder='已发送' ORDER BY date_ts")
+    assert [r["subject"] for r in sent] == ["已发1", "已发2"]
+    assert all(r["category"] == "sent" for r in sent)
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='垃圾箱'") == 0
+
+    row = svc.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
+    assert row["sent_folder"] == "已发送" and row["trash_folder"] == "垃圾箱" and row["imap_delimiter"] == "/"
+    assert row["last_sync_at"] and row["last_error"] is None
+    folder = svc.db.query_one("SELECT * FROM folders WHERE account_id=? AND name='INBOX'", (acc["id"],))
+    assert folder["last_uid"] == 5 and folder["uidvalidity"] == 100
+
+    # 网易系要求的 ID 命令在 SELECT 之前发送
+    cmds = [c.split() for c in state.commands]
+    id_idx = next(i for i, c in enumerate(cmds) if len(c) > 1 and c[1].upper() == "ID")
+    sel_idx = next(i for i, c in enumerate(cmds) if len(c) > 1 and c[1].upper() == "SELECT")
+    assert id_idx < sel_idx
+    assert any(len(c) > 1 and c[1].upper() == "LOGIN" for c in cmds)
+    # 拉取使用 BODY.PEEK[]，不改变服务器已读状态
+    assert any("BODY.PEEK[]" in " ".join(c) for c in cmds)
+    assert all(not m["flags"] for m in state.folders["INBOX"]["messages"].values())
+
+    overview = svc.overview()
+    assert overview["counts"]["inbox"] == 3 and overview["counts"]["unread"] == 3
+    assert overview["accounts"][0]["total"] == 3 and overview["accounts"][0]["unread"] == 3
+
+
+def test_incremental_sync_and_flag_sync(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("旧1", "a", date_ts=1700000001))
+    state.add_message("INBOX", make_raw("旧2", "b", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"]) == {"ok": True, "fetched": 2}
+
+    state.add_message("INBOX", make_raw("新1", "c", date_ts=1700000003), flags={"\\Seen"})
+    state.add_message("INBOX", make_raw("新2", "d", date_ts=1700000004))
+    assert svc.sync.sync_account(acc["id"]) == {"ok": True, "fetched": 2}
+    rows = svc.db.query("SELECT * FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["subject"] for r in rows] == ["旧1", "旧2", "新1", "新2"]
+    assert [r["uid"] for r in rows] == [1, 2, 3, 4]
+    assert rows[2]["seen"] == 1 and rows[3]["seen"] == 0
+    folder = svc.db.query_one("SELECT * FROM folders WHERE account_id=? AND name='INBOX'", (acc["id"],))
+    assert folder["last_uid"] == 4
+
+    # 服务器端已读/星标变化同步回本地（无新邮件时也会执行）
+    state.folders["INBOX"]["messages"][1]["flags"] |= {"\\Seen", "\\Flagged"}
+    state.folders["INBOX"]["messages"][3]["flags"] = set()
+    assert svc.sync.sync_account(acc["id"]) == {"ok": True, "fetched": 0}
+    rows = svc.db.query("SELECT uid, seen, flagged FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [(r["uid"], r["seen"], r["flagged"]) for r in rows] == [(1, 1, 1), (2, 0, 0), (3, 0, 0), (4, 0, 0)]
+
+
+def test_uidvalidity_reset_replaces_folder(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(3):
+        state.add_message("INBOX", make_raw(f"旧{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"])["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 3
+    old_files = {r["raw_path"] for r in svc.db.query("SELECT raw_path FROM messages WHERE folder='INBOX'")}
+
+    # 服务器重置 UIDVALIDITY 并重新编号
+    state.uidvalidity = 200
+    state.folders["INBOX"] = {"uidvalidity": 200, "next_uid": 1, "messages": {}, "special": ""}
+    state.add_message("INBOX", make_raw("重置后", "y", date_ts=1700000500))
+
+    assert svc.sync.sync_account(acc["id"]) == {"ok": True, "fetched": 1}
+    rows = svc.db.query("SELECT * FROM messages WHERE folder='INBOX'")
+    assert len(rows) == 1 and rows[0]["subject"] == "重置后" and rows[0]["uid"] == 1 and rows[0]["uidvalidity"] == 200
+    folder = svc.db.query_one("SELECT * FROM folders WHERE account_id=? AND name='INBOX'", (acc["id"],))
+    assert folder["uidvalidity"] == 200 and folder["last_uid"] == 1
+    new_path = rows[0]["raw_path"]
+    for rel in old_files - {new_path}:
+        assert not (svc.data_dir / rel).exists()
+    on_disk = {f"mail/{acc['id']}/{p.name}" for p in (svc.data_dir / "mail" / str(acc["id"])).glob("*.eml")}
+    assert on_disk == {new_path}
+
+
+def test_bulk_action_remote_and_local(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("待处理1", "a", date_ts=1700000001))
+    state.add_message("INBOX", make_raw("待处理2", "b", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"])["ok"]
+    rows = svc.db.query("SELECT id, uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    m1, m2 = rows[0]["id"], rows[1]["id"]
+
+    # 星标 / 已读 / 取消已读：同时更新服务器 FLAGS
+    assert svc.bulk_action([m1], "star") == {"ok": True, "updated": 1}
+    assert "\\Flagged" in state.folders["INBOX"]["messages"][1]["flags"]
+    assert svc.db.scalar("SELECT flagged FROM messages WHERE id=?", (m1,)) == 1
+
+    assert svc.bulk_action([m1, m2], "read") == {"ok": True, "updated": 2}
+    assert all("\\Seen" in state.folders["INBOX"]["messages"][u]["flags"] for u in (1, 2))
+    assert svc.db.scalar("SELECT SUM(seen) FROM messages") == 2
+
+    assert svc.bulk_action([m2], "unread") == {"ok": True, "updated": 1}
+    assert "\\Seen" not in state.folders["INBOX"]["messages"][2]["flags"]
+    assert svc.db.scalar("SELECT seen FROM messages WHERE id=?", (m2,)) == 0
+
+    assert svc.bulk_action([m1], "unstar") == {"ok": True, "updated": 1}
+    assert "\\Flagged" not in state.folders["INBOX"]["messages"][1]["flags"]
+
+    # 删除：MOVE 到垃圾箱并删除本地记录
+    assert svc.bulk_action([m1], "delete") == {"ok": True, "updated": 1}
+    assert state.count("INBOX") == 1 and state.count("垃圾箱") == 1
+    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (m1,)) is None
+    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (m2,)) is not None
+    assert any("MOVE" in c.upper() for c in state.commands)
+
+    # 本地邮件（uid 为空）只改本地，不连网
+    cmd_count = len(state.commands)
+    from xmail.store import ingest_message
+    local_id = ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", make_raw("本地", "x", date_ts=1700003000), uid=None)
+    assert svc.bulk_action([local_id], "star")["updated"] == 1
+    assert svc.db.scalar("SELECT flagged FROM messages WHERE id=?", (local_id,)) == 1
+    assert len(state.commands) == cmd_count
+    assert svc.bulk_action([local_id], "delete")["updated"] == 1
+    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (local_id,)) is None
+
+    with pytest.raises(Exception):
+        svc.bulk_action([], "read")
+    with pytest.raises(Exception):
+        svc.bulk_action([m2], "bogus")
+
+
+def test_demo_account_is_skipped_and_actions_local(service, fake_imap):
+    svc = service
+    cur = svc.db.execute(
+        "INSERT INTO accounts(email, display_name, provider, color, auth_type, secret_enc, imap_host, created_at) "
+        "VALUES('demo@example.com','演示','demo','#2f6f5e','none','','',?)",
+        (svc.db.now(),),
+    )
+    demo_id = int(cur.lastrowid)
+    from xmail.store import ingest_message
+    mid = ingest_message(svc.db, svc.data_dir, demo_id, "INBOX", make_raw("演示邮件", "x", date_ts=1700000000), uid=1)
+
+    assert svc.sync.request_sync(demo_id) == []
+    assert svc.sync.request_sync(None) == []
+    assert svc.sync.sync_account(demo_id) == {"ok": True, "skipped": True, "demo": True}
+    assert svc.list_accounts()[0]["is_demo"] is True
+
+    # 即使有 uid，演示账户的操作也仅作用于本地
+    assert svc.bulk_action([mid], "star") == {"ok": True, "updated": 1}
+    assert svc.db.scalar("SELECT flagged FROM messages WHERE id=?", (mid,)) == 1
+    assert svc.bulk_action([mid], "delete") == {"ok": True, "updated": 1}
+    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (mid,)) is None
+    assert fake_imap.state.commands == []
+
+
+def test_request_sync_background_and_errors(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("后台同步", "x", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    started = svc.sync.request_sync(acc["id"])
+    assert started == [acc["id"]]
+    assert _wait_sync(svc, acc["id"])
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 1
+    assert svc.sync.status()["errors"] == {}
+
+    # 登录失败：记录 last_error，不抛异常
+    bad = _account(svc, fake_imap, email="bad@example.com", username="bad@example.com", secret="wrong-secret")
+    res = svc.sync.sync_account(bad["id"])
+    assert res["ok"] is False and "登录失败" in res["error"]
+    row = svc.db.query_one("SELECT last_error FROM accounts WHERE id=?", (bad["id"],))
+    assert row["last_error"] and "登录失败" in row["last_error"]
+    assert str(bad["id"]) in svc.sync.status()["errors"]
+
+    # 账户不存在
+    assert svc.sync.sync_account(99999) == {"ok": False, "error": "账户不存在"}
+    with pytest.raises(Exception):
+        svc.sync.request_sync(99999)
+
+    # 已暂停的账户默认跳过，force=True 仍可同步
+    svc.update_account(bad["id"], {"enabled": False})
+    assert svc.sync.sync_account(bad["id"])["skipped"] is True
+    assert svc.sync.sync_account(bad["id"], force=True)["ok"] is False
+
+
+def test_service_test_account_with_fake_servers(service, fake_imap):
+    with FakeSMTPServer() as fake_smtp:
+        base = {
+            "email": "user@example.com",
+            "username": "user@example.com",
+            "secret": "app-secret",
+            "imap_host": "127.0.0.1",
+            "imap_port": fake_imap.port,
+            "imap_security": "none",
+            "smtp_host": "127.0.0.1",
+            "smtp_port": fake_smtp.port,
+            "smtp_security": "none",
+        }
+        res = service.test_account(base)
+        assert res["ok"] is True and res["imap_ok"] is True and res["smtp_ok"] is True
+        assert res["folders"] == 3 and res["sent_folder"] == "已发送" and res["trash_folder"] == "垃圾箱"
+
+        bad = service.test_account({**base, "secret": "wrong-secret"})
+        assert bad["ok"] is False and bad["imap_ok"] is False
+        assert "登录失败" in bad["imap_error"]
+        assert bad["smtp_ok"] is False and bad["smtp_error"] == ""
+
+        with pytest.raises(Exception):
+            service.test_account({**base, "email": "not-an-email"})
+        with pytest.raises(Exception):
+            service.test_account({**base, "secret": ""})
+        with pytest.raises(Exception):
+            service.test_account({**base, "imap_port": 70000})

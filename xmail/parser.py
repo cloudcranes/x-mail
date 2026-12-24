@@ -1,0 +1,623 @@
+"""邮件解析、HTML 清洗、正文文档渲染。"""
+from __future__ import annotations
+
+import base64
+import email
+import email.policy
+import email.utils
+import html as html_lib
+import re
+import time
+from datetime import timezone
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from .classifier import classify
+
+TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+ALLOWED_TAGS = {
+    "a", "abbr", "address", "article", "aside", "b", "bdi", "bdo", "big", "blockquote", "br",
+    "caption", "center", "cite", "code", "col", "colgroup", "dd", "del", "details", "dfn", "div",
+    "dl", "dt", "em", "figcaption", "figure", "font", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+    "header", "hr", "i", "img", "ins", "kbd", "li", "main", "mark", "nav", "ol", "p", "pre", "q",
+    "s", "samp", "section", "small", "span", "strike", "strong", "sub", "summary", "sup", "table",
+    "tbody", "td", "tfoot", "th", "thead", "time", "tr", "tt", "u", "ul", "var", "wbr",
+}
+VOID_TAGS = {"br", "col", "hr", "img", "wbr"}
+HTML_VOID_TAGS = VOID_TAGS | {"meta", "link", "base", "input", "area", "param", "source", "track", "embed"}
+TRANSPARENT_TAGS = {"html", "body", "head"}
+SKIP_CONTENT = {
+    "script", "iframe", "frame", "frameset", "object", "embed", "applet", "svg", "math",
+    "template", "noscript", "title", "meta", "link", "base", "form", "input", "button", "select",
+    "textarea", "option", "optgroup", "video", "audio", "source", "track", "canvas", "map", "area",
+    "param", "dialog", "slot",
+}
+GLOBAL_ATTRS = {"style", "class", "dir", "lang", "title", "align"}
+TAG_ATTRS: dict[str, set[str]] = {
+    "a": {"href", "name", "rel", "target"},
+    "img": {"src", "alt", "width", "height", "border", "referrerpolicy"},
+    "table": {"width", "height", "border", "cellpadding", "cellspacing", "bgcolor", "summary"},
+    "td": {"width", "height", "colspan", "rowspan", "valign", "bgcolor", "nowrap"},
+    "th": {"width", "height", "colspan", "rowspan", "valign", "bgcolor", "nowrap", "scope"},
+    "tr": {"valign", "bgcolor", "height"},
+    "font": {"color", "face", "size"},
+    "ol": {"start", "type", "reversed"},
+    "li": {"value"},
+    "time": {"datetime"},
+    "details": {"open"},
+    "col": {"span", "width"},
+    "colgroup": {"span", "width"},
+    "blockquote": {"cite"},
+    "q": {"cite"},
+}
+MAX_HTML = 1_500_000
+MAX_INLINE_IMAGE = 1_500_000
+MAX_BODY_TEXT = 300_000
+
+
+def collapse(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def normalize_mid(value: str) -> str:
+    value = (value or "").strip()
+    value = re.sub(r"[\r\n]+", " ", value)
+    if value.startswith("<") and value.endswith(">"):
+        value = value[1:-1].strip()
+    return value[:500]
+
+
+def parse_msg_ids(value: str) -> str:
+    ids = re.findall(r"<([^<>]+)>", value or "")
+    if not ids:
+        ids = [t for t in re.split(r"[\s,]+", (value or "").strip()) if "@" in t]
+    cleaned = [normalize_mid(x) for x in ids if normalize_mid(x)]
+    return " ".join(cleaned[:30])
+
+
+def sanitize_css(css: str) -> str:
+    css = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
+    css = css.replace("\\", "")
+    css = re.sub(r"(?is)@import\b[^;]*;?", "", css)
+    css = re.sub(r"(?is)@font-face\s*\{[^}]*\}", "", css)
+    css = re.sub(r"(?is)@charset\b[^;]*;?", "", css)
+    css = re.sub(r"(?is)url\s*\([^)]*\)", "none", css)
+    css = re.sub(r"(?is)(?:-webkit-)?image-set\s*\([^)]*\)", "none", css)
+    css = re.sub(r"(?is)expression\s*\([^)]*\)", "none", css)
+    css = re.sub(r"(?i)javascript\s*:", "", css)
+    css = re.sub(r"(?i)behavior\s*:[^;}]*;?", "", css)
+    css = re.sub(r"(?i)-moz-binding\s*:[^;}]*;?", "", css)
+    return css.strip()
+
+
+def _safe_style(value: str) -> str:
+    if not value:
+        return ""
+    if "\\" in value:
+        return ""
+    cleaned = sanitize_css(value)
+    low = cleaned.lower()
+    for bad in ("url(", "image-set(", "expression", "javascript:", "@import", "behavior", "-moz-binding"):
+        if bad in low:
+            return ""
+    return cleaned
+
+
+def _safe_href(value: str) -> str:
+    value = (value or "").strip()
+    if not value or any(ord(c) < 32 for c in value):
+        return ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme in ("http", "https"):
+        return value if parts.netloc else ""
+    if scheme in ("mailto", "tel"):
+        return value
+    return ""
+
+
+def _safe_img_src(value: str, inline_images: dict[str, str]) -> tuple[str, str]:
+    """返回 (类型, 值)：类型为 data / remote / cid / ''。"""
+    value = (value or "").strip()
+    if not value:
+        return "", ""
+    low = value.lower()
+    if low.startswith("cid:"):
+        key = unquote(value[4:]).strip().strip("<>").lower()
+        data = inline_images.get(key, "")
+        return ("data", data) if data else ("", "")
+    if low.startswith("data:"):
+        m = re.match(r"^data:image/(png|jpe?g|gif|webp);base64,([A-Za-z0-9+/=\s]+)$", value, re.I)
+        if m and len(value) <= MAX_INLINE_IMAGE * 1.4:
+            return "data", re.sub(r"\s+", "", value)
+        return "", ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "", ""
+    if parts.scheme.lower() in ("http", "https") and parts.netloc:
+        return "remote", value
+    return "", ""
+
+
+class _Sanitizer(HTMLParser):
+    def __init__(self, inline_images: dict[str, str]):
+        super().__init__(convert_charrefs=True)
+        self.inline_images = inline_images
+        self.blocked: list[str] = []
+        self.allowed: list[str] = []
+        self.skip_tag: str | None = None
+        self.skip_depth = 0
+        self.in_style = 0
+        self.style_buf: list[str] = []
+
+    def _emit(self, text: str) -> None:
+        self.blocked.append(text)
+        self.allowed.append(text)
+
+    def _attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> dict[str, str]:
+        allowed = GLOBAL_ATTRS | TAG_ATTRS.get(tag, set())
+        out: dict[str, str] = {}
+        for name, value in attrs:
+            name = (name or "").lower()
+            if name not in allowed or value is None:
+                continue
+            if name == "style":
+                cleaned = _safe_style(value)
+                if cleaned:
+                    out["style"] = cleaned
+            elif name in ("width", "height", "border", "cellpadding", "cellspacing", "colspan", "rowspan", "span", "start", "value", "size"):
+                v = value.strip()
+                if re.fullmatch(r"-?\d{1,5}(?:%|px)?", v):
+                    out[name] = v
+            elif name in ("target", "rel"):
+                continue
+            else:
+                out[name] = value.strip()[:2000]
+
+        return out
+
+    def _serialize(self, tag: str, attrs: dict[str, str], self_close: bool = False) -> str:
+        parts = [tag]
+        for k, v in attrs.items():
+            parts.append(f'{k}="{html_lib.escape(v, quote=True)}"')
+        return "<" + " ".join(parts) + (" />" if self_close else ">")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if self.skip_tag:
+            if tag == self.skip_tag and tag not in HTML_VOID_TAGS:
+                self.skip_depth += 1
+            return
+        if tag in SKIP_CONTENT:
+            if tag not in HTML_VOID_TAGS:
+                self.skip_tag = tag
+                self.skip_depth = 1
+            return
+        if tag in TRANSPARENT_TAGS:
+            return
+        if tag == "style":
+            self.in_style += 1
+            return
+        if tag not in ALLOWED_TAGS:
+            return
+        clean = self._attrs(tag, attrs)
+        if tag == "a":
+            href = _safe_href(clean.pop("href", ""))
+            if href:
+                clean["href"] = href
+                clean["target"] = "_blank"
+                clean["rel"] = "noopener noreferrer nofollow"
+            self._emit(self._serialize("a", clean))
+            return
+        if tag == "img":
+            kind, src = _safe_img_src(clean.pop("src", ""), self.inline_images)
+            if not src:
+                return
+            clean.setdefault("referrerpolicy", "no-referrer")
+            if kind == "remote":
+                blocked = dict(clean)
+                blocked["src"] = TRANSPARENT_GIF
+                blocked["data-xmail-src"] = src
+                blocked["data-xmail-blocked"] = "1"
+                self.blocked.append(self._serialize("img", blocked, True))
+                allowed = dict(clean)
+                allowed["src"] = src
+                self.allowed.append(self._serialize("img", allowed, True))
+            else:
+                clean["src"] = src
+                self._emit(self._serialize("img", clean, True))
+            return
+        self._emit(self._serialize(tag, clean))
+        if tag in VOID_TAGS:
+            pass
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag.lower() not in VOID_TAGS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self.skip_tag:
+            if tag == self.skip_tag:
+                self.skip_depth -= 1
+                if self.skip_depth <= 0:
+                    self.skip_tag = None
+                    self.skip_depth = 0
+            return
+        if tag == "style" and self.in_style:
+            self.in_style -= 1
+            if self.in_style == 0:
+                css = sanitize_css("".join(self.style_buf))
+                self.style_buf.clear()
+                if css:
+                    self._emit("<style>" + css + "</style>")
+            return
+        if tag in ALLOWED_TAGS and tag not in VOID_TAGS and tag not in TRANSPARENT_TAGS:
+            self._emit(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_tag:
+            return
+        if self.in_style:
+            self.style_buf.append(data)
+            return
+        self._emit(html_lib.escape(data, quote=False))
+
+    def handle_comment(self, data: str) -> None:
+        return
+
+    def handle_decl(self, decl: str) -> None:
+        return
+
+    def handle_pi(self, data: str) -> None:
+        return
+
+    def unknown_decl(self, data: str) -> None:
+        return
+
+
+def sanitize_email_html(html_text: str, inline_images: dict[str, str] | None = None) -> tuple[str, str]:
+    """返回 (拦截远程图片版, 允许远程图片版) 两个安全的 HTML 片段。"""
+    parser = _Sanitizer(inline_images or {})
+    try:
+        parser.feed(html_text[:MAX_HTML])
+        parser.close()
+        if parser.in_style and parser.style_buf:
+            css = sanitize_css("".join(parser.style_buf))
+            if css:
+                parser._emit("<style>" + css + "</style>")
+    except Exception:  # noqa: BLE001
+        pass
+    return "".join(parser.blocked), "".join(parser.allowed)
+
+
+def strip_html(html_text: str) -> str:
+    class _Text(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.parts: list[str] = []
+            self.skip = 0
+
+        def handle_starttag(self, tag: str, attrs: Any) -> None:
+            if tag.lower() in ("script", "style", "head"):
+                self.skip += 1
+            elif tag.lower() in ("br", "p", "div", "tr", "li"):
+                self.parts.append("\n")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() in ("script", "style", "head") and self.skip:
+                self.skip -= 1
+            elif tag.lower() in ("p", "div", "tr", "li"):
+                self.parts.append("\n")
+
+        def handle_data(self, data: str) -> None:
+            if not self.skip:
+                self.parts.append(data)
+
+    p = _Text()
+    try:
+        p.feed(html_text or "")
+        p.close()
+    except Exception:  # noqa: BLE001
+        return collapse(re.sub(r"<[^>]+>", " ", html_text or ""))
+    text = "".join(p.parts)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+def text_to_html(text: str) -> str:
+    text = text or ""
+    url_re = re.compile(r"(https?://[^\s<]+)")
+    parts: list[str] = []
+    pos = 0
+    for m in url_re.finditer(text):
+        parts.append(html_lib.escape(text[pos:m.start()], quote=False))
+        raw_url = m.group(1)
+        url = raw_url.rstrip(".,;:!?)」』】")
+        tail = raw_url[len(url):]
+        parts.append(
+            f'<a href="{html_lib.escape(url, quote=True)}" target="_blank" '
+            f'rel="noopener noreferrer nofollow">{html_lib.escape(url, quote=False)}</a>'
+        )
+        parts.append(html_lib.escape(tail, quote=False))
+        pos = m.end()
+    parts.append(html_lib.escape(text[pos:], quote=False))
+    return '<div class="xmail-plain">' + "".join(parts).replace("\n", "<br>") + "</div>"
+
+
+EMAIL_DOC_CSS = """
+html,body{margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+font-size:15px;line-height:1.72;color:#20241f;background:#ffffff;padding:22px 26px 34px;word-break:break-word;overflow-wrap:anywhere;}
+body *{max-width:100%;box-sizing:border-box}
+img{max-width:100%;height:auto}
+img[data-xmail-blocked]{outline:1px dashed #d8d4c8;outline-offset:-1px;min-width:8px;min-height:8px;background:#f6f4ee}
+table{border-collapse:collapse}
+a{color:#1f6b58}
+blockquote{margin:10px 0;padding:2px 0 2px 14px;border-left:3px solid #d9d4c7;color:#5a625c}
+pre{white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}
+.xmail-plain{white-space:pre-wrap;font-family:inherit}
+h1,h2,h3,h4{line-height:1.35}
+"""
+
+
+def render_email_document(fragment: str, allow_remote: bool = False) -> str:
+    img_src = "data: https: http:" if allow_remote else "data:"
+    csp = (
+        "default-src 'none'; "
+        f"img-src {img_src}; "
+        "style-src 'unsafe-inline'; font-src data:; media-src 'none'; "
+        "form-action 'none'; base-uri 'none'"
+    )
+    return (
+        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
+        f"<style>{EMAIL_DOC_CSS}</style></head><body>{fragment or ''}</body></html>"
+    )
+
+
+# ---------- 解析原始邮件 ----------
+
+def _hdr(msg: Any, name: str) -> str:
+    try:
+        value = msg.get(name)
+    except Exception:  # noqa: BLE001
+        return ""
+    if value is None:
+        return ""
+    try:
+        return collapse(str(value))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _addresses(msg: Any, name: str) -> list[dict[str, str]]:
+    try:
+        header = msg.get(name)
+    except Exception:  # noqa: BLE001
+        return []
+    if header is None:
+        return []
+    out: list[dict[str, str]] = []
+    addrs = getattr(header, "addresses", None)
+    if addrs is not None:
+        for a in addrs:
+            email_addr = (getattr(a, "addr_spec", "") or "").strip()
+            if email_addr:
+                out.append({"name": collapse(getattr(a, "display_name", "") or ""), "email": email_addr})
+        if out:
+            return out
+    try:
+        pairs = email.utils.getaddresses([str(header)])
+    except Exception:  # noqa: BLE001
+        pairs = []
+    for n, e in pairs:
+        if e:
+            out.append({"name": collapse(n), "email": e.strip()})
+    return out
+
+
+def _payload_bytes(part: Any) -> bytes:
+    try:
+        data = part.get_payload(decode=True)
+    except Exception:  # noqa: BLE001
+        data = None
+    if data is None:
+        try:
+            raw = part.get_payload()
+            data = raw.encode("utf-8", "replace") if isinstance(raw, str) else b""
+        except Exception:  # noqa: BLE001
+            data = b""
+    return data if isinstance(data, bytes) else b""
+
+
+def _decode_text_part(part: Any) -> str:
+    data = _payload_bytes(part)
+    if not data:
+        return ""
+    charsets: list[str] = []
+    try:
+        cs = part.get_content_charset()
+        if cs:
+            charsets.append(cs)
+    except Exception:  # noqa: BLE001
+        pass
+    charsets += ["utf-8", "gb18030", "latin-1"]
+    for cs in charsets:
+        try:
+            return data.decode(cs, "replace").replace("\x00", "")
+        except (LookupError, UnicodeError):
+            continue
+    return data.decode("utf-8", "replace").replace("\x00", "")
+
+
+def _analyze(msg: Any) -> dict[str, Any]:
+    plain = ""
+    html_body = ""
+    attachments: list[dict[str, Any]] = []
+    inline_images: dict[str, str] = {}
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = (part.get_content_type() or "application/octet-stream").lower()
+        try:
+            disp = (part.get_content_disposition() or "").lower()
+        except Exception:  # noqa: BLE001
+            disp = ""
+        cid = _hdr(part, "Content-ID").strip().strip("<>")
+        try:
+            filename = part.get_filename()
+        except Exception:  # noqa: BLE001
+            filename = None
+        if filename:
+            filename = collapse(str(filename))[:255]
+        is_text = ctype in ("text/plain", "text/html")
+        if disp == "attachment" or (filename and disp != "inline" and not is_text) or (filename and is_text and disp == "attachment"):
+            data = _payload_bytes(part)
+            attachments.append({
+                "filename": filename or f"附件{len(attachments) + 1}",
+                "content_type": ctype,
+                "data": data,
+                "inline": False,
+                "content_id": cid,
+            })
+            continue
+        if cid and ctype.startswith("image/"):
+            data = _payload_bytes(part)
+            if len(data) <= MAX_INLINE_IMAGE and ctype in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+                b64 = base64.b64encode(data).decode("ascii")
+                inline_images[cid.lower()] = f"data:{ctype};base64,{b64}"
+                attachments.append({
+                    "filename": filename or "内嵌图片",
+                    "content_type": ctype,
+                    "data": data,
+                    "inline": True,
+                    "content_id": cid,
+                })
+            else:
+                attachments.append({
+                    "filename": filename or f"图片{len(attachments) + 1}",
+                    "content_type": ctype,
+                    "data": data,
+                    "inline": False,
+                    "content_id": cid,
+                })
+            continue
+        if ctype == "text/plain" and not plain:
+            plain = _decode_text_part(part).rstrip("\r\n")
+        elif ctype == "text/html" and not html_body:
+            html_body = _decode_text_part(part)
+        elif filename:
+            attachments.append({
+                "filename": filename,
+                "content_type": ctype,
+                "data": _payload_bytes(part),
+                "inline": False,
+                "content_id": cid,
+            })
+    return {"plain": plain, "html": html_body, "attachments": attachments, "inline_images": inline_images}
+
+
+def parse_raw_message(raw: bytes) -> dict[str, Any]:
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+    except Exception:  # noqa: BLE001
+        msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+    subject = _hdr(msg, "Subject")[:1000]
+    from_list = _addresses(msg, "From")
+    if from_list:
+        sender_name = from_list[0]["name"]
+        sender_email = from_list[0]["email"]
+    else:
+        sender_name, sender_email = "", ""
+    if not sender_name:
+        sender_name = sender_email.split("@")[0] if sender_email else "未知发件人"
+    to_list = _addresses(msg, "To")
+    cc_list = _addresses(msg, "Cc")
+    message_id = normalize_mid(_hdr(msg, "Message-ID"))
+    in_reply_to = parse_msg_ids(_hdr(msg, "In-Reply-To"))
+    refs = parse_msg_ids(_hdr(msg, "References"))
+    raw_date = _hdr(msg, "Date")[:200]
+    date_ts = 0
+    if raw_date:
+        try:
+            dt = email.utils.parsedate_to_datetime(raw_date)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                date_ts = int(dt.timestamp())
+        except Exception:  # noqa: BLE001
+            date_ts = 0
+    if date_ts <= 0:
+        date_ts = int(time.time())
+    headers = {
+        "list-unsubscribe": _hdr(msg, "List-Unsubscribe")[:500],
+        "list-id": _hdr(msg, "List-ID")[:300],
+        "precedence": _hdr(msg, "Precedence")[:50],
+        "auto-submitted": _hdr(msg, "Auto-Submitted")[:50],
+    }
+    parts = _analyze(msg)
+    plain_text = parts["plain"][:MAX_BODY_TEXT]
+    html_raw = parts["html"]
+    if html_raw:
+        html_blocked, html_allowed = sanitize_email_html(html_raw, parts["inline_images"])
+    else:
+        fallback = text_to_html(plain_text)
+        html_blocked = html_allowed = fallback
+    derived_text = plain_text.strip() or strip_html(html_raw)
+    attachments_meta = []
+    for idx, a in enumerate(parts["attachments"]):
+        attachments_meta.append({
+            "idx": idx,
+            "filename": a["filename"],
+            "content_type": a["content_type"],
+            "size": len(a["data"]),
+            "inline": bool(a["inline"]),
+            "content_id": a["content_id"],
+        })
+    has_attachments = any(not a["inline"] for a in parts["attachments"])
+    snippet_source = re.sub(r"\s+", " ", derived_text).strip()
+    snippet = snippet_source[:160]
+    category, code = classify(subject, derived_text, sender_email, sender_name, headers)
+    return {
+        "subject": subject,
+        "sender_name": sender_name[:200],
+        "sender_email": sender_email[:320],
+        "recipients_to": to_list,
+        "recipients_cc": cc_list,
+        "message_id": message_id,
+        "in_reply_to": in_reply_to,
+        "refs": refs,
+        "date_ts": date_ts,
+        "date_raw": raw_date,
+        "snippet": snippet,
+        "body_text": plain_text,
+        "body_html": html_blocked,
+        "body_html_images": html_allowed,
+        "has_attachments": has_attachments,
+        "attachments": attachments_meta,
+        "code_value": code,
+        "category": category,
+        "size": len(raw),
+    }
+
+
+def extract_attachment(raw: bytes, idx: int) -> tuple[str, str, bytes] | None:
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+    except Exception:  # noqa: BLE001
+        msg = email.message_from_bytes(raw, policy=email.policy.compat32)
+    parts = _analyze(msg)
+    atts = parts["attachments"]
+    if 0 <= idx < len(atts):
+        a = atts[idx]
+        return a["filename"], a["content_type"], a["data"]
+    return None

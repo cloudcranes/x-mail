@@ -1,0 +1,21 @@
+services:
+  x-mail:
+    image: ghcr.io/cloudcranes/x-mail:${XMAIL_TAG:-latest}
+    container_name: x-mail
+    restart: unless-stopped
+    ports:
+      - "${XMAIL_HOST_PORT:-8790}:8790"
+    environment:
+      XMAIL_PASSWORD: ${XMAIL_PASSWORD:?请在 .env 中设置 XMAIL_PASSWORD}
+      XMAIL_PUBLIC_URL: ${XMAIL_PUBLIC_URL:-}
+      XMAIL_SYNC_INTERVAL: ${XMAIL_SYNC_INTERVAL:-300}
+      XMAIL_INITIAL_SYNC: ${XMAIL_INITIAL_SYNC:-80}
+      XMAIL_LOG_LEVEL: ${XMAIL_LOG_LEVEL:-INFO}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8790/api/health', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
