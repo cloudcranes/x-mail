@@ -762,10 +762,12 @@
     if (w.oauthBusy) return;
     captureWizardForm();
     const hint = w.form && w.form.email ? w.form.email : '';
+    const p = providerByKey(w.provider);
+    const provider = (p && p.oauth_provider) || w.provider;
     w.oauthBusy = true; w.error = '';
     renderWizard();
     try {
-      const res = await api('/api/oauth/' + w.provider + '/start', { method: 'POST', body: { login_hint: hint } });
+      const res = await api('/api/oauth/' + provider + '/start', { method: 'POST', body: { login_hint: hint } });
       if (res && res.url) {
         window.location.href = res.url;
         return;
