@@ -102,10 +102,10 @@ docker compose up -d
 ### 配置 Microsoft OAuth
 
 1. 在 [Azure Portal](https://portal.azure.com/) → Microsoft Entra ID → 应用注册，新建应用。
-2. 添加 **Web** 平台重定向 URI：`http(s)://<你的地址>/api/oauth/callback`。
-3. 在 API 权限中添加委托权限：`offline_access`、`openid`、`email`，以及 Office 365 Exchange Online 的 `IMAP.AccessAsUser.All`、`SMTP.Send`，并授予管理员同意。
+2. 支持的账户类型选择 **任何组织目录中的账户和个人 Microsoft 账户**，添加 **Web** 平台重定向 URI：`http(s)://<你的地址>/api/oauth/callback`。
+3. 在 API 权限中添加委托权限：`offline_access`、`openid`、`email`、`profile`，Microsoft Graph 的 `Mail.Send`，以及 Office 365 Exchange Online 的 `IMAP.AccessAsUser.All`、`SMTP.Send`，并授予管理员同意。
 4. 在「证书和密码」创建客户端密码，把应用程序(客户端) ID 与密码值填入页面「设置 → 授权登录 → Microsoft」（或环境变量）。
-5. 在「添加邮箱账户 → Outlook → 使用 Microsoft 授权登录」完成授权。
+5. 在「添加邮箱账户 → Outlook → 使用 Microsoft 授权登录」完成授权。收信走 IMAP XOAUTH2；Outlook OAuth 账户发信走 Microsoft Graph `sendMail`，不依赖本机 SMTP 端口。
 
 > OAuth 回调地址由当前请求的 `Host`（或 `XMAIL_PUBLIC_URL`）生成，可在「设置 → 授权登录」顶部看到并复制。
 

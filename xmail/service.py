@@ -1,6 +1,7 @@
 """业务服务层：账户、邮件查询、操作、发信、附件。"""
 from __future__ import annotations
 
+import base64
 import email.policy
 import json
 import mimetypes
@@ -20,7 +21,7 @@ from .config import Config
 from .crypto import Crypto
 from .db import Database
 from .imap_client import MailError, describe_error
-from .oauth import PROVIDERS as OAUTH_PROVIDERS, OAuthError, OAuthManager
+from .oauth import PROVIDERS as OAUTH_PROVIDERS, GraphError, OAuthError, OAuthManager, graph_send_mail
 from .parser import extract_attachment, render_email_document, sanitize_email_html, strip_html, text_to_html
 from .providers import ACCOUNT_COLORS, PROVIDERS, detect_provider, provider_public
 from .store import _remove_raw, ingest_message, raw_abs
@@ -660,6 +661,60 @@ class MailService:
             out.append((re.sub(r"[\r\n]", " ", name or "").strip()[:120], addr))
         return out
 
+    def _send_outlook_graph(
+        self, account: Any, account_id: int, to: list[tuple[str, str]], cc: list[tuple[str, str]], bcc: list[tuple[str, str]],
+        subject: str, text: str, html_clean: str, attachments: list[dict[str, Any]], reply_mid: str, reply_refs: str,
+    ) -> str:
+        def recipients_json(items: list[tuple[str, str]]) -> list[dict[str, Any]]:
+            out = []
+            for name, addr in items:
+                email_address: dict[str, str] = {"address": addr}
+                if name:
+                    email_address["name"] = name
+                out.append({"emailAddress": email_address})
+            return out
+
+        message: dict[str, Any] = {
+            "subject": subject,
+            "body": {"contentType": "HTML" if html_clean else "Text", "content": html_clean or text},
+        }
+        if to:
+            message["toRecipients"] = recipients_json(to)
+        if cc:
+            message["ccRecipients"] = recipients_json(cc)
+        if bcc:
+            message["bccRecipients"] = recipients_json(bcc)
+        headers = []
+        if reply_mid:
+            headers.append({"name": "In-Reply-To", "value": f"<{reply_mid}>"})
+        if reply_refs:
+            headers.append({"name": "References", "value": " ".join(f"<{r}>" for r in reply_refs.split())})
+        if headers:
+            message["internetMessageHeaders"] = headers
+        if attachments:
+            file_attachments = []
+            for att in attachments:
+                ctype = att["content_type"] or "application/octet-stream"
+                if "/" not in ctype:
+                    ctype = "application/octet-stream"
+                file_attachments.append({
+                    "@odata.type": "#microsoft.graph.fileAttachment",
+                    "name": att["filename"],
+                    "contentType": ctype,
+                    "contentBytes": base64.b64encode(att["data"]).decode("ascii"),
+                })
+            message["attachments"] = file_attachments
+        if len(json.dumps(message).encode("utf-8")) > 4_000_000:
+            raise ApiError("Outlook 通过 Microsoft Graph 发信时，附件编码后的邮件整体不能超过约 4 MB", 413)
+        token = self.oauth.get_graph_token(account)
+        try:
+            return graph_send_mail(token, message)
+        except GraphError as exc:
+            if exc.status != 401:
+                raise
+            self.oauth.invalidate(account_id)
+            return graph_send_mail(self.oauth.get_graph_token(account, force=True), message)
+
     def _smtp_auth(self, account: Any) -> tuple[str, str]:
         if account["auth_type"] == "oauth2":
             return "", self.oauth.get_access_token(account)
@@ -761,28 +816,40 @@ class MailService:
                 raise ApiError(f"附件「{att['filename']}」无法添加：{exc}") from exc
         raw = msg.as_bytes(policy=email.policy.SMTP)
         recipients = [a for _, a in to] + [a for _, a in cc] + [a for _, a in bcc]
-        username = account["username"] or account["email"]
-        secret, token = self._smtp_auth(account)
-        try:
+        if account["provider"] == "outlook" and account["auth_type"] == "oauth2":
+            # Outlook OAuth 账户走 Microsoft Graph 发信：不依赖 SMTP 端口，并可避免已发送副本 message-id 不一致
             try:
-                smtp_client.send_raw(
-                    account["smtp_host"], int(account["smtp_port"]), account["smtp_security"],
-                    username, secret, account["email"], recipients, raw,
-                    auth_type=account["auth_type"], oauth_token=token,
+                graph_mid = self._send_outlook_graph(
+                    account, account_id, to, cc, bcc, subject, text, html_clean, attachments, reply_mid, reply_refs,
                 )
-            except MailError as exc:
-                if account["auth_type"] == "oauth2" and ("登录" in str(exc) or "auth" in str(exc).lower()):
-                    self.oauth.invalidate(account_id)
-                    secret, token = self._smtp_auth(account)
+            except (OAuthError, MailError, ValueError) as exc:
+                raise ApiError(str(exc), 502) from exc
+            if graph_mid:
+                msg.replace_header("Message-ID", graph_mid)
+                raw = msg.as_bytes(policy=email.policy.SMTP)
+        else:
+            username = account["username"] or account["email"]
+            secret, token = self._smtp_auth(account)
+            try:
+                try:
                     smtp_client.send_raw(
                         account["smtp_host"], int(account["smtp_port"]), account["smtp_security"],
                         username, secret, account["email"], recipients, raw,
                         auth_type=account["auth_type"], oauth_token=token,
                     )
-                else:
-                    raise
-        except (MailError, OAuthError, ValueError) as exc:
-            raise ApiError(str(exc), 502) from exc
+                except MailError as exc:
+                    if account["auth_type"] == "oauth2" and ("登录" in str(exc) or "auth" in str(exc).lower()):
+                        self.oauth.invalidate(account_id)
+                        secret, token = self._smtp_auth(account)
+                        smtp_client.send_raw(
+                            account["smtp_host"], int(account["smtp_port"]), account["smtp_security"],
+                            username, secret, account["email"], recipients, raw,
+                            auth_type=account["auth_type"], oauth_token=token,
+                        )
+                    else:
+                        raise
+            except (MailError, OAuthError, ValueError) as exc:
+                raise ApiError(str(exc), 502) from exc
 
         # 本地保存一份已发送副本；后续同步已发送文件夹时按 Message-ID 去重合并
         folder = account["sent_folder"] or "Sent"

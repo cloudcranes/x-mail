@@ -20,6 +20,12 @@ class OAuthError(Exception):
     pass
 
 
+class GraphError(OAuthError):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = int(status or 0)
+
+
 PROVIDERS: dict[str, dict[str, str]] = {
     "google": {
         "label": "Google",
@@ -40,43 +46,47 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "authorize_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
         "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
         "userinfo_url": "https://graph.microsoft.com/oidc/userinfo",
-        "scope": "offline_access openid email https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+        "scope": "offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send",
+        # 授权页一次收集两个资源的同意；令牌按资源分别获取（Microsoft 不允许单个令牌跨资源）
+        "authorize_scope": "offline_access openid email profile https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send https://graph.microsoft.com/Mail.Send",
+        "graph_scope": "https://graph.microsoft.com/Mail.Send offline_access",
         "imap_host": "outlook.office365.com",
         "imap_port": "993",
         "imap_security": "ssl",
         "smtp_host": "smtp.office365.com",
         "smtp_port": "587",
         "smtp_security": "starttls",
-        "help": "在 Azure Portal 注册应用（Web 平台），授予 Microsoft Graph 委托权限 offline_access、openid、email，以及 Office 365 Exchange Online 的 IMAP.AccessAsUser.All、SMTP.Send，并创建客户端密码。",
+        "help": "在 Azure Portal 注册应用（Web 平台，账户类型需支持个人 Microsoft 账户），授予 Microsoft Graph 委托权限 offline_access、openid、email、profile、Mail.Send 以及 Office 365 Exchange Online 的 IMAP.AccessAsUser.All、SMTP.Send，并创建客户端密码。",
     },
 }
 
 
 def _http_post_form(url: str, data: dict[str, str]) -> dict[str, Any]:
     body = urllib.parse.urlencode(data).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "User-Agent": "x-mail/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+        "User-Agent": "x-mail/1.0",
+    }
+    raw = ""
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         try:
-            payload = json.loads(raw)
-            desc = payload.get("error_description") or payload.get("error") or raw
-        except Exception:  # noqa: BLE001
-            desc = raw
-        raise OAuthError(f"OAuth 服务返回错误：{str(desc)[:240]}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise OAuthError(f"无法连接 OAuth 服务：{exc}") from exc
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            last_exc = None
+            break
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            last_exc = None
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+    if last_exc is not None:
+        raise OAuthError(f"无法连接 OAuth 服务：{last_exc}") from last_exc
     try:
         payload = json.loads(raw)
     except Exception as exc:  # noqa: BLE001
@@ -118,6 +128,7 @@ class OAuthManager:
         self.crypto = crypto
         self.config = config
         self._tokens: dict[int, tuple[str, float]] = {}
+        self._graph_tokens: dict[int, tuple[str, float]] = {}
         self._states: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -204,7 +215,7 @@ class OAuthManager:
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": p["scope"],
+            "scope": p.get("authorize_scope") or p["scope"],
             "state": state,
             "response_mode": "query",
         }
@@ -233,7 +244,7 @@ class OAuthManager:
             raise OAuthError("OAuth 未返回 access_token")
         return tokens
 
-    def refresh(self, provider: str, refresh_token: str) -> dict[str, Any]:
+    def refresh(self, provider: str, refresh_token: str, scope: str = "") -> dict[str, Any]:
         p = PROVIDERS[provider]
         client_id, secret = self.credentials(provider)
         data = {
@@ -243,7 +254,7 @@ class OAuthManager:
             "grant_type": "refresh_token",
         }
         if provider == "microsoft":
-            data["scope"] = p["scope"]
+            data["scope"] = scope or p["scope"]
         tokens = _http_post_form(p["token_url"], data)
         if not tokens.get("access_token"):
             raise OAuthError("OAuth 刷新未返回 access_token")
@@ -264,25 +275,35 @@ class OAuthManager:
 
     # ---------- 访问令牌缓存 ----------
     def get_access_token(self, account: Any, force: bool = False) -> str:
+        return self._get_token(account, self._tokens, "", force)
+
+    def get_graph_token(self, account: Any, force: bool = False) -> str:
+        """用同一刷新令牌换取 Microsoft Graph 访问令牌（用于 Outlook 发信）。"""
+        return self._get_token(account, self._graph_tokens, "graph_scope", force)
+
+    def _get_token(self, account: Any, cache: dict[int, tuple[str, float]], scope_key: str, force: bool) -> str:
         account_id = int(account["id"])
         provider = account["provider"]
         if provider not in PROVIDERS:
             provider = (MAIL_PROVIDERS.get(provider) or {}).get("oauth_provider", "")
         if provider not in PROVIDERS:
             raise OAuthError("该账户不是 OAuth 账户")
+        scope = PROVIDERS[provider].get(scope_key, "") if scope_key else ""
+        if scope_key and not scope:
+            raise OAuthError("该账户不支持 Microsoft Graph 授权")
         now = time.time()
         with self._lock:
-            cached = self._tokens.get(account_id)
+            cached = cache.get(account_id)
             if cached and not force and cached[1] - now > 90:
                 return cached[0]
         refresh_token = self.crypto.decrypt(account["secret_enc"] or "")
         if not refresh_token:
             raise OAuthError("OAuth 刷新令牌缺失，请重新授权该邮箱")
-        tokens = self.refresh(provider, refresh_token)
+        tokens = self.refresh(provider, refresh_token, scope)
         access = tokens["access_token"]
         expires_in = float(tokens.get("expires_in", 3600) or 3600)
         with self._lock:
-            self._tokens[account_id] = (access, now + expires_in)
+            cache[account_id] = (access, now + expires_in)
         new_refresh = tokens.get("refresh_token")
         if new_refresh and new_refresh != refresh_token:
             self.db.execute("UPDATE accounts SET secret_enc=? WHERE id=?", (self.crypto.encrypt(new_refresh), account_id))
@@ -291,3 +312,45 @@ class OAuthManager:
     def invalidate(self, account_id: int) -> None:
         with self._lock:
             self._tokens.pop(int(account_id), None)
+            self._graph_tokens.pop(int(account_id), None)
+
+
+def graph_send_mail(access_token: str, message: dict[str, Any]) -> str:
+    """通过 Microsoft Graph 创建草稿并发送，返回服务端分配的 internetMessageId。"""
+    created = _graph_request("POST", "https://graph.microsoft.com/v1.0/me/messages", access_token, message)
+    draft_id = str(created.get("id") or "")
+    if not draft_id:
+        raise GraphError("Microsoft Graph 未返回草稿 ID")
+    _graph_request(
+        "POST",
+        "https://graph.microsoft.com/v1.0/me/messages/" + urllib.parse.quote(draft_id, safe="") + "/send",
+        access_token,
+    )
+    return str(created.get("internetMessageId") or "")
+
+
+def _graph_request(method: str, url: str, access_token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json", "User-Agent": "x-mail/1.0"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            err = json.loads(raw).get("error") or {}
+            desc = err.get("message") or raw
+        except Exception:  # noqa: BLE001
+            desc = raw
+        raise GraphError(f"Microsoft Graph 返回错误（{exc.code}）：{str(desc)[:240]}", exc.code) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise GraphError(f"无法连接 Microsoft Graph 服务：{exc}") from exc
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return {}

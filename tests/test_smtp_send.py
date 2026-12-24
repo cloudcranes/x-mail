@@ -1,13 +1,17 @@
 """发信与附件上传测试（基于本机假 SMTP 服务器）。"""
 from __future__ import annotations
 
+import base64
 import email
 import email.policy
+import json
 
 import pytest
 
+import xmail.oauth as oauth_module
 from fakes import FakeSMTPServer
 from helpers import add_account, make_raw
+from xmail.oauth import GraphError
 from xmail.service import ApiError
 from xmail.store import ingest_message
 
@@ -194,3 +198,113 @@ def test_upload_helpers(service):
     svc.delete_upload(up2["id"])
     assert not (svc.data_dir / "uploads" / f"{up2['id']}.bin").exists()
     svc.delete_upload("0" * 32)  # 不存在也不报错
+
+
+def _outlook_account(svc) -> dict:
+    svc.oauth.save_credentials("microsoft", "ms-cid", "ms-sec")
+    header = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps({"email": "out@outlook.com"}).encode()).decode().rstrip("=")
+    return svc.create_oauth_account("microsoft", {
+        "access_token": "at-0", "refresh_token": "rt-0", "id_token": f"{header}.{body}.sig",
+    })
+
+
+def test_send_outlook_oauth_via_graph(service, monkeypatch):
+    svc = service
+    post_calls = []
+
+    def fake_post(url, data):
+        post_calls.append(dict(data))
+        return {"access_token": "gt-1", "expires_in": 3600}
+
+    monkeypatch.setattr(oauth_module, "_http_post_form", fake_post)
+    acc = _outlook_account(svc)
+    sent = []
+
+    def fake_graph_send(token, message):
+        sent.append((token, message))
+        return "<graph-mid@outlook.com>"
+
+    monkeypatch.setattr("xmail.service.graph_send_mail", fake_graph_send)
+    up = svc.create_upload("报告.pdf", "application/pdf", b"%PDF-1.4 test")
+    orig_id = ingest_message(
+        svc.db, svc.data_dir, acc["id"], "INBOX",
+        make_raw("原邮件", "正文", message_id="<orig@example.com>", references="<root@example.com>", date_ts=1700000000),
+        uid=1,
+    )
+
+    res = svc.send_message({
+        "account_id": acc["id"],
+        "to": "Alice <alice@example.com>",
+        "cc": "cc@example.com",
+        "bcc": "bcc@example.com",
+        "subject": "Re: 测试",
+        "text": "你好",
+        "html": '<p>你好 <script>alert(1)</script><b>世界</b></p>',
+        "attachments": [up["id"]],
+        "reply_to_id": orig_id,
+    })
+    assert res["ok"] is True and res["message_id"] == "<graph-mid@outlook.com>"
+    # 用同一刷新令牌换取 Graph 令牌（单资源 scope）
+    assert post_calls[-1]["scope"] == oauth_module.PROVIDERS["microsoft"]["graph_scope"]
+    assert post_calls[-1]["refresh_token"] == "rt-0"
+    assert len(sent) == 1 and sent[0][0] == "gt-1"
+    message = sent[0][1]
+    assert message["subject"] == "Re: 测试"
+    assert message["body"]["contentType"] == "HTML"
+    assert "<b>世界</b>" in message["body"]["content"] and "script" not in message["body"]["content"]
+    assert message["toRecipients"] == [{"emailAddress": {"address": "alice@example.com", "name": "Alice"}}]
+    assert message["ccRecipients"] == [{"emailAddress": {"address": "cc@example.com"}}]
+    assert message["bccRecipients"] == [{"emailAddress": {"address": "bcc@example.com"}}]
+    assert message["internetMessageHeaders"] == [
+        {"name": "In-Reply-To", "value": "<orig@example.com>"},
+        {"name": "References", "value": "<root@example.com> <orig@example.com>"},
+    ]
+    att = message["attachments"][0]
+    assert att["@odata.type"] == "#microsoft.graph.fileAttachment" and att["name"] == "报告.pdf"
+    assert att["contentType"] == "application/pdf"
+    assert base64.b64decode(att["contentBytes"]) == b"%PDF-1.4 test"
+
+    # 本地已发送副本使用 Graph 分配的 Message-ID，后续同步 Sent 时可按 message_id 去重
+    row = svc.db.query_one("SELECT * FROM messages WHERE folder='Sent' AND uid IS NULL")
+    assert row is not None and row["message_id"] == "graph-mid@outlook.com" and row["category"] == "sent"
+    raw = (svc.data_dir / row["raw_path"]).read_bytes()
+    assert b"Message-ID: <graph-mid@outlook.com>" in raw
+    assert svc.db.query_one("SELECT id FROM uploads WHERE id=?", (up["id"],)) is None
+
+
+def test_send_outlook_graph_retries_on_401(service, monkeypatch):
+    svc = service
+    tokens = []
+
+    def fake_post(url, data):
+        tokens.append(dict(data))
+        return {"access_token": f"gt-{len(tokens)}", "expires_in": 3600}
+
+    monkeypatch.setattr(oauth_module, "_http_post_form", fake_post)
+    acc = _outlook_account(svc)
+    attempts = []
+
+    def fake_graph_send(token, message):
+        attempts.append(token)
+        if len(attempts) == 1:
+            raise GraphError("Microsoft Graph 返回错误（401）：Access token has expired.", 401)
+        return ""
+
+    monkeypatch.setattr("xmail.service.graph_send_mail", fake_graph_send)
+    res = svc.send_message({"account_id": acc["id"], "to": "a@example.com", "subject": "s", "text": "t"})
+    assert res["ok"] is True
+    assert attempts == ["gt-1", "gt-2"] and len(tokens) == 2
+
+    # 非 401 的 Graph 错误直接以 502 抛出，不重试
+    attempts.clear()
+
+    def failing(token, message):
+        attempts.append(token)
+        raise GraphError("Microsoft Graph 返回错误（403）：Access denied", 403)
+
+    monkeypatch.setattr("xmail.service.graph_send_mail", failing)
+    with pytest.raises(ApiError) as ei:
+        svc.send_message({"account_id": acc["id"], "to": "a@example.com", "subject": "s", "text": "t"})
+    assert ei.value.status == 502 and len(attempts) == 1
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='Sent'") == 1

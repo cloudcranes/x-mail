@@ -87,6 +87,8 @@ def test_build_auth_url(service):
     mq = urllib.parse.parse_qs(ms.query)
     assert ms.netloc == "login.microsoftonline.com"
     assert "offline_access" in mq["scope"][0] and "IMAP.AccessAsUser.All" in mq["scope"][0] and "SMTP.Send" in mq["scope"][0]
+    assert "profile" in mq["scope"][0] and "https://graph.microsoft.com/Mail.Send" in mq["scope"][0]
+    assert "graph.microsoft.com" not in oauth_module.PROVIDERS["microsoft"]["scope"]  # 换取令牌时只能单一资源
     assert "access_type" not in mq and "login_hint" not in mq
 
     with pytest.raises(OAuthError):
@@ -251,6 +253,8 @@ def test_access_token_cache_rotation_and_invalidate(service, monkeypatch):
 
 
 def test_http_helpers_error_handling(monkeypatch):
+    monkeypatch.setattr(oauth_module.time, "sleep", lambda _s: None)
+
     class FakeResp:
         def __init__(self, body: bytes):
             self.body = body
@@ -299,3 +303,102 @@ def test_http_helpers_error_handling(monkeypatch):
 
     monkeypatch.setattr(oauth_module.urllib.request, "urlopen", lambda req, timeout=20: FakeResp(b'{"email":"z@y.com"}'))
     assert oauth_module._http_get_json("https://u", "tok") == {"email": "z@y.com"}
+
+    # 网络瞬断时重试
+    state = {"n": 0}
+
+    def flaky(req, timeout=20):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise urllib.error.URLError("transient")
+        return FakeResp(b'{"access_token":"ok"}')
+
+    monkeypatch.setattr(oauth_module.urllib.request, "urlopen", flaky)
+    assert oauth_module._http_post_form("https://t", {}) == {"access_token": "ok"} and state["n"] == 2
+
+
+def test_microsoft_graph_token_and_send(service, monkeypatch):
+    svc = service
+    oauth = svc.oauth
+    oauth.save_credentials("microsoft", "ms-cid", "ms-sec")
+    calls = []
+
+    def fake_post(url, data):
+        calls.append(dict(data))
+        return {"access_token": f"at-{len(calls)}", "refresh_token": f"rt-{len(calls)}", "expires_in": 3600}
+
+    monkeypatch.setattr(oauth_module, "_http_post_form", fake_post)
+    acc = svc.create_oauth_account("microsoft", {
+        "access_token": "at-0", "refresh_token": "rt-0", "id_token": make_jwt({"email": "User@Outlook.com"}),
+    })
+    assert acc["email"] == "user@outlook.com" and acc["provider"] == "outlook" and acc["auth_type"] == "oauth2"
+    row = svc.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
+
+    assert oauth.get_graph_token(row) == "at-1"
+    assert calls[-1]["scope"] == oauth_module.PROVIDERS["microsoft"]["graph_scope"]
+    assert calls[-1]["grant_type"] == "refresh_token" and calls[-1]["refresh_token"] == "rt-0"
+    # 刷新令牌轮换写回，且缓存命中不重复刷新
+    row = svc.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
+    assert svc.crypto.decrypt(row["secret_enc"]) == "rt-1"
+    assert oauth.get_graph_token(row) == "at-1" and len(calls) == 1
+    oauth.invalidate(acc["id"])
+    row = svc.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
+    assert oauth.get_graph_token(row) == "at-2" and calls[-1]["refresh_token"] == "rt-1"
+
+    # 普通访问令牌与 Graph 令牌缓存互相独立
+    assert oauth.get_access_token(row) == "at-3"
+    assert calls[-1]["scope"] == oauth_module.PROVIDERS["microsoft"]["scope"]
+    oauth.invalidate(acc["id"])
+
+    google = svc.create_oauth_account("google", {
+        "access_token": "g-at", "refresh_token": "g-rt", "id_token": make_jwt({"email": "g@gmail.com"}),
+    })
+    grow = svc.db.query_one("SELECT * FROM accounts WHERE id=?", (google["id"],))
+    with pytest.raises(OAuthError):
+        oauth.get_graph_token(grow)
+
+
+def test_graph_send_mail(monkeypatch):
+    seen = []
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self.body = body
+
+        def read(self) -> bytes:
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        seen.append({
+            "url": req.full_url, "method": req.get_method(), "auth": req.headers.get("Authorization"),
+            "body": json.loads(req.data) if req.data else None,
+        })
+        if req.full_url == "https://graph.microsoft.com/v1.0/me/messages":
+            return FakeResp(json.dumps({"id": "draft-1", "internetMessageId": "<graph-mid@example.com>"}).encode())
+        if req.full_url == "https://graph.microsoft.com/v1.0/me/messages/draft-1/send":
+            return FakeResp(b"")
+        raise AssertionError(req.full_url)
+
+    monkeypatch.setattr(oauth_module.urllib.request, "urlopen", fake_urlopen)
+    mid = oauth_module.graph_send_mail("gt-1", {"subject": "hi"})
+    assert mid == "<graph-mid@example.com>"
+    assert len(seen) == 2
+    assert seen[0]["method"] == "POST" and seen[0]["auth"] == "Bearer gt-1" and seen[0]["body"] == {"subject": "hi"}
+    assert seen[1]["url"] == "https://graph.microsoft.com/v1.0/me/messages/draft-1/send"
+
+    def unauthorized(req, timeout=30):
+        raise urllib.error.HTTPError(
+            req.full_url, 401, "Unauthorized", {},
+            io.BytesIO(b'{"error":{"code":"InvalidAuthenticationToken","message":"Access token has expired."}}'),
+        )
+
+    monkeypatch.setattr(oauth_module.urllib.request, "urlopen", unauthorized)
+    with pytest.raises(oauth_module.GraphError) as ei:
+        oauth_module.graph_send_mail("bad", {"subject": "x"})
+    assert ei.value.status == 401 and "Access token has expired" in str(ei.value)
