@@ -446,6 +446,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/providers":
             self._send_json(200, {"providers": svc.providers_public()})
             return
+        if method == "GET" and path == "/api/contacts":
+            self._send_json(200, svc.contacts((qs.get("q") or [""])[0], (qs.get("limit") or ["8"])[0]))
+            return
         if method == "GET" and path == "/api/accounts":
             self._send_json(200, {"accounts": svc.list_accounts()})
             return
@@ -486,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if method == "POST" and path == "/api/messages/action":
             body = self._read_json()
-            self._send_json(200, svc.bulk_action(body.get("ids"), str(body.get("action") or "")))
+            self._send_json(200, svc.bulk_action(body.get("ids"), str(body.get("action") or ""), scope=body.get("scope")))
             return
         m = re.fullmatch(r"/api/messages/(\d+)", path)
         if m and method == "GET":

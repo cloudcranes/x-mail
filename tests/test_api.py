@@ -519,3 +519,76 @@ def test_login_rate_limit(secure_web):
     r = requests.post(base + "/api/auth/login", json={PW_FIELD: "s3cret-pw"})
     assert r.status_code == 429 and "尝试次数过多" in r.json()["error"]
     assert secure_web.service.db.scalar("SELECT COUNT(*) FROM sessions") == 0
+
+
+def test_search_operators_scope_actions_and_contacts(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    aid = acc["id"]
+    m1 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "季度 报告", "请查看附件", sender_name="Alice", sender_email="alice@corp.com", date_ts=1700000500,
+        attachments=[("a.txt", "text/plain", b"x")],
+    ), uid=None)
+    m2 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "Re: 季度 报告", "补充说明", sender_name="Bob", sender_email="bob@corp.com", date_ts=1700000400,
+        cc="user@example.com",
+    ), uid=None, flags={"\\Seen"})
+    m3 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "发票", "本月账单", sender_name="财务", sender_email="fin@example.com", date_ts=1700000300,
+    ), uid=None, flags={"\\Flagged"})
+    m4 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "问候", "你好", sender_name="Alice", sender_email="alice@corp.com", date_ts=1700000200,
+    ), uid=None, flags={"\\Seen"})
+
+    def ids(q):
+        return [i["id"] for i in s.get(web.base + "/api/messages", params={"q": q}).json()["items"]]
+
+    assert ids("from:alice") == [m1, m4]
+    assert ids('subject:"季度 报告"') == [m1, m2]
+    assert ids("has:attachment") == [m1]
+    assert ids("is:unread") == [m1, m3]
+    assert ids("is:starred") == [m3]
+    assert ids("to:user@example.com") == [m1, m2, m3, m4]
+    assert ids("from:alice is:unread") == [m1]
+    assert ids("from:bob subject:报告") == [m2]
+    assert ids("has:bogus") == [] and ids("foo:bar") == []
+    assert ids("from:") == []
+
+    # scope 批量：只处理仍需变化的行，支持排除
+    r = s.post(web.base + "/api/messages/action", json={"action": "read", "scope": {"view": "inbox", "q": "from:alice"}})
+    assert r.json() == {"ok": True, "updated": 1, "remaining": 0}
+    assert s.get(web.base + f"/api/messages/{m1}").json()["seen"] is True
+    r = s.post(web.base + "/api/messages/action", json={
+        "action": "unread", "scope": {"view": "inbox", "q": "from:alice", "exclude_ids": [m4]},
+    })
+    assert r.json() == {"ok": True, "updated": 1, "remaining": 0}
+    assert s.get(web.base + f"/api/messages/{m4}").json()["seen"] is True
+    assert s.post(web.base + "/api/messages/action", json={"action": "read", "scope": "bad"}).status_code == 400
+
+    # 200 上限与 remaining
+    now = svc.db.now()
+    for i in range(205):
+        svc.db.execute(
+            "INSERT INTO messages(account_id, folder, subject, sender_email, date_ts, category, seen, created_at, updated_at, thread_key) "
+            "VALUES(?, 'INBOX', ?, 'bulk@example.com', ?, 'important', 0, ?, ?, ?)",
+            (aid, f"批量 {i}", 1699000000 + i, now, now, f"k{i}"),
+        )
+    scope = {"view": "inbox", "q": "subject:批量"}
+    first = s.post(web.base + "/api/messages/action", json={"action": "read", "scope": scope}).json()
+    assert first == {"ok": True, "updated": 200, "remaining": 5}
+    second = s.post(web.base + "/api/messages/action", json={"action": "read", "scope": scope}).json()
+    assert second == {"ok": True, "updated": 5, "remaining": 0}
+    assert s.get(web.base + "/api/messages", params={"q": "subject:批量"}).json()["total"] == 205
+
+    # 联系人补全：去重、排除自有账户、容错坏 JSON
+    svc.db.execute("UPDATE messages SET recipients_to='not-json' WHERE id=?", (m3,))
+    svc._contacts_cache = None
+    res = s.get(web.base + "/api/contacts", params={"q": "ali"}).json()["items"]
+    assert res[0] == {"name": "Alice", "email": "alice@corp.com"}
+    all_items = s.get(web.base + "/api/contacts", params={"limit": 50}).json()["items"]
+    emails = [c["email"] for c in all_items]
+    assert "alice@corp.com" in emails and "bob@corp.com" in emails and "user@example.com" not in emails
+    assert len(emails) == len(set(emails))
+    assert len(s.get(web.base + "/api/contacts", params={"limit": 1}).json()["items"]) == 1
+    assert s.get(web.base + "/api/contacts", params={"q": "nobody"}).json()["items"] == []

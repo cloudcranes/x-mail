@@ -386,6 +386,17 @@ def store_flag_selected(imap: imaplib.IMAP4, uid: int, flag: str, add: bool) -> 
         raise MailError(f"更新邮件标记失败：{detail[:120]}")
 
 
+def store_flag_many(imap: imaplib.IMAP4, uids: list[int], flag: str, add: bool) -> None:
+    op = "+FLAGS.SILENT" if add else "-FLAGS.SILENT"
+    clean = [str(int(u)) for u in uids]
+    for i in range(0, len(clean), 100):
+        uid_set = ",".join(clean[i:i + 100])
+        typ, data = imap.uid("STORE", uid_set, op, f"({flag})")
+        if typ != "OK":
+            detail = data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else ""
+            raise MailError(f"更新邮件标记失败：{detail[:120]}")
+
+
 def set_flag(imap: imaplib.IMAP4, folder: str, uid: int, flag: str, add: bool) -> None:
     select_folder(imap, folder)
     store_flag_selected(imap, uid, flag, add)

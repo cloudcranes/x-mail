@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from email.message import EmailMessage
@@ -54,6 +55,8 @@ class MailService:
         self.crypto = Crypto(self.data_dir, config.master_key)
         self.oauth = OAuthManager(self.db, self.crypto, config)
         self.sync = SyncManager(self.db, self.crypto, self.oauth, self.data_dir, config)
+        self._contacts_lock = threading.Lock()
+        self._contacts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.cleanup_uploads()
 
     # ---------- 账户 ----------
@@ -340,7 +343,72 @@ class MailService:
     def _escape_like(self, token: str) -> str:
         return token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    def list_messages(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _split_search(self, q: str) -> list[str]:
+        tokens: list[str] = []
+        buf: list[str] = []
+        quoted = False
+        for ch in q:
+            if ch == '"':
+                quoted = not quoted
+                continue
+            if ch.isspace() and not quoted:
+                if buf:
+                    tokens.append("".join(buf))
+                    buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            tokens.append("".join(buf))
+        return tokens
+
+    def _search_clauses(self, q: Any) -> tuple[list[str], list[Any]]:
+        text = str(q or "").strip()[:200]
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not text:
+            return clauses, params
+        for token in self._split_search(text)[:8]:
+            key, sep, value = token.partition(":")
+            op = key.lower() if sep else ""
+            value = value.strip()
+            if op and value:
+                pattern = "%" + self._escape_like(value) + "%"
+                if op == "from":
+                    clauses.append("(m.sender_name LIKE ? ESCAPE '\\' OR m.sender_email LIKE ? ESCAPE '\\')")
+                    params.extend([pattern, pattern])
+                    continue
+                if op == "to":
+                    clauses.append("(m.recipients_to LIKE ? ESCAPE '\\' OR m.recipients_cc LIKE ? ESCAPE '\\')")
+                    params.extend([pattern, pattern])
+                    continue
+                if op == "subject":
+                    clauses.append("m.subject LIKE ? ESCAPE '\\'")
+                    params.append(pattern)
+                    continue
+                if op == "body":
+                    clauses.append("(m.body_text LIKE ? ESCAPE '\\' OR m.snippet LIKE ? ESCAPE '\\')")
+                    params.extend([pattern, pattern])
+                    continue
+                if op == "has" and value.lower() in ("attachment", "attachments", "file", "files"):
+                    clauses.append("m.has_attachments=1")
+                    continue
+                if op == "is":
+                    flag = {
+                        "unread": "m.seen=0", "read": "m.seen=1",
+                        "starred": "m.flagged=1", "flagged": "m.flagged=1", "unstarred": "m.flagged=0",
+                    }.get(value.lower())
+                    if flag:
+                        clauses.append(flag)
+                        continue
+            pattern = "%" + self._escape_like(token) + "%"
+            clauses.append(
+                "(m.subject LIKE ? ESCAPE '\\' OR m.sender_name LIKE ? ESCAPE '\\' OR m.sender_email LIKE ? ESCAPE '\\' "
+                "OR m.snippet LIKE ? ESCAPE '\\' OR m.body_text LIKE ? ESCAPE '\\' OR m.code_value LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern] * 6)
+        return clauses, params
+
+    def _message_filter(self, params: dict[str, Any]) -> tuple[list[str], list[Any], str, str]:
         view = str(params.get("view") or "inbox")
         if view not in ("inbox", "unread", "starred", "attachments"):
             raise ApiError("无效的视图")
@@ -348,7 +416,7 @@ class MailService:
         if category and category not in CATEGORIES:
             raise ApiError("无效的分类")
         where: list[str] = ["m.folder='INBOX'"]
-        base_params: list[Any] = []
+        args: list[Any] = []
         if view == "unread":
             where.append("m.seen=0")
         elif view == "starred":
@@ -362,16 +430,14 @@ class MailService:
             except (TypeError, ValueError):
                 raise ApiError("账户参数无效") from None
             where.append("m.account_id=?")
-            base_params.append(account_id)
-        q = str(params.get("q") or "").strip()[:200]
-        if q:
-            for token in q.split()[:6]:
-                pattern = "%" + self._escape_like(token) + "%"
-                where.append(
-                    "(m.subject LIKE ? ESCAPE '\\' OR m.sender_name LIKE ? ESCAPE '\\' OR m.sender_email LIKE ? ESCAPE '\\' "
-                    "OR m.snippet LIKE ? ESCAPE '\\' OR m.body_text LIKE ? ESCAPE '\\' OR m.code_value LIKE ? ESCAPE '\\')"
-                )
-                base_params.extend([pattern] * 6)
+            args.append(account_id)
+        clauses, clause_params = self._search_clauses(params.get("q") or "")
+        where.extend(clauses)
+        args.extend(clause_params)
+        return where, args, view, category
+
+    def list_messages(self, params: dict[str, Any]) -> dict[str, Any]:
+        where, base_params, view, category = self._message_filter(params)
         base_sql = " AND ".join(where)
         cat_rows = self.db.query(
             f"SELECT m.category AS category, COUNT(*) AS c FROM messages m WHERE {base_sql} GROUP BY m.category",
@@ -484,23 +550,64 @@ class MailService:
             raise MailError("邮箱凭据为空")
         return secret, ""
 
-    def bulk_action(self, ids: Any, action: str) -> dict[str, Any]:
+    def bulk_action(self, ids: Any, action: str, scope: Any = None) -> dict[str, Any]:
         if action not in ("read", "unread", "star", "unstar", "delete"):
             raise ApiError("无效的操作")
-        if not isinstance(ids, list) or not ids:
-            raise ApiError("请选择邮件")
-        clean_ids: list[int] = []
-        for v in ids[:200]:
-            try:
-                clean_ids.append(int(v))
-            except (TypeError, ValueError):
-                continue
-        if not clean_ids:
-            raise ApiError("请选择邮件")
-        placeholders = ",".join("?" for _ in clean_ids)
-        rows = self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", clean_ids)
-        if not rows:
-            raise ApiError("邮件不存在", 404)
+        remaining: int | None = None
+        if scope is not None:
+            if not isinstance(scope, dict):
+                raise ApiError("无效的操作范围")
+            scope_params = {k: scope.get(k) for k in ("view", "category", "account_id", "q")}
+            where, where_args, _, _ = self._message_filter(scope_params)
+            need = {
+                "read": "m.seen=0",
+                "unread": "m.seen=1",
+                "star": "m.flagged=0",
+                "unstar": "m.flagged=1",
+            }.get(action)
+            if need:
+                where.append(need)
+            excludes = scope.get("exclude_ids") or []
+            clean_ex: list[int] = []
+            if isinstance(excludes, list):
+                for v in excludes[:500]:
+                    try:
+                        clean_ex.append(int(v))
+                    except (TypeError, ValueError):
+                        continue
+            if clean_ex:
+                where.append("m.id NOT IN (" + ",".join("?" for _ in clean_ex) + ")")
+                where_args.extend(clean_ex)
+            base_sql = " AND ".join(where)
+            total_need = int(self.db.scalar(f"SELECT COUNT(*) FROM messages m WHERE {base_sql}", where_args, default=0))
+            rows = self.db.query(
+                f"SELECT m.* FROM messages m WHERE {base_sql} ORDER BY m.date_ts DESC, m.id DESC LIMIT 200",
+                where_args,
+            )
+            remaining = max(0, total_need - len(rows))
+            if not rows:
+                return {"ok": True, "updated": 0, "remaining": 0}
+        else:
+            if not isinstance(ids, list) or not ids:
+                raise ApiError("请选择邮件")
+            clean_ids: list[int] = []
+            for v in ids[:200]:
+                try:
+                    clean_ids.append(int(v))
+                except (TypeError, ValueError):
+                    continue
+            if not clean_ids:
+                raise ApiError("请选择邮件")
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", clean_ids)
+            if not rows:
+                raise ApiError("邮件不存在", 404)
+        updated = self._apply_action_rows(rows, action)
+        if scope is not None:
+            return {"ok": True, "updated": updated, "remaining": remaining}
+        return {"ok": True, "updated": updated}
+
+    def _apply_action_rows(self, rows: list[Any], action: str) -> int:
         accounts = {int(r["id"]): r for r in self.db.query("SELECT * FROM accounts")}
         updated = 0
         # 按账户 + 文件夹 + 是否远程分组
@@ -511,6 +618,12 @@ class MailService:
                 continue
             remote = bool(row["uid"] is not None and acc["provider"] != "demo" and acc["imap_host"])
             groups.setdefault((int(acc["id"]), row["folder"], remote), []).append(row)
+        flag_ops = {
+            "read": ("\\Seen", True, "seen=1"),
+            "unread": ("\\Seen", False, "seen=0"),
+            "star": ("\\Flagged", True, "flagged=1"),
+            "unstar": ("\\Flagged", False, "flagged=0"),
+        }
         for (account_id, folder, remote), msgs in groups.items():
             acc = accounts[account_id]
             if not remote:
@@ -526,39 +639,29 @@ class MailService:
                     acc["username"] or acc["email"], secret, auth_type=acc["auth_type"], oauth_token=token,
                 )
                 imap_client.select_folder(imap, folder)
-                trash_folder = acc["trash_folder"]
-                if action == "delete" and not trash_folder:
-                    folders = imap_client.list_folders(imap)
-                    special = imap_client.pick_special_folders(folders)
-                    trash_folder = special["trash"]
-                    self.db.execute("UPDATE accounts SET trash_folder=? WHERE id=?", (trash_folder, account_id))
-                for m in msgs:
-                    uid = int(m["uid"])
-                    if action == "delete":
+                if action == "delete":
+                    trash_folder = acc["trash_folder"]
+                    if not trash_folder:
+                        folders = imap_client.list_folders(imap)
+                        special = imap_client.pick_special_folders(folders)
+                        trash_folder = special["trash"]
+                        self.db.execute("UPDATE accounts SET trash_folder=? WHERE id=?", (trash_folder, account_id))
+                    for m in msgs:
                         if not trash_folder:
                             raise MailError("未找到该邮箱的垃圾箱文件夹，无法删除")
-                        if folder.lower() == trash_folder.lower():
-                            pass
-                        else:
-                            imap_client.move_to_trash_selected(imap, uid, trash_folder)
+                        if folder.lower() != trash_folder.lower():
+                            imap_client.move_to_trash_selected(imap, int(m["uid"]), trash_folder)
                         self._delete_local_message(m)
-                    else:
-                        flag, add = {
-                            "read": ("\\Seen", True),
-                            "unread": ("\\Seen", False),
-                            "star": ("\\Flagged", True),
-                            "unstar": ("\\Flagged", False),
-                        }[action]
-                        imap_client.store_flag_selected(imap, uid, flag, add)
-                        if action == "read":
-                            self.db.execute("UPDATE messages SET seen=1, updated_at=? WHERE id=?", (self.db.now(), m["id"]))
-                        elif action == "unread":
-                            self.db.execute("UPDATE messages SET seen=0, updated_at=? WHERE id=?", (self.db.now(), m["id"]))
-                        elif action == "star":
-                            self.db.execute("UPDATE messages SET flagged=1, updated_at=? WHERE id=?", (self.db.now(), m["id"]))
-                        else:
-                            self.db.execute("UPDATE messages SET flagged=0, updated_at=? WHERE id=?", (self.db.now(), m["id"]))
-                    updated += 1
+                        updated += 1
+                else:
+                    flag, add, set_sql = flag_ops[action]
+                    imap_client.store_flag_many(imap, [int(m["uid"]) for m in msgs], flag, add)
+                    now = self.db.now()
+                    self.db.executemany(
+                        f"UPDATE messages SET {set_sql}, updated_at=? WHERE id=?",
+                        [(now, m["id"]) for m in msgs],
+                    )
+                    updated += len(msgs)
             except (MailError, OAuthError, ValueError) as exc:
                 raise ApiError(str(exc), 502) from exc
             finally:
@@ -567,7 +670,7 @@ class MailService:
                         imap.logout()
                     except Exception:  # noqa: BLE001
                         pass
-        return {"ok": True, "updated": updated}
+        return updated
 
     def _apply_local_action(self, m: Any, action: str) -> None:
         now = self.db.now()
@@ -859,7 +962,75 @@ class MailService:
         )
         for att in attachments:
             self.delete_upload(att["id"])
+        self._contacts_cache = None
         return {"ok": True, "id": sent_id, "message_id": msg["Message-ID"]}
+
+    # ---------- 联系人自动补全 ----------
+    def _build_contacts(self) -> list[dict[str, Any]]:
+        own = {str(r["email"] or "").strip().lower() for r in self.db.query("SELECT email FROM accounts")}
+        rows = self.db.query(
+            "SELECT sender_name, sender_email, recipients_to, recipients_cc, date_ts "
+            "FROM messages ORDER BY date_ts DESC, id DESC LIMIT 5000"
+        )
+        contacts: dict[str, dict[str, Any]] = {}
+
+        def add(name: Any, email: Any, ts: Any, weight: int) -> None:
+            em = str(email or "").strip().lower()
+            if not em or em in own or len(em) > 320 or not EMAIL_RE.match(em):
+                return
+            clean_name = re.sub(r"[\r\n]", " ", str(name or "")).strip()[:120]
+            c = contacts.get(em)
+            if c is None:
+                contacts[em] = {"name": clean_name, "email": em, "ts": int(ts or 0), "count": 1, "weight": weight}
+            else:
+                c["count"] += 1
+                if weight > c["weight"]:
+                    c["weight"] = weight
+                if int(ts or 0) > c["ts"]:
+                    c["ts"] = int(ts or 0)
+                if clean_name and not c["name"]:
+                    c["name"] = clean_name
+
+        for r in rows:
+            add(r["sender_name"], r["sender_email"], r["date_ts"], 2)
+            for col in ("recipients_to", "recipients_cc"):
+                try:
+                    arr = json.loads(r[col] or "[]")
+                except Exception:  # noqa: BLE001
+                    arr = []
+                if not isinstance(arr, list):
+                    continue
+                for item in arr:
+                    if isinstance(item, dict):
+                        add(item.get("name"), item.get("email"), r["date_ts"], 1)
+        return list(contacts.values())
+
+    def _all_contacts(self) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._contacts_lock:
+            cache = self._contacts_cache
+            if cache and now - cache[0] < 60:
+                return cache[1]
+            items = self._build_contacts()
+            self._contacts_cache = (now, items)
+            return items
+
+    def contacts(self, q: Any = "", limit: Any = 8) -> dict[str, Any]:
+        query = str(q or "").strip().lower()[:100]
+        try:
+            cap = max(1, min(20, int(limit or 8)))
+        except (TypeError, ValueError):
+            cap = 8
+        items = self._all_contacts()
+        if query:
+            matched = [c for c in items if query in c["email"] or query in (c["name"] or "").lower()]
+        else:
+            matched = list(items)
+        matched.sort(key=lambda c: (
+            0 if (c["email"].startswith(query) or (c["name"] or "").lower().startswith(query)) else 1,
+            -c["ts"], -c["count"], c["email"],
+        ))
+        return {"items": [{"name": c["name"], "email": c["email"]} for c in matched[:cap]]}
 
     # ---------- OAuth 账户 ----------
     def providers_public(self) -> list[dict[str, Any]]:
