@@ -87,6 +87,8 @@
     manualSync: false,
     syncedErrors: new Set(),
     sidebarOpen: false,
+    customFoldersOpen: false,
+    accountsExpanded: false,
     appEventsBound: false,
     pollTimer: null,
     pollInFlight: false,
@@ -539,6 +541,8 @@
     S.readerError = '';
     S.manualSync = false;
     S.sidebarOpen = false;
+    S.customFoldersOpen = false;
+    S.accountsExpanded = false;
     const sb = $id('sidebar');
     const ov = $id('sidebar-overlay');
     if (sb) sb.classList.remove('open');

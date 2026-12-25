@@ -122,9 +122,10 @@
     const ov = S.overview || {};
     return JSON.stringify([
       (ov.accounts || []).map((a) => [a.id, a.display_name, a.email, a.color, a.unread, a.syncing, a.last_error, a.last_sync_at, a.enabled]),
-      ov.counts || {}, ov.categories || {}, (ov.sync && ov.sync.syncing) || [],
+      ov.counts || {}, (ov.sync && ov.sync.syncing) || [],
       ov.folders || [],
       S.view, S.folder, S.category, S.accountId, ov.demo ? 1 : 0,
+      S.customFoldersOpen ? 1 : 0, S.accountsExpanded ? 1 : 0,
       (S.auth && S.auth.required) ? 1 : 0,
       XM.effectiveTheme(), XM.getThemePref(),
     ]);
@@ -141,17 +142,14 @@
     if (activeEl && root.contains(activeEl) && activeEl.dataset && activeEl.dataset.sideAction) {
       focusSel = '[data-side-action="' + activeEl.dataset.sideAction + '"]' +
         (activeEl.dataset.view ? '[data-view="' + activeEl.dataset.view + '"]' : '') +
-        (activeEl.dataset.cat != null ? '[data-cat="' + activeEl.dataset.cat + '"]' : '') +
         (activeEl.dataset.id ? '[data-id="' + activeEl.dataset.id + '"]' : '');
     }
     const ov = S.overview;
     const accounts = ov.accounts || [];
     const counts = ov.counts || {};
-    const cats = ov.categories || {};
     const sync = ov.sync || {};
     const syncingIds = sync.syncing || [];
     const totalUnread = accounts.reduce((n, a) => n + (a.unread || 0), 0);
-    const totalAll = Object.values(cats).reduce((a, b) => a + (b || 0), 0);
     const eff = XM.effectiveTheme();
 
     let html = '<div class="sidebar-head">' +
@@ -184,38 +182,44 @@
     });
     const customFolders = (ov.folders || []).filter((f) => f.role === 'custom');
     if (customFolders.length) {
-      html += '<div class="side-section"><span>自定义文件夹</span></div><div class="folder-list">';
-      customFolders.forEach((f) => {
-        const acc = accountById(f.account_id);
-        const active = S.view === 'folder' && S.folder === f.name && Number(S.accountId) === Number(f.account_id);
-        const full = (acc ? ((acc.display_name || acc.email) + ' · ') : '') + f.name;
-        html += '<button type="button" class="side-item folder-item' + (active ? ' active' : '') + '" data-side-action="folder" data-id="' + f.account_id + '" data-name="' + esc(f.name) + '" title="' + esc(full) + '"' + (active ? ' aria-current="page"' : '') + '>' +
-          '<span class="folder-dot" style="background:' + esc(acc ? acc.color : '#7e8277') + '"></span>' +
-          '<span class="folder-label">' + esc(folderLeaf(f.name)) + '</span><span class="count' + (f.total ? '' : ' zero') + '">' + f.total + '</span></button>';
-      });
-      html += '</div>';
+      const customMany = customFolders.length > 4;
+      const customOpen = !customMany || !!S.customFoldersOpen;
+      html += '<div class="side-section"><span>自定义文件夹' + (customMany ? '<span class="side-note">' + customFolders.length + '</span>' : '') + '</span>' +
+        (customMany ? '<button type="button" data-side-action="toggle-custom-folders" aria-expanded="' + (customOpen ? 'true' : 'false') + '" aria-controls="custom-folder-list" aria-label="' + (customOpen ? '收起' : '展开') + '自定义文件夹" title="' + (customOpen ? '收起' : '展开') + '自定义文件夹">' + I(customOpen ? 'chevron-up' : 'chevron-down', 'ic-sm') + '</button>' : '') +
+        '</div>';
+      if (customOpen) {
+        html += '<div class="folder-list" id="custom-folder-list">';
+        customFolders.forEach((f) => {
+          const acc = accountById(f.account_id);
+          const active = S.view === 'folder' && S.folder === f.name && Number(S.accountId) === Number(f.account_id);
+          const full = (acc ? ((acc.display_name || acc.email) + ' · ') : '') + f.name;
+          html += '<button type="button" class="side-item folder-item' + (active ? ' active' : '') + '" data-side-action="folder" data-id="' + f.account_id + '" data-name="' + esc(f.name) + '" title="' + esc(full) + '"' + (active ? ' aria-current="page"' : '') + '>' +
+            '<span class="folder-dot" style="background:' + esc(acc ? acc.color : '#7e8277') + '"></span>' +
+            '<span class="folder-label">' + esc(folderLeaf(f.name)) + '</span><span class="count' + (f.total ? '' : ' zero') + '">' + f.total + '</span></button>';
+        });
+        html += '</div>';
+      }
     }
     html += '</nav>';
 
-    html += '<div class="side-section"><span>智能分类</span></div><div class="cat-list">';
-    html += '<button type="button" class="cat-item' + (S.view === 'inbox' && !S.category ? ' active' : '') + '" data-side-action="category" data-cat="">' +
-      '<span class="cat-dot" style="background:#e6b27a"></span><span>全部邮件</span><span class="count">' + totalAll + '</span></button>';
-    CATS.forEach((c) => {
-      const n = cats[c.key] || 0;
-      const active = S.view === 'inbox' && S.category === c.key;
-      html += '<button type="button" class="cat-item' + (active ? ' active' : '') + '" data-side-action="category" data-cat="' + c.key + '">' +
-        '<span class="cat-dot cat-' + c.key + '"></span><span>' + c.label + '</span><span class="count">' + n + '</span></button>';
-    });
-    html += '</div>';
-
-    html += '<div class="side-section"><span>邮箱账户</span><button type="button" data-side-action="add-account" aria-label="添加邮箱" title="添加邮箱">' + I('plus', 'ic-sm') + '</button></div>';
-    html += '<div class="acct-list">';
+    const accountsMany = accounts.length > 4;
+    const accountsOpen = !accountsMany || !!S.accountsExpanded;
+    let visibleAccounts = accounts;
+    if (accountsMany && !accountsOpen) {
+      visibleAccounts = accounts.slice(0, 4);
+      const activeAcc = accounts.find((a) => Number(S.accountId) === Number(a.id));
+      if (activeAcc && !visibleAccounts.some((a) => Number(a.id) === Number(activeAcc.id))) {
+        visibleAccounts = visibleAccounts.slice(0, 3).concat(activeAcc);
+      }
+    }
+    html += '<div class="side-section"><span>邮箱账户</span></div>';
+    html += '<div class="acct-list" id="acct-list">';
     html += '<button type="button" class="acct-item' + (S.accountId == null ? ' active' : '') + '" data-side-action="all-accounts">' +
       '<span class="acct-avatar" style="background:#2a3a33;color:#e6b27a">' + I('inbox', 'ic-sm') + '</span>' +
       '<span class="acct-text"><span class="acct-name">所有邮箱</span><span class="acct-mail">' + accounts.length + ' 个账户</span></span>' +
       (totalUnread ? '<span class="acct-badge"><span class="acct-unread">' + totalUnread + '</span></span>' : '') +
       '</button>';
-    accounts.forEach((a) => {
+    visibleAccounts.forEach((a) => {
       const active = Number(S.accountId) === Number(a.id);
       let badge = '';
       if (syncingIds.includes(a.id) || a.syncing) {
@@ -225,12 +229,16 @@
       } else if (a.unread) {
         badge = '<span class="acct-badge"><span class="acct-unread">' + a.unread + '</span></span>';
       }
-      html += '<button type="button" class="acct-item' + (active ? ' active' : '') + '" data-side-action="account" data-id="' + a.id + '" title="' + esc(a.email) + '">' +
+      html += '<button type="button" class="acct-item' + (active ? ' active' : '') + '" data-side-action="account" data-id="' + a.id + '" title="' + esc(a.email) + '" aria-label="' + esc((a.display_name || a.email) + '（' + a.email + '）') + '">' +
         '<span class="acct-avatar" style="background:' + esc(a.color) + '">' + esc(initialOf(a.display_name, a.email)) + '</span>' +
-        '<span class="acct-text"><span class="acct-name">' + esc(a.display_name || a.email) + '</span><span class="acct-mail">' + esc(a.email) + '</span></span>' +
+        '<span class="acct-name">' + esc(a.display_name || a.email) + '</span>' +
         badge + '</button>';
     });
     html += '</div>';
+    if (accountsMany) {
+      html += '<button type="button" class="side-more" data-side-action="toggle-accounts" aria-expanded="' + (accountsOpen ? 'true' : 'false') + '" aria-controls="acct-list">' +
+        I(accountsOpen ? 'chevron-up' : 'chevron-down', 'ic-sm') + '<span>' + (accountsOpen ? '收起账户' : '展开全部 ' + accounts.length + ' 个账户') + '</span></button>';
+    }
     html += '<button type="button" class="add-acct-btn" data-side-action="add-account">' + I('plus', 'ic-sm') + '<span>添加邮箱账户</span></button>';
 
     let statusText = '';
@@ -334,20 +342,20 @@
       S.folder = el.dataset.name || '';
       S.accountId = Number(el.dataset.id);
       S.category = '';
+      S.customFoldersOpen = true;
       resetSelection();
       clearSearchSilent();
       loadMessages();
       return;
     }
-    if (action === 'category') {
-      closeSidebar();
-      const cat = el.dataset.cat || '';
-      S.view = 'inbox';
-      S.folder = '';
-      S.category = cat;
-      resetSelection();
-      clearSearchSilent();
-      loadMessages();
+    if (action === 'toggle-custom-folders') {
+      S.customFoldersOpen = !S.customFoldersOpen;
+      renderSidebar();
+      return;
+    }
+    if (action === 'toggle-accounts') {
+      S.accountsExpanded = !S.accountsExpanded;
+      renderSidebar();
       return;
     }
     if (action === 'all-accounts') {
