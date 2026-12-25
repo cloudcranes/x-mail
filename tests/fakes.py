@@ -25,6 +25,7 @@ class FakeIMAPState:
         self.user = "user@example.com"
         self.password = "app-secret"
         self.uidvalidity = 100
+        self.list_fail = False
         self.add_folder("INBOX")
         self.add_folder("已发送", special="\\Sent")
         self.add_folder("垃圾箱", special="\\Trash")
@@ -82,7 +83,10 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
                 elif not authed:
                     self._send(f"{tag} NO Not authenticated")
                 elif cmd == "LIST":
-                    self._list(tag, state)
+                    if state.list_fail:
+                        self._send(f"{tag} NO LIST temporarily unavailable")
+                    else:
+                        self._list(tag, state)
                 elif cmd == "CREATE":
                     name = self._mailbox(rest.strip())
                     if not name or name in state.folders:

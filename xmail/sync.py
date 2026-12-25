@@ -317,11 +317,15 @@ class SyncManager:
                 "synced=excluded.synced, updated_at=excluded.updated_at",
                 (account_id, f["name"], f["role"], f["delimiter"] or delimiter, 1 if f["synced"] else 0, now),
             )
+        if "INBOX" not in known:
+            log.warning("folder list for account %s missing INBOX; keep cached folders", account_id)
+            return
         for name in old - known:
             if name == "INBOX":
                 continue
             delete_folder_messages(self.db, self.data_dir, account_id, name)
             self.db.execute("DELETE FROM account_folders WHERE account_id=? AND name=?", (account_id, name))
+            self.db.execute("DELETE FROM folders WHERE account_id=? AND name=?", (account_id, name))
 
     def _sync_folder(
         self, imap: Any, account_id: int, folder: str, initial_limit: int,

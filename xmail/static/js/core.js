@@ -90,12 +90,14 @@
     appEventsBound: false,
     pollTimer: null,
     pollInFlight: false,
+    pollQueued: false,
     searchTimer: null,
     eventSource: null,
     eventRefreshTimer: null,
     localChangeAt: 0,
     readerPushed: false,
     attPreviewUrl: '',
+    attPreviewSeq: 0,
   });
 
   XM.I = I;
@@ -476,6 +478,7 @@
 
   /* ---------- 会话过期 / 退出清理 ---------- */
   function resetUiForAuthLoss() {
+    const releaseHistory = !!S.readerPushed;
     stopEventStream();
     clearTimeout(S.pollTimer);
     S.pollTimer = null;
@@ -483,6 +486,8 @@
     S.searchTimer = null;
     clearTimeout(S.eventRefreshTimer);
     S.eventRefreshTimer = null;
+    S.pollQueued = false;
+    S.attPreviewSeq = (S.attPreviewSeq || 0) + 1;
     if (S.attPreviewUrl && window.URL && URL.revokeObjectURL) {
       try { URL.revokeObjectURL(S.attPreviewUrl); } catch (e) { /* ignore */ }
     }
@@ -539,6 +544,9 @@
     if (sb) sb.classList.remove('open');
     if (ov) ov.classList.remove('show');
     document.body.classList.remove('reading');
+    if (releaseHistory) {
+      try { history.back(); } catch (e) { /* ignore */ }
+    }
   }
   XM.resetUiForAuthLoss = resetUiForAuthLoss;
 
@@ -867,38 +875,47 @@
   XM.enterApp = enterApp;
 
   async function pollOverview() {
-    if (S.pollInFlight) return;
+    if (S.pollInFlight) {
+      S.pollQueued = true;
+      return;
+    }
     S.pollInFlight = true;
-    let ov;
     try {
-      ov = await api('/api/overview', { timeout: 8000 });
-    } catch (e) {
-      return;
-    } finally {
-      S.pollInFlight = false;
-    }
-    const old = S.overview;
-    const newSig = overviewSig(ov);
-    notifyBaseline(ov);
-    updateFavicon((ov.counts || {}).unread || 0);
-    if (newSig === S.overviewSig) {
+      let ov;
+      try {
+        ov = await api('/api/overview', { timeout: 8000 });
+      } catch (e) {
+        return;
+      }
+      const old = S.overview;
+      const newSig = overviewSig(ov);
+      notifyBaseline(ov);
+      updateFavicon((ov.counts || {}).unread || 0);
+      if (newSig === S.overviewSig) {
+        if (!hasSyncing(ov)) S.manualSync = false;
+        return;
+      }
+      const listChanged = listSignature(old) !== listSignature(ov);
+      S.overview = ov;
+      S.overviewSig = newSig;
       if (!hasSyncing(ov)) S.manualSync = false;
-      return;
-    }
-    const listChanged = listSignature(old) !== listSignature(ov);
-    S.overview = ov;
-    S.overviewSig = newSig;
-    if (!hasSyncing(ov)) S.manualSync = false;
-    for (const a of (ov.accounts || [])) {
-      if (a.last_error) {
-        const key = a.id + ':' + a.last_error;
-        if (!S.syncedErrors.has(key)) {
-          S.syncedErrors.add(key);
-          toast(a.email + ' 同步失败：' + a.last_error, 'error', 6000);
+      for (const a of (ov.accounts || [])) {
+        if (a.last_error) {
+          const key = a.id + ':' + a.last_error;
+          if (!S.syncedErrors.has(key)) {
+            S.syncedErrors.add(key);
+            toast(a.email + ' 同步失败：' + a.last_error, 'error', 6000);
+          }
         }
       }
+      if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged });
+    } finally {
+      S.pollInFlight = false;
+      if (S.pollQueued) {
+        S.pollQueued = false;
+        if (S.auth && S.auth.authenticated) scheduleEventRefresh();
+      }
     }
-    if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged });
   }
   XM.pollOverview = pollOverview;
 

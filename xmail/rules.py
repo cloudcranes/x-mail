@@ -371,7 +371,7 @@ class RuleEngine:
             return changed
         return changed
 
-    def _need_clause(self, rule: Any) -> tuple[list[str], list[Any]]:
+    def _need_clause(self, rule: Any, *, include_move: bool = True) -> tuple[list[str], list[Any]]:
         clauses: list[str] = []
         args: list[Any] = []
         if rule["action_category"]:
@@ -385,16 +385,17 @@ class RuleEngine:
             clauses.append("m.seen=0")
         elif rule["action_seen"] == 2:
             clauses.append("m.seen=1")
-        move = rule["action_move"] or ""
-        if move == "archive":
-            clauses.append("m.folder_role NOT IN ('archive','all')")
-        elif move == "junk":
-            clauses.append("m.folder_role<>'junk'")
-        elif move == "trash":
-            clauses.append("m.folder_role<>'trash'")
-        elif move.startswith("folder:"):
-            clauses.append("m.folder<>?")
-            args.append(move[len("folder:"):])
+        if include_move:
+            move = rule["action_move"] or ""
+            if move == "archive":
+                clauses.append("m.folder_role NOT IN ('archive','all')")
+            elif move == "junk":
+                clauses.append("m.folder_role<>'junk'")
+            elif move == "trash":
+                clauses.append("m.folder_role<>'trash'")
+            elif move.startswith("folder:"):
+                clauses.append("m.folder<>?")
+                args.append(move[len("folder:"):])
         return clauses, args
 
     def apply_to_existing(self, rule_id: int, limit: int = 200) -> dict[str, Any]:
@@ -405,15 +406,10 @@ class RuleEngine:
             eligible = [aid for aid in accounts if aid == int(rule["account_id"])]
         else:
             eligible = list(accounts)
-        if rule["action_move"]:
-            eligible = [aid for aid in eligible if self.account_can_move(accounts[aid], rule["action_move"])]
         if not eligible:
             return {"ok": True, "updated": 0, "remaining": 0}
         where = ["m.folder_role='inbox'"]
         args: list[Any] = []
-        marks = ",".join("?" for _ in eligible)
-        where.append(f"m.account_id IN ({marks})")
-        args.extend(eligible)
         if rule["match_from"]:
             p = _like(rule["match_from"])
             where.append("(m.sender_name LIKE ? ESCAPE '\\' OR m.sender_email LIKE ? ESCAPE '\\')")
@@ -432,10 +428,38 @@ class RuleEngine:
         if rule["match_category"]:
             where.append("m.category=?")
             args.append(rule["match_category"])
-        need, need_args = self._need_clause(rule)
-        if need:
-            where.append("(" + " OR ".join(need) + ")")
-            args.extend(need_args)
+        move_action = rule["action_move"] or ""
+        if move_action:
+            # 目标文件夹缺失的账户只跳过移动，星标/已读/分类等动作仍照常应用
+            movable = [aid for aid in eligible if self.account_can_move(accounts[aid], move_action)]
+            movable_set = set(movable)
+            fixed = [aid for aid in eligible if aid not in movable_set]
+            need_all, need_all_args = self._need_clause(rule)
+            need_fixed, need_fixed_args = self._need_clause(rule, include_move=False)
+            parts: list[str] = []
+            part_args: list[Any] = []
+            if movable and need_all:
+                marks = ",".join("?" for _ in movable)
+                parts.append("(m.account_id IN (" + marks + ") AND (" + " OR ".join(need_all) + "))")
+                part_args.extend(movable)
+                part_args.extend(need_all_args)
+            if fixed and need_fixed:
+                marks = ",".join("?" for _ in fixed)
+                parts.append("(m.account_id IN (" + marks + ") AND (" + " OR ".join(need_fixed) + "))")
+                part_args.extend(fixed)
+                part_args.extend(need_fixed_args)
+            if not parts:
+                return {"ok": True, "updated": 0, "remaining": 0}
+            where.append("(" + " OR ".join(parts) + ")")
+            args.extend(part_args)
+        else:
+            marks = ",".join("?" for _ in eligible)
+            where.append(f"m.account_id IN ({marks})")
+            args.extend(eligible)
+            need, need_args = self._need_clause(rule)
+            if need:
+                where.append("(" + " OR ".join(need) + ")")
+                args.extend(need_args)
         base_sql = " AND ".join(where)
         total_need = int(self.db.scalar(f"SELECT COUNT(*) FROM messages m WHERE {base_sql}", args, default=0))
         rows = self.db.query(

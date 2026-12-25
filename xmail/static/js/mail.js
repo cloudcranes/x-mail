@@ -801,12 +801,7 @@
         if (!keys.has(k)) { delete S.threadChildren[k]; delete S.threadErrors[k]; }
       });
       if (S.selectedId && !findRow(S.selectedId) && !opts.keepDetail) {
-        S.selectedId = null;
-        S.detail = null;
-        S.showImages = false;
-        S.readerPushed = false;
-        document.body.classList.remove('reading');
-        renderReader();
+        closeReader({ skipHistory: true });
       }
       renderListHeader();
       renderList();
@@ -1641,6 +1636,7 @@
         return;
       } catch (e) { /* fall through and close */ }
     }
+    const releaseHistory = !!(opts.skipHistory && S.readerPushed);
     S.readerPushed = false;
     S.selectedId = null;
     S.detail = null;
@@ -1651,6 +1647,9 @@
     document.body.classList.remove('reading');
     setActiveRow(null);
     renderReader();
+    if (releaseHistory) {
+      try { history.back(); } catch (e) { /* ignore */ }
+    }
   }
   XM.closeReader = closeReader;
 
@@ -1797,18 +1796,34 @@
       renderListHeader();
       updateReaderToolbar();
     }
+    let updated = ids.length;
+    let skipped = 0;
     try {
       const body = { ids, action };
       if (action === 'move') body.folder = opts.folder || '';
       markLocalChange();
-      await api('/api/messages/action', { method: 'POST', body });
+      const res = await api('/api/messages/action', { method: 'POST', body });
+      if (res && res.updated != null && Number.isFinite(Number(res.updated))) updated = Number(res.updated);
+      skipped = Number(res && res.skipped) || 0;
     } catch (e) {
       if (e.status !== 401) toast(e.message || '操作失败', 'error', 5000);
       await refreshAfterMutation();
       return false;
     }
+    if (skipped > 0) {
+      if (updated > 0) {
+        toast(actionDoneText(action, updated, opts.folder, permanent) + '；目标文件夹不可用，已跳过 ' + skipped + ' 封', 'info', 3500);
+        await refreshAfterMutation();
+        if (structural && ids.includes(Number(S.selectedId)) && !findRow(S.selectedId)) {
+          closeReader({ skipHistory: true });
+        }
+        return true;
+      }
+      toast('未处理：目标文件夹不可用，已跳过 ' + skipped + ' 封', 'error', 4500);
+      return false;
+    }
     if (!opts.silent) {
-      toast(actionDoneText(action, ids.length, opts.folder, permanent), 'success', 2200);
+      toast(actionDoneText(action, updated, opts.folder, permanent), 'success', 2200);
     }
     if (structural) {
       if (ids.includes(Number(S.selectedId))) closeReader({ skipHistory: true });
@@ -1843,6 +1858,7 @@
       exclude_ids: Array.from(S.excludedIds),
     };
     let updated = 0;
+    let skippedAny = false;
     let complete = false;
     try {
       for (let round = 0; round < 100; round++) {
@@ -1852,6 +1868,7 @@
         const res = await api('/api/messages/action', { method: 'POST', body, timeout: 120000 });
         const n = Number(res.updated) || 0;
         updated += n;
+        if (Number(res.skipped) > 0) skippedAny = true;
         if (S.bulkProgress) S.bulkProgress.done = updated;
         renderListHeader();
         const remaining = Number(res.remaining) || 0;
@@ -1865,11 +1882,13 @@
     S.bulkProgress = null;
     clearSelection();
     if (updated) {
-      const msg = actionDoneText(action, updated, folder, S.view === 'trash');
-      toast(msg + (complete ? '' : '（未全部完成）'), complete ? 'success' : 'info', 2800);
+      const msg = actionDoneText(action, updated, folder, S.view === 'trash') +
+        (skippedAny ? '；部分邮件因目标文件夹不可用已跳过' : '');
+      const type = complete && !skippedAny ? 'success' : 'info';
+      toast(msg + (complete ? '' : '（未全部完成）'), type, 2800);
       if (STRUCTURAL_ACTIONS.has(action) && S.detail) closeReader({ skipHistory: true });
     } else if (!complete) {
-      toast('没有可处理的邮件', 'info', 2200);
+      toast(skippedAny ? '未处理：目标文件夹不可用，部分邮件已跳过' : '没有可处理的邮件', skippedAny ? 'error' : 'info', 2800);
     }
     await refreshAfterMutation();
   }
@@ -1955,6 +1974,7 @@
   }
 
   function closeAttachmentPreview() {
+    S.attPreviewSeq = (S.attPreviewSeq || 0) + 1;
     revokePreviewUrl();
     closeModal();
   }
@@ -1977,22 +1997,26 @@
       '</div></div>' +
       '<div class="preview-body" id="att-preview-body"><div class="preview-loading">' + I('loader', 'ic-sm spin') + '<span>正在加载预览…</span></div></div>' +
       '</div></div>';
+    const seq = ++S.attPreviewSeq;
     closeModal();
     openModal(html, 'preview');
     try {
       const resp = await fetch(href, { credentials: 'same-origin' });
       if (!resp.ok) throw new Error('加载附件失败（' + resp.status + '）');
       const blob = await resp.blob();
-      if (S.modalType !== 'preview') return;
+      if (seq !== S.attPreviewSeq || S.modalType !== 'preview') return;
       const body = $id('att-preview-body');
       if (!body) return;
       if (kind === 'text') {
         if (blob.size > 5 * 1024 * 1024) throw new Error('文本附件较大，请下载后查看');
         const full = await blob.text();
+        if (seq !== S.attPreviewSeq || S.modalType !== 'preview') return;
+        const textBody = $id('att-preview-body');
+        if (!textBody) return;
         const pre = document.createElement('pre');
         pre.textContent = full.length > 300000 ? full.slice(0, 300000) + '\n…（仅预览前部内容，完整内容请下载）' : full;
-        body.innerHTML = '';
-        body.appendChild(pre);
+        textBody.innerHTML = '';
+        textBody.appendChild(pre);
       } else if (kind === 'image') {
         if (blob.size > 25 * 1024 * 1024) throw new Error('图片较大，请下载后查看');
         revokePreviewUrl();
@@ -2017,7 +2041,7 @@
         body.innerHTML = '<div class="preview-loading"><span>此类型暂不支持在线预览，请下载后查看。</span></div>';
       }
     } catch (e) {
-      if (S.modalType !== 'preview') return;
+      if (seq !== S.attPreviewSeq || S.modalType !== 'preview') return;
       const body = $id('att-preview-body');
       if (body) body.innerHTML = '<div class="preview-loading"><span>' + esc(e.message || '预览失败') + '</span></div>';
     }

@@ -252,6 +252,22 @@ def test_request_sync_background_and_errors(service, fake_imap):
     assert svc.sync.sync_account(bad["id"], force=True)["ok"] is False
 
 
+def test_list_folders_non_ok_raises():
+    class Stub:
+        def list(self, *args):
+            return "NO", [b"LIST temporarily unavailable"]
+
+    with pytest.raises(MailError, match="读取文件夹列表失败"):
+        imap_client.list_folders(Stub())
+
+    class MissingInbox:
+        def list(self, *args):
+            return "OK", [b'(\\HasNoChildren) "/" "Other"']
+
+    with pytest.raises(MailError, match="未返回收件箱"):
+        imap_client.list_folders(MissingInbox())
+
+
 def test_service_test_account_with_fake_servers(service, fake_imap):
     with FakeSMTPServer() as fake_smtp:
         base = {

@@ -160,7 +160,11 @@ def _parse_list_line(line: bytes) -> dict[str, Any] | None:
 def list_folders(imap: imaplib.IMAP4) -> list[dict[str, Any]]:
     typ, data = imap.list('""', '"*"')
     if typ != "OK":
-        return []
+        detail = ""
+        if data:
+            raw = data[0]
+            detail = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        raise MailError(f"读取文件夹列表失败：{detail[:120]}" if detail else "读取文件夹列表失败")
     folders: list[dict[str, Any]] = []
     for item in data or []:
         if item is None:
@@ -187,6 +191,8 @@ def list_folders(imap: imaplib.IMAP4) -> list[dict[str, Any]]:
             parsed = _parse_list_line(item)
             if parsed:
                 folders.append(parsed)
+    if not any((f.get("name") or "").upper() == "INBOX" for f in folders):
+        raise MailError("读取文件夹列表失败：未返回收件箱")
     return folders
 
 

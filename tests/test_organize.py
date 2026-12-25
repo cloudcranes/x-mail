@@ -185,6 +185,37 @@ def test_sync_all_folders_and_deletion_reconcile(service, fake_imap):
     svc.sync.sync_account(aid)
     assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='其他文件夹/订阅'") == 0
     assert svc.db.query_one("SELECT 1 FROM account_folders WHERE account_id=? AND name='其他文件夹/订阅'", (aid,)) is None
+    assert svc.db.query_one("SELECT 1 FROM folders WHERE account_id=? AND name='其他文件夹/订阅'", (aid,)) is None
+
+
+def test_sync_list_failure_keeps_cached_folders(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    state.add_message("INBOX", make_raw("收件", "a", date_ts=1700000001))
+    state.add_message("项目", make_raw("项目邮件", "p", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    aid = acc["id"]
+    assert svc.sync.sync_account(aid)["ok"]
+    before_account = svc.db.query_one(
+        "SELECT sent_folder, trash_folder, imap_delimiter FROM accounts WHERE id=?", (aid,)
+    )
+    before_subjects = [r["subject"] for r in svc.db.query("SELECT subject FROM messages ORDER BY subject")]
+
+    state.list_fail = True
+    res = svc.sync.sync_account(aid)
+    assert res["ok"] is False and "读取文件夹列表失败" in res["error"]
+    assert [r["subject"] for r in svc.db.query("SELECT subject FROM messages ORDER BY subject")] == before_subjects
+    af = {r["name"] for r in svc.db.query("SELECT name FROM account_folders WHERE account_id=?", (aid,))}
+    assert {"INBOX", "项目"} <= af
+    assert {r["name"] for r in svc.db.query("SELECT name FROM folders WHERE account_id=?", (aid,))} >= {"INBOX", "项目"}
+    after_account = svc.db.query_one(
+        "SELECT sent_folder, trash_folder, imap_delimiter FROM accounts WHERE id=?", (aid,)
+    )
+    assert dict(after_account) == dict(before_account)
+
+    state.list_fail = False
+    assert svc.sync.sync_account(aid)["ok"] is True
+    assert [r["subject"] for r in svc.db.query("SELECT subject FROM messages ORDER BY subject")] == before_subjects
 
 
 def test_bulk_archive_junk_notjunk_move_and_copyuid(service, fake_imap):
@@ -399,6 +430,55 @@ def test_rule_applies_on_sync_ingest_remote(service, fake_imap):
     # 规则：移动到缺失的自定义文件夹时不命中/不移动
     rule_bad = svc.create_rule({"name": "不存在文件夹", "match_subject": "日常通知", "action_move": "folder:不存在"})
     assert svc.apply_rule(rule_bad["id"]) == {"ok": True, "updated": 0, "remaining": 0}
+
+
+def test_rule_apply_existing_keeps_actions_without_move_target(service):
+    svc = service
+    acc_with = add_account(svc, email="with-folder@example.com")
+    acc_without = add_account(svc, email="without-folder@example.com")
+    for aid in (acc_with["id"], acc_without["id"]):
+        svc.db.execute(
+            "INSERT INTO account_folders(account_id, name, role, delimiter, synced, updated_at) VALUES(?,?,?,?,1,?)",
+            (aid, "INBOX", "inbox", "/", svc.db.now()),
+        )
+    svc.db.execute(
+        "INSERT INTO account_folders(account_id, name, role, delimiter, synced, updated_at) VALUES(?,?,?,?,1,?)",
+        (acc_with["id"], "项目", "custom", "/", svc.db.now()),
+    )
+    m_with = ingest_message(
+        svc.db, svc.data_dir, acc_with["id"], "INBOX",
+        make_raw("周报一", "x", sender_email="pm@example.com", date_ts=1700000001), uid=None,
+    )
+    m_without = ingest_message(
+        svc.db, svc.data_dir, acc_without["id"], "INBOX",
+        make_raw("周报二", "x", sender_email="pm@example.com", date_ts=1700000002), uid=None,
+    )
+    rule = svc.create_rule({
+        "name": "周报整理", "match_subject": "周报",
+        "action_category": "bill", "action_star": 1, "action_move": "folder:项目",
+    })
+    assert svc.apply_rule(rule["id"]) == {"ok": True, "updated": 2, "remaining": 0}
+    row_with = svc.db.query_one("SELECT folder, folder_role, category, flagged FROM messages WHERE id=?", (m_with,))
+    assert (row_with["folder"], row_with["folder_role"], row_with["category"], row_with["flagged"]) == ("项目", "custom", "bill", 1)
+    row_without = svc.db.query_one("SELECT folder, folder_role, category, flagged FROM messages WHERE id=?", (m_without,))
+    assert (row_without["folder"], row_without["folder_role"], row_without["category"], row_without["flagged"]) == ("INBOX", "inbox", "bill", 1)
+    assert svc.apply_rule(rule["id"]) == {"ok": True, "updated": 0, "remaining": 0}
+
+    # 仅含移动动作时，无目标文件夹的账户不计入 remaining，避免前端空转
+    m_only_with = ingest_message(
+        svc.db, svc.data_dir, acc_with["id"], "INBOX",
+        make_raw("仅移动一", "x", date_ts=1700000003), uid=None,
+    )
+    m_only_without = ingest_message(
+        svc.db, svc.data_dir, acc_without["id"], "INBOX",
+        make_raw("仅移动二", "x", date_ts=1700000004), uid=None,
+    )
+    rule2 = svc.create_rule({"name": "仅移动", "match_subject": "仅移动", "action_move": "folder:项目"})
+    assert svc.apply_rule(rule2["id"]) == {"ok": True, "updated": 1, "remaining": 0}
+    moved = svc.db.query_one("SELECT folder FROM messages WHERE id=?", (m_only_with,))
+    kept = svc.db.query_one("SELECT folder FROM messages WHERE id=?", (m_only_without,))
+    assert moved["folder"] == "项目" and kept["folder"] == "INBOX"
+    assert svc.apply_rule(rule2["id"]) == {"ok": True, "updated": 0, "remaining": 0}
 
 
 def test_rule_apply_existing_remote(service, fake_imap):
