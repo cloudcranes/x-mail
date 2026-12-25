@@ -83,6 +83,7 @@
     selectedIds: new Set(),
     excludedIds: new Set(),
     scopeAll: false,
+    selectMode: false,
     expandedThreads: new Set(),
     threaded: false,
     threadChildren: {},
@@ -624,6 +625,7 @@
     S.selectedIds = new Set();
     S.excludedIds = new Set();
     S.scopeAll = false;
+    S.selectMode = false;
     S.unreadTotal = 0;
     S.expandedThreads = new Set();
     S.threaded = false;
@@ -647,6 +649,7 @@
     if (sb) sb.classList.remove('open');
     if (ov) ov.classList.remove('show');
     document.body.classList.remove('reading');
+    document.body.classList.remove('select-mode');
     if (releaseHistory) {
       try { history.back(); } catch (e) { /* ignore */ }
     }
@@ -662,6 +665,7 @@
     login.hidden = false;
     document.title = 'X-Mail · 聚合邮箱';
     document.body.classList.remove('reading');
+    document.body.classList.remove('select-mode');
     const inp = $id('login-' + AUTH_PW);
     if (inp) setTimeout(() => inp.focus(), 40);
   }

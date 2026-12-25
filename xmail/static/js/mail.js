@@ -366,6 +366,8 @@
     S.selectedIds.clear();
     S.excludedIds.clear();
     S.scopeAll = false;
+    S.selectMode = false;
+    document.body.classList.remove('select-mode');
   }
 
   function handleSideAction(action, el) {
@@ -637,11 +639,17 @@
     const unread = Math.max(0, Number(S.unreadTotal) || 0);
     const loading = !!S.listLoading;
     const readTitle = S.bulkBusy ? '正在处理当前范围的邮件…' : (loading ? '正在加载当前范围的邮件…' : (unread > 0 ? ('将当前范围的 ' + unread + ' 封未读邮件全部标为已读') : '当前范围没有未读邮件'));
-    el.innerHTML =
-      '<label class="tool-check-label"><input type="checkbox" id="select-all" class="tool-check"' + (all ? ' checked' : '') + ' aria-label="全选已加载的邮件"><span>全选</span></label>' +
-      '<button type="button" class="tool-btn tool-read-all' + (unread > 0 ? ' has-unread' : '') + '" data-tool="mark-all-read"' + ((unread <= 0 || S.bulkBusy || loading) ? ' disabled' : '') + ' aria-label="' + esc(readTitle) + '" title="' + esc(readTitle) + '">' + I('check', 'ic-sm') + '<span>全部已读</span>' + (unread > 0 ? '<span class="tool-count">' + unread + '</span>' : '') + '</button>' +
-      '<span class="tool-spacer"></span>' +
+    let html = '';
+    if (S.selectMode) {
+      html += '<label class="tool-check-label"><input type="checkbox" id="select-all" class="tool-check"' + (all ? ' checked' : '') + (S.bulkBusy ? ' disabled' : '') + ' aria-label="全选已加载的邮件"><span>全选</span></label>' +
+        '<button type="button" class="tool-btn tool-select on" data-tool="toggle-select" aria-pressed="true"' + (S.bulkBusy ? ' disabled' : '') + ' title="退出选择并清空已选邮件">' + I('x', 'ic-sm') + '<span>退出选择</span></button>';
+    } else {
+      html += '<button type="button" class="tool-btn tool-select" data-tool="toggle-select" aria-pressed="false"' + (S.bulkBusy ? ' disabled' : '') + ' title="选择邮件以批量操作">' + I('check', 'ic-sm') + '<span>选择</span></button>' +
+        '<button type="button" class="tool-btn tool-read-all' + (unread > 0 ? ' has-unread' : '') + '" data-tool="mark-all-read"' + ((unread <= 0 || S.bulkBusy || loading) ? ' disabled' : '') + ' aria-label="' + esc(readTitle) + '" title="' + esc(readTitle) + '">' + I('check', 'ic-sm') + '<span>全部已读</span>' + (unread > 0 ? '<span class="tool-count">' + unread + '</span>' : '') + '</button>';
+    }
+    html += '<span class="tool-spacer"></span>' +
       '<button type="button" class="tool-btn' + (on ? ' on' : '') + '" data-tool="toggle-threads" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + (on ? '当前按会话聚合，点击切换为单封显示' : '当前为单封显示，点击切换为会话聚合') + '">' + I('layers', 'ic-sm') + '<span>' + (on ? '会话聚合' : '单封显示') + '</span></button>';
+    el.innerHTML = html;
     const cb = el.querySelector('#select-all');
     if (cb && some && !all) cb.indeterminate = true;
   }
@@ -782,11 +790,47 @@
     renderListHeader();
   }
 
+  function toggleSelectMode() {
+    if (S.bulkBusy) return;
+    if (S.selectMode) {
+      resetSelection();
+    } else {
+      S.selectMode = true;
+      document.body.classList.add('select-mode');
+    }
+    syncSelectionDom();
+    renderListHeader();
+    if (XM.announce) XM.announce(S.selectMode ? '选择模式：点击邮件即可勾选' : '已退出选择模式');
+  }
+
+  function rowSelectionIds(row, id) {
+    if (row && row.classList.contains('thread-summary')) {
+      const it = S.items.find((x) => Number(x.id) === id);
+      if (it && isThreadItem(it) && (Number(it.thread_count) || 0) > 1) return summaryIds(it);
+    }
+    return [id];
+  }
+
+  function toggleRowSelected(row) {
+    if (!row) return;
+    const id = Number(row.dataset.id);
+    const ids = rowSelectionIds(row, id);
+    const next = !ids.every((x) => isSelected(x));
+    setIdsSelected(ids, next);
+    syncSelectionDom();
+    renderListHeader();
+  }
+
   function setAllLoadedSelected(checked) {
     const ids = loadedSelectableIds();
     if (S.scopeAll) {
-      if (checked) ids.forEach((id) => S.excludedIds.delete(id));
-      else resetSelection();
+      if (checked) {
+        ids.forEach((id) => S.excludedIds.delete(id));
+      } else {
+        S.scopeAll = false;
+        S.excludedIds.clear();
+        S.selectedIds.clear();
+      }
     } else if (checked) {
       ids.forEach((id) => S.selectedIds.add(id));
     } else {
@@ -2999,6 +3043,7 @@
         const listAct = e.target.closest('[data-list-action]');
         if (listAct) { handleListAction(listAct.dataset.listAction); return; }
         const tool = e.target.closest('[data-tool]');
+        if (tool && tool.dataset.tool === 'toggle-select') { toggleSelectMode(); return; }
         if (tool && tool.dataset.tool === 'toggle-threads') { toggleThreadsPref(); return; }
         if (tool && tool.dataset.tool === 'mark-all-read') { markAllRead(); return; }
         const menuBtn = e.target.closest('[data-bulk-menu]');
@@ -3081,7 +3126,14 @@
           return;
         }
         const row = e.target.closest('.msg-row');
-        if (row) selectMessage(Number(row.dataset.id));
+        if (row) {
+          if (S.selectMode) {
+            e.preventDefault();
+            toggleRowSelected(row);
+          } else {
+            selectMessage(Number(row.dataset.id));
+          }
+        }
       });
       listEl.addEventListener('change', (e) => {
         const cb = e.target.closest('.row-check');
@@ -3089,11 +3141,7 @@
         const row = cb.closest('.msg-row');
         if (!row) return;
         const id = Number(cb.dataset.id);
-        let ids = [id];
-        if (row.classList.contains('thread-summary')) {
-          const it = S.items.find((x) => Number(x.id) === id);
-          if (it && isThreadItem(it) && (Number(it.thread_count) || 0) > 1) ids = summaryIds(it);
-        }
+        const ids = rowSelectionIds(row, id);
         setIdsSelected(ids, cb.checked);
         syncSelectionDom();
         renderListHeader();
@@ -3103,7 +3151,8 @@
           const row = e.target.closest('.msg-row');
           if (row && e.target === row) {
             e.preventDefault();
-            selectMessage(Number(row.dataset.id));
+            if (S.selectMode) toggleRowSelected(row);
+            else selectMessage(Number(row.dataset.id));
           }
         }
       });

@@ -351,9 +351,11 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .msg-row:not(.unread) .avatar { filter: saturate(.55); opacity: .7; }
 .msg-row:not(.unread):hover .avatar { opacity: .86; }
 .msg-row.unread .avatar { box-shadow: 0 0 0 2px var(--unread-ring); }
-.row-check { width: 15px; height: 15px; margin: 4px 0 0 1px; accent-color: var(--accent); opacity: 0; cursor: pointer; transition: opacity .12s; }
-.msg-row:hover .row-check, .msg-row.active .row-check, .msg-row.checked .row-check, .msg-row.partial .row-check, .row-check:focus-visible { opacity: 1; }
-@media (hover: none), (pointer: coarse) { .row-check { opacity: 1; } }
+.row-check { width: 15px; height: 15px; margin: 4px 0 0 1px; accent-color: var(--accent); opacity: 0; pointer-events: none; cursor: pointer; transition: opacity .12s; }
+body.select-mode .row-check, .msg-row.checked .row-check, .msg-row.partial .row-check, .row-check:focus-visible { opacity: 1; pointer-events: auto; }
+@media (hover: hover) {
+  .msg-row:hover .row-check { opacity: 1; pointer-events: auto; }
+}
 .msg-row.checked { background: #e6f1eb; }
 .msg-row.checked:hover { background: #dfede5; }
 .avatar { width: 38px; height: 38px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 680; letter-spacing: -.01em; flex-shrink: 0; background: var(--av-bg, #e7eee9); color: var(--av-fg, #2f574b); user-select: none; transition: opacity .14s ease, filter .14s ease, box-shadow .14s ease; }
