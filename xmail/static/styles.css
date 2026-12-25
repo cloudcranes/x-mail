@@ -84,7 +84,7 @@ a { color: var(--accent); }
 @keyframes modalIn { from { opacity: 0; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @keyframes toastIn { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @keyframes shimmer { 0% { background-position: -420px 0; } 100% { background-position: 420px 0; } }
-@keyframes pulseDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.82); } }
+@keyframes pulseDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .65; transform: scale(.82); } }
 
 /* ============ Buttons & form primitives ============ */
 .btn {
@@ -215,6 +215,7 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
   scrollbar-color: rgba(242, 237, 223, .18) transparent;
 }
 .sidebar::-webkit-scrollbar-thumb { background: rgba(242, 237, 223, .16); border: 2px solid transparent; background-clip: padding-box; }
+.sidebar :focus-visible { outline-color: #74c7ab; }
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 0 8px; }
 .sidebar .brand-mark { width: 36px; height: 36px; }
 .sidebar .brand-text strong { font-size: 21px; }
@@ -239,9 +240,10 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .side-item.active::before { content: ""; position: absolute; left: -14px; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: #e6b27a; }
 .side-item .ic { color: #94a89c; }
 .side-item.active .ic { color: #f2d4ad; }
-.side-item .count { margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; color: #8fa297; background: rgba(242, 237, 223, .07); padding: 1px 7px; border-radius: 999px; min-width: 24px; text-align: center; }
+.side-item .count { margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; color: #9fb1a6; background: rgba(242, 237, 223, .07); padding: 1px 7px; border-radius: 999px; min-width: 24px; text-align: center; }
 .side-item.active .count { background: rgba(242, 237, 223, .16); color: #f5f0e3; }
-.side-item .count.zero { opacity: .45; }
+.side-item .count.zero { background: transparent; color: #8fa297; }
+.side-item.active .count.zero { background: transparent; color: #a9b8ae; }
 .side-section { display: flex; align-items: center; justify-content: space-between; margin: 20px 10px 7px; font-size: 10.5px; font-weight: 650; letter-spacing: .16em; color: #7f9488; text-transform: uppercase; }
 .side-section button { border: 0; background: transparent; color: #a9b8ae; width: 24px; height: 24px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; }
 .side-section button:hover { background: rgba(242, 237, 223, .1); color: #fff; }
@@ -262,23 +264,23 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .sidebar .cat-dot.cat-notice { background: #a3b0a5; }
 .sidebar .cat-dot.cat-promo { background: #e88a72; }
 .sidebar .cat-dot.cat-social { background: #b99adf; }
-.cat-item .count { margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; color: #81958a; }
+.cat-item .count { margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; color: #9fb1a6; }
 .cat-item.active .count { color: #e9e2d2; }
 .acct-list { display: flex; flex-direction: column; gap: 2px; }
 .acct-item { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 10px; border: 0; background: transparent; color: #b3c1b8; text-align: left; width: 100%; transition: background .14s; }
 .acct-item:hover { background: rgba(242, 237, 223, .07); }
 .acct-item.active { background: rgba(242, 237, 223, .13); }
-.acct-avatar { width: 28px; height: 28px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 700; color: #fff; flex-shrink: 0; letter-spacing: -.02em; box-shadow: inset 0 0 0 1px rgba(255,255,255,.12); }
+.acct-avatar { width: 28px; height: 28px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 700; color: #fff; flex-shrink: 0; letter-spacing: -.02em; box-shadow: inset 0 0 0 1px rgba(255,255,255,.12), inset 0 0 0 100px rgba(0,0,0,.12); }
 .acct-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
 .acct-name { font-size: 12.8px; font-weight: 560; color: #d6dfd8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 128px; }
 .acct-item.active .acct-name { color: #fffdf6; }
-.acct-mail { font-size: 10.8px; color: #7f9488; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 128px; margin-top: 2px; }
+.acct-mail { font-size: 10.8px; color: #9fb3a8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 128px; margin-top: 2px; }
 .acct-badge { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .acct-unread { font-size: 11px; font-weight: 650; color: #17251f; background: #e8c495; border-radius: 999px; padding: 1px 6px; min-width: 20px; text-align: center; font-variant-numeric: tabular-nums; }
 .acct-warn { color: #e08d7b; display: inline-flex; }
 .acct-sync { color: #a9c9bb; display: inline-flex; }
-.add-acct-btn { margin-top: 6px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; border: 1px dashed rgba(242, 237, 223, .18); background: transparent; color: #9fb1a6; font-size: 12.5px; transition: all .15s; width: 100%; }
-.add-acct-btn:hover { border-color: rgba(242, 237, 223, .36); color: #f2eddf; background: rgba(242, 237, 223, .05); }
+.add-acct-btn { margin-top: 6px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; border: 1px dashed rgba(242, 237, 223, .40); background: transparent; color: #9fb1a6; font-size: 12.5px; transition: all .15s; width: 100%; }
+.add-acct-btn:hover { border-color: rgba(242, 237, 223, .50); color: #f2eddf; background: rgba(242, 237, 223, .05); }
 .side-foot { margin-top: auto; padding: 14px 4px 0; border-top: 1px solid var(--sidebar-line); display: flex; align-items: center; gap: 8px; }
 .sync-status { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: #8ea195; min-width: 0; flex: 1; padding: 6px 6px; }
 .sync-status .dot { width: 6px; height: 6px; border-radius: 50%; background: #6f8579; flex-shrink: 0; }
