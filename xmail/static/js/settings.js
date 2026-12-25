@@ -48,6 +48,8 @@
     ['"完整短语"', '双引号内按短语匹配'],
   ];
 
+  let settingsPaneTab = '';
+
   function openSettings(tab) {
     if (S.modalType === 'compose') {
       if (XM.saveComposeDraftNow) XM.saveComposeDraftNow();
@@ -64,7 +66,8 @@
     S.settingsRuleProgress = '';
     S.settingsRuleProgressText = '';
     if (S.settingsTab === 'rules') S.settingsRules = null;
-    renderSettings();
+    settingsPaneTab = '';
+    renderSettings({ forceShell: true });
     refreshSettingsAccounts();
     if (S.settingsTab === 'rules') loadRules();
     if (S.settingsTab === 'oauth') loadOAuth();
@@ -73,18 +76,64 @@
 
   function closeSettings() {
     S.settingsOpen = false;
+    settingsPaneTab = '';
     closeModal();
   }
   XM.closeSettings = closeSettings;
 
-  function renderSettings() {
+  function setSettingsNavState(nav) {
+    if (!nav) return;
+    nav.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+      const active = btn.dataset.settingsTab === S.settingsTab;
+      btn.classList.toggle('active', active);
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+  }
+
+  function restoreSettingsFocus(nav, content, focusId) {
+    if (focusId) {
+      const el = document.getElementById(focusId);
+      if (el && content.contains(el)) {
+        try { el.focus(); return; } catch (e) { /* ignore */ }
+      }
+    }
+    const navActive = nav.querySelector('.settings-tab.active');
+    if (navActive) {
+      try { navActive.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function renderSettings(opts) {
     if (!S.settingsOpen) return;
+    opts = opts || {};
     let body = '';
     if (S.settingsTab === 'accounts') body = renderAccountsPane();
     else if (S.settingsTab === 'rules') body = renderRulesPane();
     else if (S.settingsTab === 'appearance') body = renderAppearancePane();
     else if (S.settingsTab === 'oauth') body = renderOAuthPane();
     else body = renderAboutPane();
+
+    const root = $id('modal-root');
+    const existing = !opts.forceShell && root && S.modalType === 'settings' ? root.querySelector('.settings-modal') : null;
+    if (existing) {
+      const nav = existing.querySelector('.settings-nav');
+      const content = existing.querySelector('#settings-content');
+      if (nav && content) {
+        const tabChanged = settingsPaneTab !== S.settingsTab;
+        const activeEl = document.activeElement;
+        const activeInContent = !!(activeEl && content.contains(activeEl));
+        const focusId = activeInContent && activeEl.id ? activeEl.id : '';
+        const prevScroll = content.scrollTop;
+        setSettingsNavState(nav);
+        const nextBody = tabChanged ? body.replace('<div class="settings-pane"', '<div class="settings-pane pane-enter"') : body;
+        content.innerHTML = nextBody;
+        content.scrollTop = tabChanged ? 0 : prevScroll;
+        settingsPaneTab = S.settingsTab;
+        if (!tabChanged && activeInContent) restoreSettingsFocus(nav, content, focusId);
+        return;
+      }
+    }
 
     let tabs = '';
     TABS.forEach((t) => {
@@ -102,6 +151,7 @@
       '<nav class="settings-nav" aria-label="设置分类">' + tabs + '</nav>' +
       '<div class="settings-content" id="settings-content">' + body + '</div>' +
       '</div></div></div>';
+    settingsPaneTab = S.settingsTab;
     openModal(html, 'settings');
   }
 
@@ -271,18 +321,26 @@
   }
 
   /* ---------- 过滤规则 ---------- */
-  async function loadRules() {
+  async function loadRules(opts) {
+    const force = !!(opts && opts.force);
+    const hadError = !!S.settingsRulesError;
+    const prevRules = S.settingsRules;
+    const prevSig = prevRules === null ? null : JSON.stringify(prevRules);
     S.settingsRulesError = '';
-    if (S.settingsRules === null && S.settingsOpen && S.settingsTab === 'rules') renderSettings();
+    let next;
+    let errMsg = '';
     try {
       const data = await api('/api/rules');
-      S.settingsRules = (data && data.rules) || [];
+      next = (data && data.rules) || [];
     } catch (e) {
       if (e.status === 401) return;
-      S.settingsRules = S.settingsRules || [];
-      S.settingsRulesError = e.message || '加载规则失败';
+      next = prevRules || [];
+      errMsg = e.message || '加载规则失败';
     }
-    if (S.settingsOpen && S.settingsTab === 'rules') renderSettings();
+    const changed = prevSig !== JSON.stringify(next);
+    if (changed) S.settingsRules = next;
+    S.settingsRulesError = errMsg;
+    if (S.settingsOpen && S.settingsTab === 'rules' && (force || changed || errMsg || hadError)) renderSettings();
   }
   XM.loadRules = loadRules;
   XM.reloadSettingsRules = function () {
@@ -457,7 +515,7 @@
       else await api('/api/rules', { method: 'POST', body: payload });
       S.settingsRuleEdit = null;
       toast(ruleId ? '规则已更新' : '规则已创建', 'success', 2200);
-      await loadRules();
+      await loadRules({ force: true });
     } catch (e) {
       btn.disabled = false;
       if (e.status !== 401) showRuleError(e.message || '保存失败');
@@ -583,7 +641,10 @@
     if (S.settingsData.loading) return;
     S.settingsData.loading = true;
     S.settingsData.error = '';
-    if (!S.settingsData.oauth && S.settingsOpen && S.settingsTab === 'oauth') renderSettings();
+    if (!S.settingsData.oauth && S.settingsOpen && S.settingsTab === 'oauth') {
+      const pane = document.querySelector('#settings-content .settings-pane');
+      if (!(pane && pane.querySelector('.reader-loading'))) renderSettings();
+    }
     try {
       const data = await api('/api/settings/oauth');
       S.settingsData.oauth = data;
@@ -853,7 +914,6 @@
         S.settingsSig = '';
         S.settingsRuleEdit = null;
         S.settingsRulesError = '';
-        if (tab === 'rules') S.settingsRules = null;
         renderSettings();
         if (tab === 'oauth' && !S.settingsData.oauth) loadOAuth();
         if (tab === 'accounts') refreshSettingsAccounts();
