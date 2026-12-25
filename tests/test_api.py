@@ -95,6 +95,44 @@ def test_static_files_headers_and_health(web):
     assert s.get(web.base + "/api/auth/status").json() == {"required": False, "authenticated": True, "demo": False, "version": "1.0.0"}
 
 
+def test_static_cache_gzip_etag_304_and_head(web):
+    base = web.base
+    raw = requests.get(base + "/static/styles.css", headers={"Accept-Encoding": "identity"})
+    assert raw.status_code == 200 and "Content-Encoding" not in raw.headers
+    assert raw.headers.get("Vary") == "Accept-Encoding"
+    plain_etag = raw.headers.get("ETag")
+    assert plain_etag and plain_etag.endswith('"')
+
+    gz = requests.get(base + "/static/styles.css", headers={"Accept-Encoding": "gzip"})
+    assert gz.status_code == 200
+    assert gz.headers.get("Content-Encoding") == "gzip"
+    assert gz.headers.get("Vary") == "Accept-Encoding"
+    assert "Content-Security-Policy" not in gz.headers
+    assert gz.content == raw.content
+    gz_etag = gz.headers.get("ETag")
+    assert gz_etag and gz_etag != plain_etag and gz_etag.endswith('-gz"')
+
+    again = requests.get(base + "/static/styles.css", headers={"Accept-Encoding": "gzip", "If-None-Match": gz_etag})
+    assert again.status_code == 304 and again.content == b""
+    assert again.headers.get("ETag") == gz_etag
+    weak = requests.get(base + "/static/styles.css", headers={"Accept-Encoding": "gzip", "If-None-Match": "W/" + gz_etag})
+    assert weak.status_code == 304
+    stale = requests.get(base + "/static/styles.css", headers={"Accept-Encoding": "gzip", "If-None-Match": '"stale"'})
+    assert stale.status_code == 200 and stale.headers.get("Content-Encoding") == "gzip"
+
+    head = requests.head(base + "/static/js/core.js", headers={"Accept-Encoding": "gzip"})
+    assert head.status_code == 200
+    assert head.headers.get("Content-Encoding") == "gzip"
+    assert "Content-Security-Policy" not in head.headers
+    assert int(head.headers.get("Content-Length") or 0) > 0
+    assert head.content == b""
+
+    html = requests.get(base + "/", headers={"Accept-Encoding": "gzip"})
+    assert html.status_code == 200 and html.headers.get("Content-Encoding") == "gzip"
+    assert "default-src 'self'" in html.headers.get("Content-Security-Policy", "")
+    assert "/static/js/core.js" in html.text
+
+
 def test_overview_providers_and_accounts_crud(web):
     s = _session(web.base)
     ov = s.get(web.base + "/api/overview").json()

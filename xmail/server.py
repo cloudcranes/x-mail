@@ -1,10 +1,12 @@
 """HTTP 服务：静态页面 + JSON API。"""
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import mimetypes
 import re
+import threading
 import traceback
 import urllib.parse
 from http.cookies import SimpleCookie
@@ -37,6 +39,57 @@ MIME = {
     ".json": "application/json; charset=utf-8",
     ".woff2": "font/woff2",
 }
+COMPRESSIBLE = {".html", ".css", ".js", ".svg", ".json"}
+STATIC_CACHE_LIMIT = 64
+_STATIC_CACHE: dict[tuple[str, int, int, str], bytes] = {}
+_STATIC_LOCK = threading.Lock()
+
+
+def _accepts_gzip(header: str) -> bool:
+    for part in (header or "").split(","):
+        bits = [b.strip() for b in part.split(";")]
+        token = bits[0].lower()
+        if token not in ("gzip", "x-gzip", "*"):
+            continue
+        q = 1.0
+        for param in bits[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+def _etag_match(header: str, etag: str) -> bool:
+    value = etag.strip()
+    for candidate in (header or "").split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == value:
+            return True
+    return False
+
+
+def _static_body(target: Path, mtime_ns: int, size: int, use_gzip: bool) -> bytes:
+    enc = "gz" if use_gzip else "id"
+    key = (str(target), mtime_ns, size, enc)
+    with _STATIC_LOCK:
+        cached = _STATIC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw = target.read_bytes()
+    data = gzip.compress(raw, 6, mtime=0) if use_gzip else raw
+    with _STATIC_LOCK:
+        if len(_STATIC_CACHE) >= STATIC_CACHE_LIMIT:
+            _STATIC_CACHE.clear()
+        _STATIC_CACHE[key] = data
+    return data
 
 
 class XMailApp:
@@ -88,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- HTTP 方法 ----------
     def do_GET(self) -> None:
         self._dispatch("GET")
+
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
 
     def do_POST(self) -> None:
         self._dispatch("POST")
@@ -252,7 +308,7 @@ class Handler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         try:
             if not path.startswith("/api/"):
-                if method == "GET":
+                if method in ("GET", "HEAD"):
                     self._serve_static(path)
                 else:
                     self._send_json(404, {"error": "接口不存在"})
@@ -296,10 +352,34 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_file():
             self._send_json(404, {"error": "页面不存在"})
             return
-        ctype = MIME.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        data = target.read_bytes()
-        csp = PAGE_CSP if target.suffix.lower() == ".html" else ""
-        self._send_bytes(200, data, ctype, {"Cache-Control": "no-cache"}, csp=csp)
+        suffix = target.suffix.lower()
+        ctype = MIME.get(suffix) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        csp = PAGE_CSP if suffix == ".html" else ""
+        try:
+            st = target.stat()
+        except OSError:
+            self._send_json(404, {"error": "页面不存在"})
+            return
+        use_gzip = (
+            suffix in COMPRESSIBLE
+            and st.st_size > 1024
+            and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
+        )
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}' + ('-gz"' if use_gzip else '"')
+        headers = {"Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
+        if _etag_match(self.headers.get("If-None-Match") or "", etag):
+            self.send_response(304)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            if csp:
+                self.send_header("Content-Security-Policy", csp)
+            self._security_headers()
+            self.end_headers()
+            return
+        data = _static_body(target, st.st_mtime_ns, st.st_size, use_gzip)
+        if use_gzip:
+            headers["Content-Encoding"] = "gzip"
+        self._send_bytes(200, data, ctype, headers, csp=csp)
 
     def _api(self, method: str, path: str, qs: dict[str, list[str]]) -> None:
         token = self._cookie_token()
