@@ -72,6 +72,22 @@
     if (document.querySelector('.confirm-modal')) return;
 
     if (e.key === 'Escape') {
+      const readerMenu = document.querySelector('#reader-pane .reader-menu:not([hidden])');
+      if (readerMenu) {
+        e.preventDefault();
+        if (XM.closeReaderMenu) XM.closeReaderMenu();
+        const trigger = document.querySelector('#reader-pane [data-reader-action="toggle-more"]');
+        if (trigger) { try { trigger.focus(); } catch (err) { /* ignore */ } }
+        return;
+      }
+      const bulkMenu = document.querySelector('#bulk-bar .bulk-menu:not([hidden])');
+      if (bulkMenu) {
+        e.preventDefault();
+        if (XM.hideBulkMenu) XM.hideBulkMenu();
+        const trigger = document.querySelector('#bulk-bar [data-bulk-menu]');
+        if (trigger) { try { trigger.focus(); } catch (err) { /* ignore */ } }
+        return;
+      }
       if (S.modalType === 'compose') { e.preventDefault(); XM.requestCloseCompose(); return; }
       if (S.modalType === 'wizard') { e.preventDefault(); XM.closeWizard(); return; }
       if (S.modalType === 'settings') { e.preventDefault(); XM.closeSettings(); return; }

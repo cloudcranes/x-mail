@@ -186,7 +186,7 @@
       forwardOf, fwdCount, fwdSize, fwdAttach: true,
       pending: null, pendingPayload: null, sending: false, lockedEls: [],
       queue: [], activeUploads: 0, draftTimer: null, draftRestored: false, draftAt: 0,
-      ac: { field: '', items: [], index: -1, timer: null, seq: 0 },
+      ac: { field: '', items: [], index: -1, timer: null, seq: 0, abort: null, cache: {} },
     };
 
     const key = composeKey(c);
@@ -222,6 +222,7 @@
     if (!c) return;
     if (c.ac) {
       clearTimeout(c.ac.timer);
+      if (c.ac.abort) { try { c.ac.abort.abort(); } catch (e) { /* ignore */ } c.ac.abort = null; }
       c.ac.field = ''; c.ac.items = []; c.ac.index = -1; c.ac.timer = null; c.ac.seq++;
     }
     const accounts = S.overview.accounts || [];
@@ -352,9 +353,27 @@
   }
 
   function discardComposeState() {
+    XM.clearComposeTimers();
     closeModal();
     S.compose = null;
   }
+
+  XM.clearComposeTimers = function () {
+    const c = S.compose;
+    if (!c) return;
+    if (c.pending) {
+      clearInterval(c.pending.interval);
+      clearTimeout(c.pending.timer);
+      c.pending = null;
+      c.pendingPayload = null;
+    }
+    if (c.draftTimer) { clearTimeout(c.draftTimer); c.draftTimer = null; }
+    if (c.ac) {
+      clearTimeout(c.ac.timer);
+      c.ac.timer = null;
+      if (c.ac.abort) { try { c.ac.abort.abort(); } catch (e) { /* ignore */ } c.ac.abort = null; }
+    }
+  };
 
   function requestCloseCompose() {
     const c = S.compose;
@@ -500,7 +519,7 @@
 
   function startUndoSend(c, payload) {
     c.pendingPayload = payload;
-    c.pending = { until: Date.now() + UNDO_MS, timer: null, raf: 0 };
+    c.pending = { until: Date.now() + UNDO_MS, timer: null, interval: null };
     setComposeLocked(c, true);
     const btn = $id('send-btn');
     if (btn) btn.disabled = true;
@@ -518,21 +537,26 @@
     }
     const text = $id('compose-undo-text');
     const fill = $id('compose-undo-fill');
+    let lastSec = -1;
     const tick = () => {
       if (!c.pending || S.compose !== c) return;
       const remain = Math.max(0, c.pending.until - Date.now());
       if (fill) fill.style.width = (remain / UNDO_MS * 100).toFixed(1) + '%';
-      if (text) text.textContent = '将在 ' + Math.max(1, Math.ceil(remain / 1000)) + ' 秒后发送';
-      if (remain > 0) c.pending.raf = requestAnimationFrame(tick);
+      const sec = Math.max(1, Math.ceil(remain / 1000));
+      if (sec !== lastSec) {
+        lastSec = sec;
+        if (text) text.textContent = '将在 ' + sec + ' 秒后发送';
+      }
     };
     tick();
+    c.pending.interval = setInterval(tick, 100);
     c.pending.timer = setTimeout(() => { finishPendingSend(c); }, UNDO_MS);
     XM.announce('邮件将在 ' + (UNDO_MS / 1000) + ' 秒后发送，可撤销');
   }
 
   function cancelPendingSend(c) {
     if (!c || !c.pending) return false;
-    cancelAnimationFrame(c.pending.raf);
+    clearInterval(c.pending.interval);
     clearTimeout(c.pending.timer);
     c.pending = null;
     c.pendingPayload = null;
@@ -547,7 +571,7 @@
   async function finishPendingSend(c) {
     if (!c || !c.pending || S.compose !== c) return;
     const payload = c.pendingPayload;
-    cancelAnimationFrame(c.pending.raf);
+    clearInterval(c.pending.interval);
     clearTimeout(c.pending.timer);
     c.pending = null;
     c.pendingPayload = null;
@@ -591,7 +615,8 @@
 
   function acState() {
     const c = S.compose;
-    if (!c.ac) c.ac = { field: '', items: [], index: -1, timer: null, seq: 0 };
+    if (!c.ac) c.ac = { field: '', items: [], index: -1, timer: null, seq: 0, abort: null, cache: {} };
+    if (!c.ac.cache) c.ac.cache = {};
     return c.ac;
   }
 
@@ -609,6 +634,7 @@
     const ac = acState();
     clearTimeout(ac.timer);
     ac.timer = null;
+    if (ac.abort) { try { ac.abort.abort(); } catch (e) { /* ignore */ } ac.abort = null; }
     ac.field = '';
     ac.items = [];
     ac.index = -1;
@@ -698,26 +724,44 @@
     const ac = acState();
     clearTimeout(ac.timer);
     ac.timer = null;
+    if (ac.abort) { try { ac.abort.abort(); } catch (e) { /* ignore */ } ac.abort = null; }
+    const seq = ++ac.seq;
     const seg = acCurrentSegment(input).seg;
     if (!seg || seg.length > 80 || seg.indexOf('<') >= 0 || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(seg)) {
       if (ac.field === input.id) acHide();
       return;
     }
-    const seq = ++ac.seq;
+    const cacheKey = seg.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(ac.cache, cacheKey)) {
+      const cached = ac.cache[cacheKey];
+      if (!Array.isArray(cached) || !cached.length) { acHide(); return; }
+      ac.field = input.id;
+      ac.items = cached;
+      ac.index = 0;
+      acShow(input, cached, 0);
+      return;
+    }
     ac.timer = setTimeout(async () => {
       ac.timer = null;
       if (S.compose !== c || seq !== ac.seq) return;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      ac.abort = ctrl;
       try {
-        const res = await api('/api/contacts?q=' + encodeURIComponent(seg) + '&limit=8', { timeout: 6000 });
+        const res = await api('/api/contacts?q=' + encodeURIComponent(seg) + '&limit=8', { timeout: 6000, signal: ctrl ? ctrl.signal : undefined });
+        if (ac.abort === ctrl) ac.abort = null;
         if (S.compose !== c || seq !== ac.seq) return;
         const items = (res && Array.isArray(res.items)) ? res.items : [];
+        ac.cache[cacheKey] = items;
+        const keys = Object.keys(ac.cache);
+        if (keys.length > 40) delete ac.cache[keys[0]];
         if (!items.length) { acHide(); return; }
         ac.field = input.id;
         ac.items = items;
         ac.index = 0;
         acShow(input, items, 0);
       } catch (e) {
-        if (S.compose === c && seq === ac.seq) acHide();
+        if (ac.abort === ctrl) ac.abort = null;
+        if (S.compose === c && seq === ac.seq && !(e && e.canceled)) acHide();
       }
     }, 160);
   }
@@ -1003,14 +1047,20 @@
   function openWizard(providerKey, editing) {
     if (S.settingsOpen) S.settingsOpen = false;
     const key = providerKey || null;
-    S.wizard = {
+    const w = {
       step: key ? 2 : 1,
       provider: key,
       editing: editing || null,
       form: key ? wizardDefaults(key, editing) : null,
       testResult: null, testing: false, saving: false, oauthBusy: false, error: '',
     };
+    S.wizard = w;
     renderWizard();
+    if (w.step === 1 && !(S.providers || []).length && XM.refreshProviders) {
+      XM.refreshProviders().then(() => {
+        if (S.wizard === w && w.step === 1) renderWizard();
+      });
+    }
   }
   XM.openWizard = openWizard;
 
@@ -1061,6 +1111,9 @@
     if (!w) return;
     if (w.step === 1) {
       let cards = '';
+      if (!(S.providers || []).length) {
+        cards = '<p class="help" style="grid-column:1/-1;margin:10px 0">正在加载邮箱服务商…</p>';
+      }
       (S.providers || []).forEach((p) => {
         let sub = 'IMAP / SMTP 授权码';
         if (p.oauth_provider) {

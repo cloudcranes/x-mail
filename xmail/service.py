@@ -683,7 +683,7 @@ class MailService:
             "category": category,
         }
 
-    def get_message(self, message_id: int, *, images: bool = True, theme: str = "light") -> dict[str, Any]:
+    def get_message(self, message_id: int, *, images: bool = True, theme: str = "light", compact: bool = False) -> dict[str, Any]:
         if theme not in ("light", "dark"):
             raise ApiError("无效的主题")
         row = self.db.query_one("SELECT * FROM messages WHERE id=?", (int(message_id),))
@@ -714,9 +714,13 @@ class MailService:
             "date_ts": int(row["date_ts"]),
             "date_raw": row["date_raw"],
             "snippet": row["snippet"],
-            "body_text": row["body_text"],
-            "plain_text": row["body_text"] or strip_html(row["body_html"] or "")[:20000],
-            "html": render_email_document(fragment, allow_remote=False, theme=theme),
+        }
+        if not compact:
+            out["body_text"] = row["body_text"]
+        out["plain_text"] = row["body_text"] or strip_html(row["body_html"] or "")[:20000]
+        if not compact or not images:
+            out["html"] = render_email_document(fragment, allow_remote=False, theme=theme)
+        out.update({
             "has_remote_images": 'data-xmail-src="' in (row["body_html"] or ""),
             "has_attachments": bool(row["has_attachments"]),
             "attachments": [a for a in attachments if not a.get("inline")],
@@ -727,7 +731,7 @@ class MailService:
             "flagged": bool(row["flagged"]),
             "size": int(row["size"]),
             "account": self.account_public(account) if account else None,
-        }
+        })
         if images:
             out["html_images"] = render_email_document(fragment_images, allow_remote=True, theme=theme)
         return out

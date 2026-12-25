@@ -139,11 +139,14 @@
     if (sig === S.sidebarSig && root.children.length) return;
     S.sidebarSig = sig;
     const activeEl = document.activeElement;
-    let focusSel = null;
+    let focusInfo = null;
     if (activeEl && root.contains(activeEl) && activeEl.dataset && activeEl.dataset.sideAction) {
-      focusSel = '[data-side-action="' + activeEl.dataset.sideAction + '"]' +
-        (activeEl.dataset.view ? '[data-view="' + activeEl.dataset.view + '"]' : '') +
-        (activeEl.dataset.id ? '[data-id="' + activeEl.dataset.id + '"]' : '');
+      focusInfo = {
+        action: activeEl.dataset.sideAction,
+        view: activeEl.dataset.view || '',
+        id: activeEl.dataset.id || '',
+        name: activeEl.dataset.name || '',
+      };
     }
     const ov = S.overview;
     const accounts = ov.accounts || [];
@@ -230,7 +233,12 @@
       } else if (a.unread) {
         badge = '<span class="acct-badge"><span class="acct-unread">' + a.unread + '</span></span>';
       }
-      html += '<button type="button" class="acct-item' + (active ? ' active' : '') + '" data-side-action="account" data-id="' + a.id + '" title="' + esc(a.email) + '" aria-label="' + esc((a.display_name || a.email) + '（' + a.email + '）') + '">' +
+      const a11yBits = [];
+      if (syncingIds.includes(a.id) || a.syncing) a11yBits.push('正在同步');
+      else if (a.last_error) a11yBits.push('同步失败：' + a.last_error);
+      else if (a.unread) a11yBits.push(a.unread + ' 封未读');
+      const accLabel = (a.display_name || a.email) + '（' + a.email + '）' + (a11yBits.length ? '，' + a11yBits.join('，') : '');
+      html += '<button type="button" class="acct-item' + (active ? ' active' : '') + '" data-side-action="account" data-id="' + a.id + '" title="' + esc(a.email) + '" aria-label="' + esc(accLabel) + '">' +
         '<span class="acct-avatar" style="background:' + esc(a.color) + '">' + esc(initialOf(a.display_name, a.email)) + '</span>' +
         '<span class="acct-name">' + esc(a.display_name || a.email) + '</span>' +
         badge + '</button>';
@@ -268,9 +276,17 @@
       '</div>';
 
     root.innerHTML = html;
-    if (focusSel) {
-      const el = root.querySelector(focusSel);
-      if (el) { try { el.focus(); } catch (e) { /* ignore */ } }
+    if (focusInfo) {
+      const buttons = root.querySelectorAll('[data-side-action]');
+      for (const btn of buttons) {
+        if (btn.dataset.sideAction === focusInfo.action
+          && (btn.dataset.view || '') === focusInfo.view
+          && (btn.dataset.id || '') === focusInfo.id
+          && (btn.dataset.name || '') === focusInfo.name) {
+          try { btn.focus(); } catch (e) { /* ignore */ }
+          break;
+        }
+      }
     }
   }
 
@@ -279,9 +295,10 @@
     if (!sb) return;
     const mobile = mqMobile ? mqMobile.matches : false;
     const hidden = mobile && !S.sidebarOpen;
-    if ('inert' in sb) sb.inert = hidden;
-    if (hidden) sb.setAttribute('inert', ''); else sb.removeAttribute('inert');
+    sb.toggleAttribute('inert', hidden);
     if (hidden) sb.setAttribute('aria-hidden', 'true'); else sb.removeAttribute('aria-hidden');
+    const covered = [document.querySelector('.list-pane'), $id('reader-pane')];
+    covered.forEach((el) => { if (el) el.toggleAttribute('inert', mobile && S.sidebarOpen); });
     const menuBtn = $id('menu-btn');
     if (menuBtn) menuBtn.setAttribute('aria-expanded', S.sidebarOpen ? 'true' : 'false');
   }
@@ -437,6 +454,37 @@
     }
     subEl.textContent = bits.join(' · ');
     if (searchClear) searchClear.hidden = !S.q;
+    renderSyncBanner(accounts);
+  }
+
+  function failedSyncAccounts(accounts) {
+    return (accounts || []).filter((a) => a && a.last_error && !a.is_demo);
+  }
+
+  function syncBannerSig(failed) {
+    return failed.map((a) => a.id + ':' + a.last_error).join('|');
+  }
+
+  function renderSyncBanner(accounts) {
+    const banner = $id('sync-banner');
+    if (!banner) return;
+    const failed = failedSyncAccounts(accounts);
+    if (!failed.length) {
+      S.syncBannerDismissed = '';
+      banner.hidden = true;
+      banner.innerHTML = '';
+      return;
+    }
+    const sig = syncBannerSig(failed);
+    if (S.syncBannerDismissed === sig) { banner.hidden = true; banner.innerHTML = ''; return; }
+    const first = failed[0];
+    const text = failed.length === 1
+      ? ((first.display_name || first.email) + ' 同步失败：' + first.last_error)
+      : (failed.length + ' 个邮箱同步失败：' + first.last_error);
+    banner.hidden = false;
+    banner.innerHTML = I('alert-triangle', 'ic-sm') + '<div class="sync-banner-text">' + esc(text) + '</div>' +
+      '<button type="button" class="btn-link" data-list-action="open-account-settings">查看账户</button>' +
+      '<button type="button" class="sync-banner-close" data-list-action="dismiss-sync-banner" aria-label="关闭同步失败提示">' + I('x', 'ic-sm') + '</button>';
   }
 
   function renderCategoryTabs() {
@@ -450,11 +498,11 @@
     }
     tabsEl.hidden = false;
     const total = CATS.reduce((a, c) => a + (c.key === 'promo' ? 0 : ((S.categoryCounts && S.categoryCounts[c.key]) || 0)), 0);
-    let html = '<button type="button" role="tab" aria-selected="' + (!S.category ? 'true' : 'false') + '" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
+    let html = '<button type="button" aria-pressed="' + (!S.category ? 'true' : 'false') + '" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
     CATS.forEach((c) => {
       const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
       const on = S.category === c.key;
-      html += '<button type="button" role="tab" aria-selected="' + (on ? 'true' : 'false') + '" class="cat-tab' + (on ? ' active' : '') + '" data-cat="' + c.key + '">' +
+      html += '<button type="button" aria-pressed="' + (on ? 'true' : 'false') + '" class="cat-tab' + (on ? ' active' : '') + '" data-cat="' + c.key + '">' +
         '<span class="cat-dot cat-' + c.key + '"></span>' + c.label + '<span class="n">' + n + '</span></button>';
     });
     tabsEl.innerHTML = html;
@@ -587,6 +635,7 @@
     const b = bar.querySelector('[data-bulk-menu]');
     if (b) b.setAttribute('aria-expanded', 'false');
   }
+  XM.hideBulkMenu = hideBulkMenu;
 
   function toggleBulkMenu(btn) {
     const bar = $id('bulk-bar');
@@ -595,6 +644,10 @@
     const open = m.hidden;
     m.hidden = !open;
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const first = m.querySelector('.menu-item');
+      if (first) setTimeout(() => { try { first.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 0);
+    }
   }
 
   function renderListHeader() {
@@ -767,7 +820,13 @@
         S.appending = false;
         pruneSelection();
         renderListHeader();
-        renderListKeepScroll();
+        appendListRows(fresh);
+        if (S.threaded && S.expandedThreads.size) {
+          fresh.forEach((item) => {
+            const key = item.thread_key;
+            if (key && S.expandedThreads.has(key) && S.threadChildren[key] === undefined && !S.threadLoading[key]) loadThreadChildren(key);
+          });
+        }
         if (S.detail) updateReaderToolbar();
         return true;
       } catch (e) {
@@ -830,10 +889,12 @@
       if (S.selectedId && !findRow(S.selectedId) && !opts.keepDetail) {
         closeReader({ skipHistory: true });
       }
+      if (!opts.silent && !keepCount) S.pendingListRefresh = false;
       renderListHeader();
       renderList();
       if (anchor) restoreAnchor(listEl, anchor);
       else if (listEl && !opts.preserveScroll) listEl.scrollTop = 0;
+      syncUrlState();
       if (S.threaded && S.expandedThreads.size) {
         Array.from(S.expandedThreads).forEach((key) => {
           if (S.threadChildren[key] === undefined && !S.threadLoading[key]) loadThreadChildren(key);
@@ -962,7 +1023,26 @@
     return { checked: isSelected(item.id), indeterminate: false };
   }
 
-  function rowHtml(item, child) {
+  function rowAriaLabel(item, child) {
+    const acc = accountById(item.account_id);
+    const unread = child ? !item.seen : itemUnread(item);
+    const flagged = child ? !!item.flagged : itemFlagged(item);
+    const thread = !child && isThreadItem(item) && (Number(item.thread_count) || 0) > 1;
+    const sender = item.sender_name || item.sender_email || '未知发件人';
+    const bits = [];
+    if (unread) bits.push('未读');
+    if (flagged) bits.push('已星标');
+    if (thread) bits.push('会话 ' + item.thread_count + ' 封');
+    if (acc) bits.push(shortAccount(acc));
+    if (item.has_attachments) bits.push('含附件');
+    const cat = catInfo(item.category);
+    if (cat && cat.label) bits.push(cat.label);
+    const when = fmtTime(item.date_ts);
+    if (when) bits.push(when);
+    return sender + '：' + (item.subject || '无主题') + '，' + bits.join('，');
+  }
+
+  function rowHtml(item, child, threadKey) {
     const acc = accountById(item.account_id);
     const active = Number(item.id) === Number(S.selectedId);
     const unread = child ? !item.seen : itemUnread(item);
@@ -973,9 +1053,10 @@
     const sender = item.sender_name || item.sender_email || '未知发件人';
     const av = avatarStyle(sender + item.sender_email);
     const expanded = thread && item.thread_key && S.expandedThreads.has(item.thread_key);
-    const label = sender + '：' + (item.subject || '无主题') + (thread ? '（会话 ' + item.thread_count + ' 封）' : '');
-    let html = '<article class="msg-row' + (child ? ' msg-child' : '') + (thread ? ' thread-summary' : '') + (active ? ' active' : '') + (unread ? ' unread' : '') + (sel.checked ? ' checked' : '') + (sel.indeterminate ? ' partial' : '') + '" data-id="' + item.id + '"' + (active ? ' aria-current="true"' : '') + ' tabindex="0" role="listitem" aria-label="' + esc(label) + '">';
-    html += '<input type="checkbox" class="row-check" data-id="' + item.id + '"' + (sel.checked ? ' checked' : '') + (sel.indeterminate ? ' data-indeterminate="1" aria-checked="mixed"' : '') + ' aria-label="' + (thread ? '选择该会话' : '选择邮件') + '">';
+    const label = rowAriaLabel(item, !!child);
+    const checkLabel = (thread ? '选择会话' : '选择邮件') + '：' + (item.subject || '无主题') + '（' + sender + '）';
+    let html = '<article class="msg-row' + (child ? ' msg-child' : '') + (thread ? ' thread-summary' : '') + (active ? ' active' : '') + (unread ? ' unread' : '') + (sel.checked ? ' checked' : '') + (sel.indeterminate ? ' partial' : '') + '" data-id="' + item.id + '"' + (child && threadKey ? ' data-thread-for="' + esc(threadKey) + '"' : '') + (active ? ' aria-current="true"' : '') + ' tabindex="0" role="listitem" aria-label="' + esc(label) + '">';
+    html += '<input type="checkbox" class="row-check" data-id="' + item.id + '"' + (sel.checked ? ' checked' : '') + (sel.indeterminate ? ' data-indeterminate="1" aria-checked="mixed"' : '') + ' aria-label="' + esc(checkLabel) + '">';
     if (!child) html += '<span class="avatar" style="' + av + '" aria-hidden="true">' + esc(initialOf(item.sender_name, item.sender_email)) + '</span>';
     html += '<div class="msg-main">';
     html += '<div class="msg-top">' + (unread ? '<span class="unread-dot"></span>' : '') +
@@ -992,7 +1073,7 @@
     html += '<div class="msg-foot"><span class="cat-badge cat-' + esc(item.category) + '"><span class="dot"></span>' + esc(cat.label) + '</span>' +
       '<span class="spacer"></span>' +
       (item.has_attachments ? '<span class="foot-ic" title="含附件">' + I('paperclip', 'ic-sm') + '</span>' : '') +
-      '<button type="button" class="star-btn' + (flagged ? ' on' : '') + '" data-row-star="' + item.id + '" aria-label="' + (flagged ? '取消星标' : '加星标') + '" title="' + (flagged ? '取消星标' : '加星标') + '">' + I(flagged ? 'star-filled' : 'star', 'ic-sm') + '</button>' +
+      '<button type="button" class="star-btn' + (flagged ? ' on' : '') + '" data-row-star="' + item.id + '" aria-label="' + (flagged ? '取消星标' : '加星标') + '" aria-pressed="' + (flagged ? 'true' : 'false') + '" title="' + (flagged ? '取消星标' : '加星标') + '">' + I(flagged ? 'star-filled' : 'star', 'ic-sm') + '</button>' +
       '</div></div></article>';
     return html;
   }
@@ -1000,16 +1081,71 @@
   function threadChildrenHtml(item) {
     const key = item.thread_key;
     if (S.threadLoading[key] || S.threadChildren[key] === undefined) {
-      return '<div class="thread-loading" role="status">' + I('loader', 'ic-sm spin') + '<span>正在加载会话…</span></div>';
+      return '<div class="thread-loading" role="status" data-thread-for="' + esc(key) + '">' + I('loader', 'ic-sm spin') + '<span>正在加载会话…</span></div>';
     }
     if (S.threadChildren[key] === null) {
-      return '<div class="thread-error">' + I('alert-circle', 'ic-sm') + '<span>' + esc(S.threadErrors[key] || '会话加载失败') + '</span><button type="button" class="btn-link" data-thread-retry="' + esc(key) + '">重试</button></div>';
+      return '<div class="thread-error" data-thread-for="' + esc(key) + '">' + I('alert-circle', 'ic-sm') + '<span>' + esc(S.threadErrors[key] || '会话加载失败') + '</span><button type="button" class="btn-link" data-thread-retry="' + esc(key) + '">重试</button></div>';
     }
     const kids = (S.threadChildren[key] || []).filter((c) => Number(c.id) !== Number(item.id));
     if (!kids.length) return '';
     let html = '';
-    kids.forEach((c) => { html += rowHtml(c, true); });
+    kids.forEach((c) => { html += rowHtml(c, true, key); });
     return html;
+  }
+
+  function threadExpanded(item) {
+    return !!(isThreadItem(item) && (Number(item.thread_count) || 0) > 1 && item.thread_key && S.expandedThreads.has(item.thread_key));
+  }
+
+  function footerHtml() {
+    const grouped = S.threaded && S.messageTotal > S.total;
+    if (S.items.length < S.total) {
+      const rest = S.total - S.items.length;
+      return '<div class="load-more"><button type="button" class="btn btn-secondary btn-sm" data-list-action="load-more">' +
+        (grouped ? ('加载更多（还有 ' + rest + ' 个会话）') : ('加载更多（还有 ' + rest + ' 封）')) + '</button></div>';
+    }
+    return '<div class="list-end">— ' + (grouped ? ('已显示全部 ' + S.total + ' 个会话') : ('已显示全部 ' + S.total + ' 封')) + ' —</div>';
+  }
+
+  function rowBlockHtml(item) {
+    let html = rowHtml(item, false);
+    if (threadExpanded(item)) html += threadChildrenHtml(item);
+    return html;
+  }
+
+  function captureListFocus(listEl) {
+    const active = document.activeElement;
+    if (!active || !listEl.contains(active)) return null;
+    const row = active.closest('.msg-row');
+    if (!row) {
+      const act = active.closest('[data-list-action]');
+      return act ? { listAction: act.dataset.listAction } : null;
+    }
+    let ctl = '';
+    if (active.classList.contains('row-check')) ctl = 'row-check';
+    else if (active.matches('[data-row-star]')) ctl = 'star';
+    else if (active.matches('[data-thread-toggle]')) ctl = 'thread';
+    else if (active.matches('.code-pill')) ctl = 'code';
+    return { id: row.dataset.id, ctl };
+  }
+
+  function restoreListFocus(listEl, info) {
+    if (!info || !listEl) return;
+    let el = null;
+    if (info.listAction) {
+      el = listEl.querySelector('[data-list-action="' + info.listAction + '"]');
+    } else {
+      const row = listEl.querySelector('.msg-row[data-id="' + Number(info.id) + '"]');
+      if (row) {
+        if (info.ctl === 'row-check') el = row.querySelector('.row-check');
+        else if (info.ctl === 'star') el = row.querySelector('.star-btn');
+        else if (info.ctl === 'thread') el = row.querySelector('[data-thread-toggle]');
+        else if (info.ctl === 'code') el = row.querySelector('.code-pill');
+        else el = row;
+      }
+    }
+    if (!el) return;
+    try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (err) { /* ignore */ } }
   }
 
   function renderList() {
@@ -1027,22 +1163,49 @@
       return;
     }
     listEl.setAttribute('role', 'list');
+    const focusInfo = captureListFocus(listEl);
     let html = '';
-    S.items.forEach((item) => {
-      html += rowHtml(item, false);
-      if (isThreadItem(item) && (Number(item.thread_count) || 0) > 1 && item.thread_key && S.expandedThreads.has(item.thread_key)) {
-        html += threadChildrenHtml(item);
-      }
-    });
-    const grouped = S.threaded && S.messageTotal > S.total;
-    if (S.items.length < S.total) {
-      const rest = S.total - S.items.length;
-      html += '<div class="load-more"><button type="button" class="btn btn-secondary btn-sm" data-list-action="load-more">' +
-        (grouped ? ('加载更多（还有 ' + rest + ' 个会话）') : ('加载更多（还有 ' + rest + ' 封）')) + '</button></div>';
-    } else {
-      html += '<div class="list-end">— ' + (grouped ? ('已显示全部 ' + S.total + ' 个会话') : ('已显示全部 ' + S.total + ' 封')) + ' —</div>';
-    }
+    S.items.forEach((item) => { html += rowBlockHtml(item); });
+    html += footerHtml();
     listEl.innerHTML = html;
+    listEl.querySelectorAll('.row-check[data-indeterminate="1"]').forEach((cb) => { cb.indeterminate = true; });
+    restoreListFocus(listEl, focusInfo);
+  }
+
+  function appendListRows(fresh) {
+    const listEl = $id('message-list');
+    if (!listEl) return;
+    if (!listEl.querySelector('.msg-row')) { renderList(); return; }
+    let html = '';
+    fresh.forEach((item) => { html += rowBlockHtml(item); });
+    const foot = listEl.querySelector('.load-more, .list-end');
+    if (html) {
+      if (foot) foot.insertAdjacentHTML('beforebegin', html);
+      else listEl.insertAdjacentHTML('beforeend', html);
+    }
+    const oldFoot = listEl.querySelector('.load-more, .list-end');
+    if (oldFoot) oldFoot.outerHTML = footerHtml();
+    else listEl.insertAdjacentHTML('beforeend', footerHtml());
+    listEl.querySelectorAll('.row-check[data-indeterminate="1"]').forEach((cb) => { cb.indeterminate = true; });
+  }
+
+  function renderThreadBlock(key) {
+    const listEl = $id('message-list');
+    if (!listEl) return;
+    const item = S.items.find((it) => it.thread_key === key);
+    if (!item) { renderListKeepScroll(); return; }
+    const summary = listEl.querySelector('.msg-row[data-id="' + Number(item.id) + '"]:not(.msg-child)');
+    if (!summary) { renderListKeepScroll(); return; }
+    let next = summary.nextElementSibling;
+    while (next && next.dataset && next.dataset.threadFor === key) {
+      const after = next.nextElementSibling;
+      next.remove();
+      next = after;
+    }
+    if (threadExpanded(item)) {
+      const html = threadChildrenHtml(item);
+      if (html) summary.insertAdjacentHTML('afterend', html);
+    }
     listEl.querySelectorAll('.row-check[data-indeterminate="1"]').forEach((cb) => { cb.indeterminate = true; });
   }
 
@@ -1066,6 +1229,12 @@
     else if (action === 'sync') manualSync();
     else if (action === 'load-more') loadMore();
     else if (action === 'retry-load') loadMessages();
+    else if (action === 'open-account-settings') { if (XM.openSettings) XM.openSettings('accounts'); }
+    else if (action === 'dismiss-sync-banner') {
+      const failed = failedSyncAccounts(S.overview.accounts || []);
+      S.syncBannerDismissed = failed.length ? syncBannerSig(failed) : '';
+      renderListHeader();
+    }
   }
 
   function clearSearch() {
@@ -1155,6 +1324,7 @@
     const loadingMap = S.threadLoading;
     loadingMap[key] = true;
     delete S.threadErrors[key];
+    if (S.expandedThreads.has(key)) renderThreadBlock(key);
     let res = null;
     let err = null;
     try {
@@ -1185,7 +1355,7 @@
     } else {
       S.threadChildren[key] = (res && res.items) || [];
     }
-    renderListKeepScroll();
+    renderThreadBlock(key);
     if (S.detail) updateReaderToolbar();
   }
 
@@ -1194,16 +1364,16 @@
     const wantOpen = forceExpand != null ? !!forceExpand : !S.expandedThreads.has(key);
     if (wantOpen) {
       S.expandedThreads.add(key);
-      if (!S.threadChildren[key]) {
-        renderListKeepScroll();
+      renderThreadBlock(key);
+      if (S.threadChildren[key] === undefined || S.threadChildren[key] === null) {
         if (S.detail) updateReaderToolbar();
         await loadThreadChildren(key);
         return;
       }
     } else {
       S.expandedThreads.delete(key);
+      renderThreadBlock(key);
     }
-    renderListKeepScroll();
     if (S.detail) updateReaderToolbar();
   }
 
@@ -1270,6 +1440,7 @@
       S.selectedId = id;
       S.readerError = '';
       setActiveRow(id);
+      syncUrlState();
       loadDetail(id);
       return;
     }
@@ -1309,6 +1480,7 @@
     rowEl.classList.toggle('checked', sel.checked);
     rowEl.classList.toggle('partial', sel.indeterminate);
     if (active) rowEl.setAttribute('aria-current', 'true'); else rowEl.removeAttribute('aria-current');
+    rowEl.setAttribute('aria-label', rowAriaLabel(item, !!child));
     const cb = rowEl.querySelector('.row-check');
     if (cb) {
       cb.checked = sel.checked;
@@ -1319,6 +1491,7 @@
     if (star) {
       star.classList.toggle('on', flagged);
       star.setAttribute('aria-label', flagged ? '取消星标' : '加星标');
+      star.setAttribute('aria-pressed', flagged ? 'true' : 'false');
       star.title = flagged ? '取消星标' : '加星标';
       star.innerHTML = I(flagged ? 'star-filled' : 'star', 'ic-sm');
     }
@@ -1452,13 +1625,17 @@
     const hadFocus = !!(listEl && document.activeElement && listEl.contains(document.activeElement));
     const removedCats = {};
     let removed = 0;
+    let removedMsgs = 0;
     let removedUnread = 0;
     const keep = [];
     S.items.forEach((it) => {
       if (set.has(Number(it.id))) {
+        const thread = isThreadItem(it);
+        const msgs = thread ? Math.max(1, summaryIds(it).length || Number(it.thread_count) || 1) : 1;
         removed++;
-        if (!it.seen) removedUnread++;
-        removedCats[it.category] = (removedCats[it.category] || 0) + 1;
+        removedMsgs += msgs;
+        removedUnread += thread ? (Number(it.thread_unread) || 0) : (it.seen ? 0 : 1);
+        removedCats[it.category] = (removedCats[it.category] || 0) + msgs;
         return;
       }
       keep.push(it);
@@ -1471,7 +1648,7 @@
     if (removed > 0) {
       S.items = keep;
       S.total = Math.max(0, S.total - removed);
-      if (!S.threaded) S.messageTotal = Math.max(0, (S.messageTotal || 0) - removed);
+      S.messageTotal = Math.max(0, (S.messageTotal || 0) - removedMsgs);
       if (removedUnread) S.unreadTotal = Math.max(0, (S.unreadTotal || 0) - removedUnread);
       Object.keys(removedCats).forEach((cat) => {
         if (S.categoryCounts && S.categoryCounts[cat] != null) S.categoryCounts[cat] = Math.max(0, S.categoryCounts[cat] - removedCats[cat]);
@@ -1492,6 +1669,39 @@
     }
     if (S.detail) updateReaderToolbar();
     if (removed > 0 && !S.threaded && S.items.length === 0 && S.total > 0) refreshLoaded();
+  }
+
+  function leavingIdsForAction(ids) {
+    const out = new Set();
+    if (S.view !== 'unread' && S.view !== 'starred') return [];
+    ids.forEach((raw) => {
+      const id = Number(raw);
+      const loc = findRow(id);
+      if (!loc) return;
+      const thread = loc.child ? threadOfChild(id) : (isThreadItem(loc.item) ? loc.item : null);
+      if (S.view === 'unread') {
+        if (loc.child) {
+          if (thread) { if (!(Number(thread.thread_unread) > 0)) out.add(Number(thread.id)); }
+          else if (loc.item.seen) out.add(id);
+        } else if (thread) {
+          if (!(Number(loc.item.thread_unread) > 0)) out.add(Number(loc.item.id));
+        } else if (loc.item.seen) out.add(id);
+      } else {
+        if (loc.child) {
+          if (thread) { if (!itemFlagged(thread)) out.add(Number(thread.id)); }
+          else if (!loc.item.flagged) out.add(id);
+        } else if (thread) {
+          if (!itemFlagged(loc.item)) out.add(Number(loc.item.id));
+        } else if (!loc.item.flagged) out.add(id);
+      }
+    });
+    return Array.from(out);
+  }
+
+  function pruneLeavingRows(ids) {
+    const leaving = leavingIdsForAction(ids);
+    if (leaving.length) removeLocalRows(leaving);
+    else renderListHeader();
   }
 
   /* ---------- 阅读窗 ---------- */
@@ -1557,6 +1767,9 @@
     const role = d.folder_role || 'inbox';
     const inJunk = role === 'junk' || (d.folder || '').toLowerCase() === 'junk';
     let html = '<div class="reader-menu" role="menu" hidden>';
+    html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="reply-all">' + I('reply-all', 'ic-sm') + '回复全部</button>';
+    html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="forward">' + I('forward', 'ic-sm') + '转发</button>';
+    html += '<div class="menu-sep"></div>';
     if (role !== 'archive') html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="archive">' + I('archive', 'ic-sm') + '归档</button>';
     if (inJunk) html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="notjunk">' + I('inbox', 'ic-sm') + '移回收件箱</button>';
     else html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="junk">' + I('alert-triangle', 'ic-sm') + '标为垃圾邮件</button>';
@@ -1566,6 +1779,10 @@
       targets.forEach((name) => {
         html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="move" data-folder="' + esc(name) + '">' + I('folder', 'ic-sm') + '<span>' + esc(folderLeaf(name)) + '</span></button>';
       });
+    }
+    if (d.sender_email) {
+      html += '<div class="menu-sep"></div>' +
+        '<button type="button" class="menu-item" role="menuitem" data-reader-action="rule-sender">' + I('filter', 'ic-sm') + '按此发件人建规则</button>';
     }
     html += '<div class="menu-sep"></div>' +
       '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/raw" download>' + I('download', 'ic-sm') + '导出 .eml</a>' +
@@ -1596,6 +1813,9 @@
       pane.innerHTML = renderReaderEmpty();
       return;
     }
+    const prevActive = document.activeElement;
+    const focusAction = prevActive && pane.contains(prevActive) && prevActive.dataset && prevActive.dataset.readerAction
+      ? prevActive.dataset.readerAction : '';
     const acc = d.account || accountById(d.account_id);
     const sender = d.sender_name || d.sender_email || '未知发件人';
     const av = avatarStyle(sender + d.sender_email);
@@ -1614,12 +1834,12 @@
       '<button type="button" class="icon-btn" data-reader-action="prev-msg" aria-label="上一封" title="上一封 (K)"' + (avPrev.prev ? '' : ' disabled') + '>' + I('chevron-up') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="next-msg" aria-label="下一封" title="下一封 (J)"' + (avPrev.next ? '' : ' disabled') + '>' + I('chevron-down') + '</button>' +
       '<span class="tb-sep"></span>' +
-      '<button type="button" class="tb-btn primary" data-reader-action="reply" title="回复 (R)">' + I('reply') + '<span>回复</span></button>' +
+      '<button type="button" class="tb-btn primary" data-reader-action="reply" aria-label="回复" title="回复 (R)">' + I('reply') + '<span>回复</span></button>' +
       '<button type="button" class="icon-btn" data-reader-action="reply-all" aria-label="回复全部" title="回复全部">' + I('reply-all') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="forward" aria-label="转发" title="转发 (F)">' + I('forward') + '</button>' +
       '<span class="tb-sep"></span>' +
-      '<button type="button" class="icon-btn' + (d.flagged ? ' active' : '') + '" data-reader-action="toggle-star" aria-label="星标" title="' + (d.flagged ? '取消星标' : '加星标') + '">' + I(d.flagged ? 'star-filled' : 'star') + '</button>' +
-      '<button type="button" class="icon-btn" data-reader-action="toggle-read" aria-label="已读状态" title="' + (d.seen ? '标为未读' : '标为已读') + '">' + I(d.seen ? 'mail-open' : 'mail') + '</button>' +
+      '<button type="button" class="icon-btn' + (d.flagged ? ' active' : '') + '" data-reader-action="toggle-star" aria-label="' + (d.flagged ? '取消星标' : '加星标') + '" aria-pressed="' + (d.flagged ? 'true' : 'false') + '" title="' + (d.flagged ? '取消星标' : '加星标') + '">' + I(d.flagged ? 'star-filled' : 'star') + '</button>' +
+      '<button type="button" class="icon-btn" data-reader-action="toggle-read" aria-label="' + (d.seen ? '标为未读' : '标为已读') + '" aria-pressed="' + (d.seen ? 'true' : 'false') + '" title="' + (d.seen ? '标为未读' : '标为已读') + '">' + I(d.seen ? 'mail-open' : 'mail') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="archive" aria-label="归档" title="归档"' + ((d.folder_role || 'inbox') === 'archive' ? ' disabled' : '') + '>' + I('archive') + '</button>' +
       '<span class="tb-more-wrap">' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-more" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" title="更多操作">' + I('more-horizontal') + '</button>' +
@@ -1674,6 +1894,12 @@
     pane.innerHTML = html;
     const frame = pane.querySelector('iframe.email-frame');
     if (frame) frame.srcdoc = d.html_images || d.html || '';
+    if (focusAction) {
+      const back = pane.querySelector('[data-reader-action="' + focusAction + '"]');
+      if (back && !back.disabled) {
+        try { back.focus({ preventScroll: true }); } catch (e) { try { back.focus(); } catch (err) { /* ignore */ } }
+      }
+    }
   }
 
   function updateReaderToolbar() {
@@ -1685,11 +1911,15 @@
     if (starBtn) {
       starBtn.classList.toggle('active', !!d.flagged);
       starBtn.title = d.flagged ? '取消星标' : '加星标';
+      starBtn.setAttribute('aria-label', d.flagged ? '取消星标' : '加星标');
+      starBtn.setAttribute('aria-pressed', d.flagged ? 'true' : 'false');
       starBtn.innerHTML = I(d.flagged ? 'star-filled' : 'star');
     }
     const readBtn = pane.querySelector('[data-reader-action="toggle-read"]');
     if (readBtn) {
       readBtn.title = d.seen ? '标为未读' : '标为已读';
+      readBtn.setAttribute('aria-label', d.seen ? '标为未读' : '标为已读');
+      readBtn.setAttribute('aria-pressed', d.seen ? 'true' : 'false');
       readBtn.innerHTML = I(d.seen ? 'mail-open' : 'mail');
     }
     const av = stepAvailability();
@@ -1723,6 +1953,10 @@
       } catch (e) { /* fall through and close */ }
     }
     const releaseHistory = !!(opts.skipHistory && S.readerPushed);
+    if (S.detailAbort) {
+      try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
+      S.detailAbort = null;
+    }
     S.readerPushed = false;
     S.selectedId = null;
     S.detail = null;
@@ -1732,6 +1966,7 @@
     document.body.classList.remove('reading');
     setActiveRow(null);
     renderReader();
+    syncUrlState();
     if (releaseHistory) {
       try { history.back(); } catch (e) { /* ignore */ }
     }
@@ -1740,13 +1975,20 @@
 
   async function loadDetail(id) {
     const seq = ++S.detailSeq;
+    if (S.detailAbort) {
+      try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
+      S.detailAbort = null;
+    }
+    const ctrl = new AbortController();
+    S.detailAbort = ctrl;
     S.readerLoading = true;
     S.readerError = '';
     S.detail = null;
     renderReader();
     try {
       const theme = XM.effectiveTheme();
-      const detail = await api('/api/messages/' + id + '?images=1&theme=' + encodeURIComponent(theme));
+      const detail = await api('/api/messages/' + id + '?images=1&compact=1&theme=' + encodeURIComponent(theme), { signal: ctrl.signal });
+      if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
       if (theme !== XM.effectiveTheme()) {
         loadDetail(id);
@@ -1757,6 +1999,7 @@
       renderReader();
       markReadOnOpen(id);
     } catch (e) {
+      if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
       S.readerLoading = false;
       if (e.status === 401 || e.canceled) return;
@@ -1780,6 +2023,7 @@
     pushReaderHistory();
     closeSidebar();
     setActiveRow(id);
+    syncUrlState();
     loadDetail(id);
   }
   XM.selectMessage = selectMessage;
@@ -1801,8 +2045,7 @@
       await refreshAfterMutation();
       return;
     }
-    if (S.threaded) await refreshLoaded();
-    else if (S.view === 'unread') removeLocalRows([id]);
+    pruneLeavingRows([id]);
     await refreshOverviewOnly();
   }
 
@@ -1863,17 +2106,8 @@
       await refreshAfterMutation();
       return;
     }
-    if (S.threaded || !loc) {
-      await refreshLoaded();
-    } else {
-      let remove = false;
-      if (loc) {
-        if (action === 'read' && S.view === 'unread') remove = true;
-        else if (action === 'unstar' && S.view === 'starred') remove = true;
-      }
-      if (remove) removeLocalRows([id]);
-      else renderListHeader();
-    }
+    if (loc) pruneLeavingRows([id]);
+    else renderListHeader();
     await refreshOverviewOnly();
   }
   XM.toggleFlag = toggleFlag;
@@ -1927,15 +2161,11 @@
       if (ids.includes(Number(S.selectedId))) closeReader({ skipHistory: true });
       ids.forEach((id) => { S.selectedIds.delete(id); S.excludedIds.delete(id); });
     }
-    if (S.threaded) {
-      await refreshLoaded();
+    if (structural) {
+      if (S.threaded) await refreshLoaded();
+      else removeLocalRows(ids);
     } else {
-      let remove = false;
-      if (structural) remove = true;
-      else if (action === 'read' && S.view === 'unread') remove = true;
-      else if (action === 'unstar' && S.view === 'starred') remove = true;
-      if (remove) removeLocalRows(ids);
-      else renderListHeader();
+      pruneLeavingRows(ids);
     }
     await refreshOverviewOnly();
     return true;
@@ -2208,6 +2438,7 @@
     const btn = pane.querySelector('[data-reader-action="toggle-more"]');
     if (btn) btn.setAttribute('aria-expanded', 'false');
   }
+  XM.closeReaderMenu = closeReaderMenu;
 
   function toggleReaderMenu(btn) {
     const wrap = btn.closest('.tb-more-wrap');
@@ -2216,23 +2447,37 @@
     const open = menu.hidden;
     menu.hidden = !open;
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const first = menu.querySelector('.menu-item');
+      if (first) setTimeout(() => { try { first.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 0);
+    }
   }
 
   let themeRefetchSeq = 0;
+  let themeAbort = null;
   async function onThemeChanged() {
     renderSidebar();
     if (S.detail && Number(S.selectedId) === Number(S.detail.id)) {
       const id = Number(S.detail.id);
       const seq = ++themeRefetchSeq;
+      if (themeAbort) { try { themeAbort.abort(); } catch (e) { /* ignore */ } }
+      const ctrl = new AbortController();
+      themeAbort = ctrl;
       try {
-        const detail = await api('/api/messages/' + id + '?images=1&theme=' + encodeURIComponent(XM.effectiveTheme()));
+        const detail = await api('/api/messages/' + id + '?images=1&compact=1&theme=' + encodeURIComponent(XM.effectiveTheme()), { signal: ctrl.signal });
+        if (themeAbort === ctrl) themeAbort = null;
         if (seq !== themeRefetchSeq || !S.detail || Number(S.detail.id) !== id) return;
         S.detail = detail;
         const frame = document.querySelector('#reader-pane iframe.email-frame');
         if (frame) frame.srcdoc = detail.html_images || detail.html || '';
         const printLink = document.querySelector('#reader-pane .reader-menu a[href*="/print"]');
         if (printLink) printLink.href = '/api/messages/' + id + '/print?images=1&theme=' + encodeURIComponent(XM.effectiveTheme());
-      } catch (e) { /* ignore */ }
+      } catch (e) {
+        if (themeAbort === ctrl) themeAbort = null;
+      }
+    } else if (themeAbort) {
+      try { themeAbort.abort(); } catch (e) { /* ignore */ }
+      themeAbort = null;
     }
     if (S.settingsOpen && XM.onSettingsThemeChanged) {
       try { XM.onSettingsThemeChanged(XM.effectiveTheme()); } catch (e) { /* ignore */ }
@@ -2264,6 +2509,11 @@
       return;
     }
     if (action === 'delete') { confirmDelete([d.id]); return; }
+    if (action === 'rule-sender') {
+      closeReaderMenu();
+      if (XM.openRuleForSender && d.sender_email) XM.openRuleForSender(d.sender_email);
+      return;
+    }
     if (action === 'copy-code') { copyText(d.code_value, '验证码已复制'); return; }
     if (action === 'toggle-recipients') {
       const box = el.closest('.sender-info').querySelector('.recipients-detail');
@@ -2315,6 +2565,11 @@
       searchClear.innerHTML = I('x', 'ic-sm');
       searchClear.addEventListener('click', () => { clearSearch(); const inp = $id('search-input'); if (inp) inp.focus(); });
     }
+    const searchHelp = $id('search-help');
+    if (searchHelp) {
+      searchHelp.innerHTML = I('help', 'ic-sm');
+      searchHelp.addEventListener('click', () => { if (XM.openHelp) XM.openHelp(); });
+    }
     const searchInput = $id('search-input');
     if (searchInput) {
       searchInput.addEventListener('input', () => {
@@ -2354,6 +2609,8 @@
           return;
         }
         if (e.target.closest('[data-clear-search]')) { clearSearch(); return; }
+        const listAct = e.target.closest('[data-list-action]');
+        if (listAct) { handleListAction(listAct.dataset.listAction); return; }
         const tool = e.target.closest('[data-tool]');
         if (tool && tool.dataset.tool === 'toggle-threads') { toggleThreadsPref(); return; }
         if (tool && tool.dataset.tool === 'mark-all-read') { markAllRead(); return; }
@@ -2442,15 +2699,18 @@
           }
         }
       });
-      let scrollTick = false;
+      let scrollLoadTimer = 0;
       listEl.addEventListener('scroll', () => {
-        if (scrollTick) return;
-        scrollTick = true;
-        requestAnimationFrame(() => {
-          scrollTick = false;
+        if (scrollLoadTimer) clearTimeout(scrollLoadTimer);
+        scrollLoadTimer = 0;
+        if (S.listLoading || S.appending || S.items.length >= S.total) return;
+        if (listEl.scrollTop + listEl.clientHeight < listEl.scrollHeight - 180) return;
+        // 停顿后再自动加载，避免“加载更多”按钮在点击前移位导致误点邮件行
+        scrollLoadTimer = setTimeout(() => {
+          scrollLoadTimer = 0;
           if (S.listLoading || S.appending || S.items.length >= S.total) return;
           if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 180) loadMore();
-        });
+        }, 180);
       });
 
       /* 触屏滑动手势：右滑加星标，左滑归档 */
@@ -2569,8 +2829,7 @@
 
   function deleteCurrent() {
     if (S.selectedId == null) return false;
-    if (S.view === 'trash') { confirmDelete([Number(S.selectedId)]); return true; }
-    doAction([Number(S.selectedId)], 'delete');
+    confirmDelete([Number(S.selectedId)]);
     return true;
   }
 
@@ -2589,22 +2848,92 @@
   XM.deleteCurrent = deleteCurrent;
   XM.toggleSelectCurrent = toggleSelectCurrent;
 
+  function applyUrlState() {
+    let p;
+    try { p = new URLSearchParams(window.location.search || ''); } catch (e) { return; }
+    const accounts = S.overview.accounts || [];
+    if (p.has('view')) {
+      const v = p.get('view') || '';
+      if (VIEWS[v]) S.view = v;
+    }
+    if (S.view === 'folder') {
+      const f = p.get('folder') || '';
+      const a = Number(p.get('account'));
+      if (f && Number.isFinite(a) && accounts.some((x) => Number(x.id) === a)) {
+        S.folder = f;
+        S.accountId = a;
+      } else {
+        S.view = 'inbox';
+        S.folder = '';
+      }
+    } else {
+      S.folder = '';
+      const a = p.get('account');
+      if (a && /^\d+$/.test(a) && accounts.some((x) => Number(x.id) === Number(a))) S.accountId = Number(a);
+    }
+    if (INBOX_VIEWS.has(S.view)) {
+      const c = p.get('category') || '';
+      S.category = (c && CAT_MAP[c]) ? c : '';
+    } else {
+      S.category = '';
+    }
+    const q = p.get('q');
+    if (q) {
+      S.q = q.slice(0, 200);
+      const inp = $id('search-input');
+      if (inp) inp.value = S.q;
+    }
+    const m = p.get('m');
+    if (m && /^\d+$/.test(m)) S.initialMessageId = Number(m);
+  }
+  XM.applyUrlState = applyUrlState;
+
+  function syncUrlState() {
+    if (!S.auth || !S.auth.authenticated) return;
+    try {
+      const p = new URLSearchParams();
+      if (S.view && S.view !== 'inbox') p.set('view', S.view);
+      if (S.accountId != null) p.set('account', String(S.accountId));
+      if (S.view === 'folder' && S.folder) p.set('folder', S.folder);
+      if (S.category) p.set('category', S.category);
+      if (S.q) p.set('q', S.q);
+      if (S.selectedId != null && !mobileReading()) p.set('m', String(S.selectedId));
+      const qs = p.toString();
+      const next = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
+      const cur = window.location.pathname + window.location.search + window.location.hash;
+      if (next !== cur) window.history.replaceState(window.history.state, '', next);
+    } catch (e) { /* ignore */ }
+  }
+  XM.syncUrlState = syncUrlState;
+
   XM.onAppReady = async function () {
+    applyUrlState();
     syncSidebarA11y();
     renderSidebar();
     renderListHeader();
     renderReader();
     await loadMessages();
+    if (S.initialMessageId != null) {
+      const mid = S.initialMessageId;
+      S.initialMessageId = null;
+      openMessageById(mid);
+    }
   };
 
   XM.onOverviewUpdated = async function (info) {
     renderSidebar();
     if (info && info.listChanged) {
-      await refreshLoaded();
-    } else {
-      renderListHeader();
+      if (document.hidden) S.pendingListRefresh = true;
+      else await refreshLoaded();
     }
+    renderListHeader();
     if (S.settingsOpen && S.settingsTab === 'accounts' && XM.refreshSettingsAccounts) XM.refreshSettingsAccounts();
+  };
+
+  XM.flushListRefresh = async function () {
+    if (!S.pendingListRefresh) return;
+    S.pendingListRefresh = false;
+    await refreshLoaded();
   };
 
   XM.openSidebar = openSidebar;

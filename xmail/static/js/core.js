@@ -100,6 +100,12 @@
     readerPushed: false,
     attPreviewUrl: '',
     attPreviewSeq: 0,
+    detailAbort: null,
+    sseConnected: false,
+    pendingListRefresh: false,
+    overviewRefreshInFlight: null,
+    initialMessageId: null,
+    syncBannerDismissed: '',
   });
 
   XM.I = I;
@@ -354,8 +360,13 @@
       setTimeout(() => div.remove(), 230);
     };
     close.addEventListener('click', dismiss);
+    div._dismiss = dismiss;
     root.appendChild(div);
-    while (root.children.length > 4) root.firstElementChild.remove();
+    while (root.children.length > 4) {
+      const oldest = root.firstElementChild;
+      if (oldest && oldest._dismiss) oldest._dismiss();
+      else if (oldest) oldest.remove();
+    }
     timer = setTimeout(dismiss, ms || 3600);
   }
   XM.toast = toast;
@@ -383,6 +394,16 @@
   }
   XM.copyText = copyText;
 
+  function syncModalInert() {
+    const app = $id('app');
+    const root = $id('modal-root');
+    const confirmOpen = !!document.querySelector('.confirm-modal');
+    const modalOpen = !!S.modalType;
+    if (app) app.toggleAttribute('inert', modalOpen || confirmOpen);
+    if (root) root.toggleAttribute('inert', confirmOpen);
+  }
+  XM.syncModalInert = syncModalInert;
+
   let uidCounter = 0;
   function confirmDialog(opts) {
     opts = opts || {};
@@ -406,6 +427,7 @@
         '</div></div>';
       const done = (value) => {
         wrap.remove();
+        syncModalInert();
         document.removeEventListener('keydown', onKey, true);
         if (prevFocus && document.contains(prevFocus) && prevFocus.focus) {
           try { prevFocus.focus(); } catch (e) { /* ignore */ }
@@ -441,6 +463,7 @@
       });
       document.addEventListener('keydown', onKey, true);
       document.body.appendChild(wrap);
+      syncModalInert();
       setTimeout(() => {
         const f = wrap.querySelector(danger ? '[data-c="0"]' : '[data-c="1"]');
         if (f) f.focus();
@@ -455,6 +478,7 @@
     if (!S.modalType) S.modalReturnFocus = document.activeElement;
     root.innerHTML = html;
     S.modalType = type;
+    syncModalInert();
     setTimeout(() => {
       const modal = root.querySelector('.modal');
       if (!modal || modal.contains(document.activeElement)) return;
@@ -470,6 +494,7 @@
     const root = $id('modal-root');
     if (root) root.innerHTML = '';
     S.modalType = null;
+    syncModalInert();
     const back = S.modalReturnFocus;
     S.modalReturnFocus = null;
     if (back && document.contains(back) && back.focus) {
@@ -498,14 +523,27 @@
       try { S.listAbort.abort(); } catch (e) { /* ignore */ }
       S.listAbort = null;
     }
+    if (S.detailAbort) {
+      try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
+      S.detailAbort = null;
+    }
     if (XM.saveComposeDraftNow) {
       try { XM.saveComposeDraftNow(); } catch (e) { /* ignore */ }
+    }
+    if (XM.clearComposeTimers) {
+      try { XM.clearComposeTimers(); } catch (e) { /* ignore */ }
     }
     const root = $id('modal-root');
     if (root) root.innerHTML = '';
     document.querySelectorAll('.modal-backdrop').forEach((el) => el.remove());
     S.modalType = null;
     S.modalReturnFocus = null;
+    S.pendingListRefresh = false;
+    S.overviewRefreshInFlight = null;
+    S.sseConnected = false;
+    S.initialMessageId = null;
+    S.syncBannerDismissed = '';
+    syncModalInert();
     S.compose = null;
     S.wizard = null;
     S.settingsOpen = false;
@@ -779,7 +817,13 @@
     } else {
       toast(params.get('message') || '授权失败，请重试', 'error', 6500);
     }
-    try { window.history.replaceState({}, '', window.location.pathname); } catch (e) { /* ignore */ }
+    try {
+      const keep = new URLSearchParams(params);
+      keep.delete('oauth');
+      keep.delete('message');
+      const qs = keep.toString();
+      window.history.replaceState({}, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash);
+    } catch (e) { /* ignore */ }
   }
 
   /* ---------- 实时事件（SSE，失败时退回轮询） ---------- */
@@ -821,18 +865,21 @@
     try {
       const es = new EventSource('/api/events');
       S.eventSource = es;
+      es.onopen = () => { S.sseConnected = true; };
       es.addEventListener('update', (ev) => {
         let msg = null;
         try { msg = JSON.parse(ev.data); } catch (e) { return; }
         handleServerEvent(msg);
       });
-      es.onerror = () => { /* 浏览器按 retry 自动重连，期间仍由轮询兜底 */ };
+      es.onerror = () => { S.sseConnected = false; /* 浏览器按 retry 自动重连，期间仍由轮询兜底 */ };
     } catch (e) {
       S.eventSource = null;
+      S.sseConnected = false;
     }
   }
 
   function stopEventStream() {
+    S.sseConnected = false;
     if (S.eventSource) {
       try { S.eventSource.close(); } catch (e) { /* ignore */ }
       S.eventSource = null;
@@ -854,23 +901,28 @@
       S.appEventsBound = true;
       if (XM.bindApp) XM.bindApp();
     }
-    const results = await Promise.all([api('/api/providers'), api('/api/overview')]);
-    S.providers = (results[0] && results[0].providers) || [];
-    S.overview = results[1];
+    const ov = await api('/api/overview');
+    S.overview = ov;
     S.overviewSig = overviewSig(S.overview);
     applyTheme();
     updateFavicon((S.overview.counts || {}).unread || 0);
     notifyBaseline(S.overview);
     bindOfflineBanner();
     startEventStream();
-    if (XM.onAppReady) await XM.onAppReady();
+    refreshProviders();
     handleOAuthReturn();
+    if (XM.onAppReady) await XM.onAppReady();
     if (!S.visibilityBound) {
       S.visibilityBound = true;
       document.addEventListener('visibilitychange', () => {
         if (!S.auth || !S.auth.authenticated) return;
         if (document.hidden) { schedulePoll(); return; }
-        pollOverview().catch(() => {}).then(() => schedulePoll());
+        pollOverview().catch(() => {}).then(async () => {
+          if (XM.flushListRefresh) {
+            try { await XM.flushListRefresh(); } catch (e) { /* ignore */ }
+          }
+          schedulePoll();
+        });
       });
     }
     if (document.hidden) schedulePoll();
@@ -925,8 +977,12 @@
 
   function nextPollDelay() {
     const busy = hasSyncing(S.overview);
-    if (!document.hidden) return busy ? 1500 : 15000;
+    if (!document.hidden) {
+      if (busy) return 1500;
+      return S.sseConnected ? 45000 : 15000;
+    }
     if (notificationsActive()) return busy ? 3000 : 15000;
+    if (busy && !S.sseConnected) return 3000;
     return 0;
   }
   XM.nextPollDelay = nextPollDelay;
@@ -947,19 +1003,25 @@
   }
   XM.schedulePoll = schedulePoll;
 
-  async function refreshOverviewOnly() {
-    try {
-      const ov = await api('/api/overview', { timeout: 8000 });
-      const old = S.overview;
-      S.overview = ov;
-      S.overviewSig = overviewSig(ov);
-      notifyBaseline(ov);
-      updateFavicon((ov.counts || {}).unread || 0);
-      if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged: false });
-      return ov;
-    } catch (e) {
-      return null;
-    }
+  function refreshOverviewOnly() {
+    if (S.overviewRefreshInFlight) return S.overviewRefreshInFlight;
+    S.overviewRefreshInFlight = (async () => {
+      try {
+        const ov = await api('/api/overview', { timeout: 8000 });
+        const old = S.overview;
+        S.overview = ov;
+        S.overviewSig = overviewSig(ov);
+        notifyBaseline(ov);
+        updateFavicon((ov.counts || {}).unread || 0);
+        if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged: false });
+        return ov;
+      } catch (e) {
+        return null;
+      } finally {
+        S.overviewRefreshInFlight = null;
+      }
+    })();
+    return S.overviewRefreshInFlight;
   }
   XM.refreshOverviewOnly = refreshOverviewOnly;
 

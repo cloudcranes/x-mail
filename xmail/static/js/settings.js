@@ -69,12 +69,15 @@
     settingsPaneTab = '';
     renderSettings({ forceShell: true });
     refreshSettingsAccounts();
-    if (S.settingsTab === 'rules') loadRules();
+    let rulesReady = null;
+    if (S.settingsTab === 'rules') rulesReady = loadRules();
     if (S.settingsTab === 'oauth') loadOAuth();
+    return rulesReady;
   }
   XM.openSettings = openSettings;
 
   function closeSettings() {
+    flushSignatureSave();
     S.settingsOpen = false;
     settingsPaneTab = '';
     closeModal();
@@ -801,6 +804,17 @@
   }
 
   let sigTimer = null;
+  let sigPending = null;
+  function flushSignatureSave() {
+    if (sigPending == null) return;
+    const val = XM.setSignature(sigPending);
+    sigPending = null;
+    clearTimeout(sigTimer);
+    sigTimer = null;
+    const h = $id('pref-sig-hint');
+    if (h) h.textContent = val.length + ' / 2000 · 已保存';
+  }
+
   function updateThemeSeg() {
     if (!S.settingsOpen) return;
     const pref = XM.getThemePref();
@@ -837,6 +851,9 @@
   function saveSignature(btn) {
     const ta = $id('pref-signature');
     if (!ta) return;
+    clearTimeout(sigTimer);
+    sigTimer = null;
+    sigPending = null;
     const val = XM.setSignature(ta.value);
     const hint = $id('pref-sig-hint');
     if (hint) hint.textContent = val.length + ' / 2000 · 已保存';
@@ -845,6 +862,7 @@
 
   /* ---------- 帮助弹窗 ---------- */
   function openHelp() {
+    flushSignatureSave();
     let kbd = '';
     SHORTCUTS.forEach((k) => { kbd += '<span class="kbd-item"><kbd class="key">' + esc(k[0]) + '</kbd><span>' + esc(k[1]) + '</span></span>'; });
     let syn = '';
@@ -870,6 +888,29 @@
   function closeHelp() { closeModal(); }
   XM.openHelp = openHelp;
   XM.closeHelp = closeHelp;
+
+  function openRuleForSender(email) {
+    const addr = String(email || '').trim();
+    if (!addr) return;
+    const rulesReady = openSettings('rules');
+    S.settingsRules = S.settingsRules || [];
+    S.settingsRuleEdit = {
+      id: 0, name: '来自 ' + addr, account_id: S.accountId != null ? Number(S.accountId) : 0,
+      match_from: addr, match_subject: '', match_to: '', match_has_attachment: 0, match_category: '',
+      action_category: '', action_star: 0, action_seen: 0, action_move: '',
+    };
+    renderSettings();
+    const focusField = () => {
+      if (!S.settingsOpen || S.settingsTab !== 'rules' || !S.settingsRuleEdit || S.settingsRuleEdit.id) return;
+      const el = $id('rule-match-from');
+      if (el) { try { el.focus(); el.select(); } catch (e) { /* ignore */ } }
+    };
+    setTimeout(focusField, 30);
+    if (rulesReady && typeof rulesReady.then === 'function') {
+      rulesReady.then(() => setTimeout(focusField, 0)).catch(() => {});
+    }
+  }
+  XM.openRuleForSender = openRuleForSender;
 
   /* ---------- 关于 ---------- */
   function renderAboutPane() {
@@ -910,6 +951,7 @@
       if (tabBtn) {
         const tab = tabBtn.dataset.settingsTab;
         if (tab === S.settingsTab) return;
+        flushSignatureSave();
         S.settingsTab = tab;
         S.settingsSig = '';
         S.settingsRuleEdit = null;
@@ -957,14 +999,11 @@
       const val = e.target.value.slice(0, 2000);
       const hint = $id('pref-sig-hint');
       if (hint) hint.textContent = val.length + ' / 2000 · 正在保存…';
+      sigPending = val;
       clearTimeout(sigTimer);
-      sigTimer = setTimeout(() => {
-        if (S.modalType !== 'settings' || !$id('pref-signature')) return;
-        XM.setSignature(val);
-        const h = $id('pref-sig-hint');
-        if (h) h.textContent = val.length + ' / 2000 · 已保存';
-      }, 450);
+      sigTimer = setTimeout(flushSignatureSave, 450);
     });
+    window.addEventListener('beforeunload', flushSignatureSave);
     root.addEventListener('change', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
       if (S.settingsTab === 'rules') {

@@ -885,6 +885,9 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
     d2 = s.get(web.base + f"/api/messages/{t1}", params={"images": "0", "theme": "dark"}).json()
     assert 'data-xmail-theme="dark"' in d2["html"] and "color-scheme:dark" in d2["html"]
     assert "html_images" not in d2
+    dc = s.get(web.base + f"/api/messages/{t1}", params={"images": "1", "theme": "dark", "compact": "1"}).json()
+    assert "html_images" in dc and 'data-xmail-theme="dark"' in dc["html_images"]
+    assert "html" not in dc and "body_text" not in dc and dc["plain_text"]
     assert s.get(web.base + f"/api/messages/{t1}", params={"theme": "blue"}).status_code == 400
 
     ov = s.get(web.base + "/api/overview").json()
