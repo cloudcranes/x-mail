@@ -5,16 +5,100 @@
   const XM = window.XM;
   const {
     S, I, esc, $id, api, toast, confirmDialog, openModal, closeModal, AUTH_PW,
-    fmtFull, fmtSize, accountById, formatAddr, senderAddr, ensurePrefix,
+    fmtFull, fmtRelative, fmtSize, accountById, formatAddr, senderAddr, ensurePrefix,
     refreshOverviewOnly, refreshProviders, schedulePoll, loadMessages,
   } = XM;
 
   const MAX_FILE = 20 * 1024 * 1024;
   const MAX_TOTAL = 25 * 1024 * 1024;
+  const UNDO_MS = 5000;
+  const MAX_DRAFTS = 5;
+  const MAX_UPLOADS = 2;
+  const DRAFTS_KEY = 'xmail.drafts.v1';
 
   function realAccounts() {
     return (S.overview.accounts || []).filter((a) => !a.is_demo);
   }
+
+  /* ============================================================
+     草稿（localStorage，仅本机）
+     ============================================================ */
+  function readDrafts() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}');
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch (e) { return {}; }
+  }
+  function writeDrafts(all) {
+    try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(all)); } catch (e) { /* ignore */ }
+  }
+  function composeKey(c) {
+    return c.mode === 'new' ? 'new' : (c.mode + ':' + (c.sourceId == null ? '' : c.sourceId));
+  }
+  function deleteDraft(key) {
+    const all = readDrafts();
+    if (Object.prototype.hasOwnProperty.call(all, key)) {
+      delete all[key];
+      writeDrafts(all);
+    }
+  }
+  function snapshotCompose(c) {
+    const editor = $id('compose-editor');
+    if (!editor) return null;
+    const val = (id) => { const el = $id(id); return el ? el.value : ''; };
+    const html = String(editor.innerHTML || '');
+    const text = String(editor.innerText || '').replace(/ /g, ' ').trim();
+    const uploads = c.uploads.filter((u) => u.status === 'done' && u.id).map((u) => ({ id: u.id, name: u.name, size: u.size }));
+    const fields = {
+      fromId: Number(val('compose-from') || c.fromId) || null,
+      to: val('compose-to'), cc: val('compose-cc'), bcc: val('compose-bcc'), subject: val('compose-subject'),
+    };
+    const hasContent = !!(fields.to.trim() || fields.cc.trim() || fields.bcc.trim() || fields.subject.trim() || text || uploads.length);
+    return Object.assign({
+      key: composeKey(c), mode: c.mode, sourceId: c.sourceId || null, replyToId: c.replyToId || null,
+      title: c.title, forwardOf: c.forwardOf || null, fwdAttach: c.fwdAttach !== false,
+      fwdCount: c.fwdCount || 0, fwdSize: c.fwdSize || 0,
+      html, uploads, updatedAt: Date.now(), hasContent,
+    }, fields);
+  }
+  function persistDraft(c) {
+    if (!c || c.sent || c.sending || S.compose !== c) return false;
+    const snap = snapshotCompose(c);
+    if (!snap) return false;
+    const hasContent = snap.hasContent;
+    delete snap.hasContent;
+    const all = readDrafts();
+    const key = snap.key;
+    if (!hasContent) {
+      if (Object.prototype.hasOwnProperty.call(all, key)) { delete all[key]; writeDrafts(all); }
+      return false;
+    }
+    all[key] = snap;
+    const keys = Object.keys(all);
+    if (keys.length > MAX_DRAFTS) {
+      keys.sort((a, b) => ((all[a] && all[a].updatedAt) || 0) - ((all[b] && all[b].updatedAt) || 0));
+      while (keys.length > MAX_DRAFTS) delete all[keys.shift()];
+    }
+    writeDrafts(all);
+    return true;
+  }
+  function scheduleDraftSave() {
+    const c = S.compose;
+    if (!c) return;
+    clearTimeout(c.draftTimer);
+    c.draftTimer = setTimeout(() => {
+      c.draftTimer = null;
+      if (S.compose === c) persistDraft(c);
+    }, 600);
+  }
+  function saveComposeDraftNow() {
+    const c = S.compose;
+    if (!c) return;
+    clearTimeout(c.draftTimer);
+    c.draftTimer = null;
+    persistDraft(c);
+  }
+  XM.saveComposeDraftNow = saveComposeDraftNow;
 
   /* ============================================================
      写邮件
@@ -25,7 +109,7 @@
     const ccLine = (source.cc || []).length ? ('<br>抄送：' + esc((source.cc || []).map(senderAddr).join('，'))) : '';
     const heading = kind === 'forward' ? '转发的邮件' : '原始邮件';
     const lines = esc(plain).replace(/\r\n/g, '\n').replace(/\n/g, '<br>');
-    return '<p><br></p><blockquote><p><strong>—— ' + heading + ' ——</strong></p>' +
+    return '<blockquote><p><strong>—— ' + heading + ' ——</strong></p>' +
       '<p>发件人：' + esc(senderAddr({ name: source.sender_name, email: source.sender_email })) +
       '<br>时间：' + esc(fmtFull(source.date_ts)) +
       '<br>收件人：' + esc(toLine) + ccLine +
@@ -33,8 +117,22 @@
       '<p>' + lines + '</p></blockquote>';
   }
 
+  function signatureHtml() {
+    const sig = String(XM.getSignature ? XM.getSignature() : '').trim();
+    if (!sig) return '';
+    return '<p>' + esc(sig).replace(/\r?\n/g, '<br>') + '</p>';
+  }
+
+  function composeInitialHtml(quoteHtml) {
+    const sig = signatureHtml();
+    if (quoteHtml) return (sig ? sig + '<p><br></p>' : '<p><br></p>') + quoteHtml;
+    return sig;
+  }
+
+  const COMPOSE_MODES = { reply: 1, reply_all: 1, forward: 1 };
+
   function openCompose(mode, source) {
-    mode = mode || 'new';
+    const effMode = (source && COMPOSE_MODES[mode]) ? mode : 'new';
     const accounts = S.overview.accounts || [];
     if (!accounts.length) { XM.openWizard(); return; }
     const reals = realAccounts();
@@ -45,13 +143,14 @@
     const fromAcc = fromAccounts.find((a) => Number(a.id) === Number(fromId)) || fromAccounts[0];
 
     let to = '', cc = '', bcc = '', subject = '', quoteHtml = '', replyToId = null, title = '新邮件';
-    if (source && (mode === 'reply' || mode === 'reply_all' || mode === 'forward')) {
-      if (mode === 'reply') {
+    let forwardOf = null, fwdCount = 0, fwdSize = 0;
+    if (effMode !== 'new') {
+      if (effMode === 'reply') {
         title = '回复';
         to = formatAddr(source.sender_name, source.sender_email);
         subject = ensurePrefix(source.subject, 'Re:');
         replyToId = source.id;
-      } else if (mode === 'reply_all') {
+      } else if (effMode === 'reply_all') {
         title = '回复全部';
         to = formatAddr(source.sender_name, source.sender_email);
         subject = ensurePrefix(source.subject, 'Re:');
@@ -69,15 +168,51 @@
       } else {
         title = '转发';
         subject = ensurePrefix(source.subject, 'Fwd:');
+        const atts = (source.attachments || []).filter((a) => a && !a.inline);
+        if (atts.length) {
+          forwardOf = source.id;
+          fwdCount = atts.length;
+          fwdSize = atts.reduce((n, a) => n + (Number(a.size) || 0), 0);
+        }
       }
-      quoteHtml = quoteBlock(source, mode);
+      quoteHtml = quoteBlock(source, effMode);
     }
 
-    S.compose = {
-      mode, title, replyToId, demoOnly, sourceId: source ? source.id : null,
-      fromId, initial: { to, cc, bcc, subject, quoteHtml },
-      uploads: [], busy: false, dirty: false, sent: false, savedRange: null,
+    const fresh = { to, cc, bcc, subject, quoteHtml };
+    const c = {
+      mode: effMode, title, replyToId, demoOnly, sourceId: source ? source.id : null,
+      fromId, fresh, freshFromId: fromId, freshTitle: title, freshReplyToId: replyToId,
+      initial: fresh, uploads: [], busy: false, dirty: false, sent: false, savedRange: null,
+      forwardOf, fwdCount, fwdSize, fwdAttach: true,
+      pending: null, pendingPayload: null, sending: false, lockedEls: [],
+      queue: [], activeUploads: 0, draftTimer: null, draftRestored: false, draftAt: 0,
+      ac: { field: '', items: [], index: -1, timer: null, seq: 0 },
     };
+
+    const key = composeKey(c);
+    const draft = readDrafts()[key];
+    if (draft && typeof draft === 'object') {
+      c.initial = {
+        to: String(draft.to || ''), cc: String(draft.cc || ''), bcc: String(draft.bcc || ''),
+        subject: String(draft.subject || ''), quoteHtml,
+        restoredHtml: typeof draft.html === 'string' ? draft.html : '',
+      };
+      const did = Number(draft.fromId);
+      if (did && fromAccounts.some((a) => Number(a.id) === did)) c.fromId = did;
+      if (draft.title) c.title = String(draft.title);
+      if (draft.replyToId) c.replyToId = draft.replyToId;
+      if (draft.forwardOf != null) c.forwardOf = draft.forwardOf;
+      if (draft.fwdAttach === false) c.fwdAttach = false;
+      if (draft.fwdCount) c.fwdCount = Number(draft.fwdCount) || c.fwdCount;
+      if (draft.fwdSize) c.fwdSize = Number(draft.fwdSize) || c.fwdSize;
+      c.uploads = (Array.isArray(draft.uploads) ? draft.uploads : []).filter((u) => u && u.id).map((u) => ({
+        key: 'd' + u.id, id: u.id, name: String(u.name || '附件'), size: Number(u.size) || 0, status: 'done', message: '',
+      }));
+      c.draftRestored = true;
+      c.draftAt = Number(draft.updatedAt) || 0;
+    }
+
+    S.compose = c;
     renderCompose();
   }
   XM.openCompose = openCompose;
@@ -85,6 +220,10 @@
   function renderCompose() {
     const c = S.compose;
     if (!c) return;
+    if (c.ac) {
+      clearTimeout(c.ac.timer);
+      c.ac.field = ''; c.ac.items = []; c.ac.index = -1; c.ac.timer = null; c.ac.seq++;
+    }
     const accounts = S.overview.accounts || [];
     const fromAccounts = c.demoOnly ? accounts : realAccounts();
     let opts = '';
@@ -93,6 +232,21 @@
         esc((a.display_name || a.email) + ' · ' + a.email) + '</option>';
     });
     const showCc = !!(c.initial.cc || c.initial.bcc);
+    const draftNote = c.draftRestored
+      ? '<div class="compose-draft-note" id="compose-draft-note">' + I('file-text', 'ic-sm') +
+        '<span>已恢复上次未发送的草稿' + (c.draftAt ? '（' + esc(fmtRelative(Math.floor(c.draftAt / 1000))) + '）' : '') + '</span>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-compose-action="discard-draft">丢弃草稿</button></div>'
+      : '';
+    const fwdNote = (c.forwardOf && c.fwdCount)
+      ? '<label class="fwd-attach-note"><input type="checkbox" id="fwd-attach"' + (c.fwdAttach !== false ? ' checked' : '') + '>' +
+        '<span>附带原邮件 ' + c.fwdCount + ' 个附件' + (c.fwdSize ? '（' + esc(fmtSize(c.fwdSize)) + '）' : '') + '</span></label>'
+      : '';
+    const initialHtml = (c.draftRestored && typeof c.initial.restoredHtml === 'string')
+      ? c.initial.restoredHtml : composeInitialHtml(c.initial.quoteHtml);
+    const acInput = (id, label, placeholder, value, extra) =>
+      '<div class="compose-row"><label for="' + id + '">' + label + '</label>' +
+      '<div class="ac-wrap"><input id="' + id + '" type="text" placeholder="' + placeholder + '" value="' + esc(value) + '" autocomplete="off" spellcheck="false"' +
+      ' role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="ac-list"' + (extra || '') + '></div></div>';
     const html =
       '<div class="modal-backdrop" data-compose-backdrop>' +
       '<div class="modal compose-modal" role="dialog" aria-modal="true" aria-label="' + esc(c.title) + '">' +
@@ -100,12 +254,13 @@
       '<button type="button" class="modal-close" data-compose-close aria-label="关闭">' + I('x') + '</button></div>' +
       '<div class="compose-body">' +
       (c.demoOnly ? '<div class="callout warn compose-demo-warn">' + I('alert-circle') + '<div>当前只有演示账户，演示账户不能发信。请先添加一个真实邮箱。<br><button type="button" class="btn-link" data-compose-goto-add style="margin-top:4px">去添加邮箱 →</button></div></div>' : '') +
+      draftNote +
       '<div class="compose-row"><label for="compose-from">发件人</label><select id="compose-from"' + (c.demoOnly ? ' disabled' : '') + '>' + opts + '</select></div>' +
-      '<div class="compose-row"><label for="compose-to">收件人</label><input id="compose-to" type="text" placeholder="多个地址用逗号分隔" value="' + esc(c.initial.to) + '" autocomplete="off" spellcheck="false"></div>' +
+      acInput('compose-to', '收件人', '多个地址用逗号分隔', c.initial.to) +
       '<div class="compose-cc-toggle-row"><button type="button" class="btn-link" id="toggle-cc">' + (showCc ? '收起抄送 / 密送' : '添加抄送 / 密送') + '</button></div>' +
       '<div class="cc-bcc-rows' + (showCc ? ' open' : '') + '">' +
-      '<div class="compose-row"><label for="compose-cc">抄送</label><input id="compose-cc" type="text" placeholder="抄送地址，用逗号分隔" value="' + esc(c.initial.cc) + '" autocomplete="off" spellcheck="false"></div>' +
-      '<div class="compose-row"><label for="compose-bcc">密送</label><input id="compose-bcc" type="text" placeholder="密送地址，用逗号分隔" value="' + esc(c.initial.bcc) + '" autocomplete="off" spellcheck="false"></div>' +
+      acInput('compose-cc', '抄送', '抄送地址，用逗号分隔', c.initial.cc) +
+      acInput('compose-bcc', '密送', '密送地址，用逗号分隔', c.initial.bcc) +
       '</div>' +
       '<div class="compose-row compose-subject-row"><label for="compose-subject">主题</label><input id="compose-subject" type="text" placeholder="邮件主题" value="' + esc(c.initial.subject) + '" autocomplete="off"></div>' +
       '<div class="editor-wrap">' +
@@ -128,6 +283,7 @@
       '</div>' +
       '<p id="compose-error" class="form-error" role="alert" hidden></p>' +
       '<div id="compose-attachments" class="compose-attachments"></div>' +
+      fwdNote +
       '</div>' +
       '<div class="compose-foot">' +
       '<div class="compose-foot-left">' +
@@ -140,8 +296,8 @@
     openModal(html, 'compose');
     const editor = $id('compose-editor');
     if (editor) {
-      editor.innerHTML = c.initial.quoteHtml || '';
-      if (c.initial.quoteHtml) {
+      editor.innerHTML = initialHtml;
+      if (c.initial.quoteHtml || c.draftRestored) {
         try {
           const range = document.createRange();
           range.setStart(editor, 0);
@@ -186,40 +342,69 @@
   function cleanupComposeUploads() {
     const c = S.compose;
     if (!c) return;
+    c.queue = [];
     c.uploads.forEach((u) => {
+      u.removed = true;
       if (u.status === 'done' && u.id) {
         api('/api/uploads/' + u.id, { method: 'DELETE' }).catch(() => {});
       }
     });
   }
 
-  async function requestCloseCompose() {
-    const c = S.compose;
-    if (!c || c.busy) return;
-    if (!c.sent && (c.dirty || c.uploads.length)) {
-      const ok = await confirmDialog({
-        title: '放弃这封邮件？',
-        message: '已填写的内容和上传的附件不会保存。',
-        confirmText: '放弃',
-        cancelText: '继续编辑',
-        danger: true,
-      });
-      if (!ok) return;
-    }
-    if (c.sent) { closeModal(); S.compose = null; return; }
-    cleanupComposeUploads();
+  function discardComposeState() {
     closeModal();
     S.compose = null;
   }
+
+  function requestCloseCompose() {
+    const c = S.compose;
+    if (!c) return;
+    if (c.sending) { toast('邮件正在发送中，请稍候…', 'info', 2400); return; }
+    if (c.pending) {
+      /* 关闭即撤销：取消发送，保留草稿 */
+      cancelPendingSend(c);
+      persistDraft(c);
+      discardComposeState();
+      toast('已取消发送，草稿已保存到本机', 'info', 3000);
+      return;
+    }
+    if (c.sent) { discardComposeState(); return; }
+    clearTimeout(c.draftTimer);
+    c.draftTimer = null;
+    const saved = persistDraft(c);
+    discardComposeState();
+    if (saved) toast('草稿已保存到本机', 'info', 2600);
+  }
   XM.requestCloseCompose = requestCloseCompose;
 
-  async function handleComposeFiles(files) {
+  function discardDraft() {
+    const c = S.compose;
+    if (!c) return;
+    clearTimeout(c.draftTimer);
+    c.draftTimer = null;
+    deleteDraft(composeKey(c));
+    cleanupComposeUploads();
+    c.uploads = [];
+    c.activeUploads = 0;
+    c.initial = c.fresh;
+    c.fromId = c.freshFromId;
+    c.title = c.freshTitle;
+    c.replyToId = c.freshReplyToId || null;
+    c.fwdAttach = true;
+    c.draftRestored = false;
+    c.draftAt = 0;
+    c.dirty = false;
+    renderCompose();
+    toast('草稿已丢弃', 'info', 2200);
+  }
+
+  function handleComposeFiles(files) {
     const c = S.compose;
     if (!c || c.demoOnly) return;
     const list = Array.from(files || []);
     if (!list.length) return;
-    const existing = c.uploads.reduce((n, u) => n + (u.size || 0), 0);
-    let total = existing;
+    let total = c.uploads.reduce((n, u) => n + (u.size || 0), 0);
+    let added = 0;
     for (const file of list) {
       if (file.size > MAX_FILE) { toast('「' + file.name + '」超过 20 MB，无法上传', 'error', 4000); continue; }
       if (total + file.size > MAX_TOTAL) { toast('附件总大小不能超过 25 MB', 'error', 4000); continue; }
@@ -227,21 +412,36 @@
       const key = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
       const entry = { key, name: file.name, size: file.size, status: 'uploading', id: null, message: '' };
       c.uploads.push(entry);
-      c.dirty = true;
-      renderComposeAttachments();
-      uploadOne(file, entry);
+      c.queue.push({ file, entry });
+      added++;
+    }
+    if (!added) return;
+    c.dirty = true;
+    renderComposeAttachments();
+    pumpUploadQueue(c);
+  }
+
+  function pumpUploadQueue(c) {
+    if (!c || S.compose !== c) return;
+    while (c.activeUploads < MAX_UPLOADS && c.queue.length) {
+      const job = c.queue.shift();
+      c.activeUploads++;
+      uploadOne(c, job.file, job.entry).then(() => {
+        c.activeUploads = Math.max(0, c.activeUploads - 1);
+        if (S.compose === c) pumpUploadQueue(c);
+      });
     }
   }
 
-  async function uploadOne(file, entry) {
-    const owner = S.compose;
+  async function uploadOne(owner, file, entry) {
     try {
       const res = await api('/api/uploads?filename=' + encodeURIComponent(file.name) + '&type=' + encodeURIComponent(file.type || ''), {
         method: 'POST',
         raw: file,
         headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        timeout: 120000,
       });
-      if (!S.compose || S.compose !== owner) {
+      if (entry.removed || S.compose !== owner) {
         api('/api/uploads/' + res.id, { method: 'DELETE' }).catch(() => {});
         return;
       }
@@ -250,11 +450,15 @@
       entry.size = res.size;
       entry.status = 'done';
     } catch (e) {
+      if (entry.removed || S.compose !== owner) return;
       entry.status = 'error';
       entry.message = e.message || '上传失败';
       if (e.status !== 401) toast('「' + file.name + '」上传失败：' + entry.message, 'error', 4500);
     }
-    if (S.compose === owner) renderComposeAttachments();
+    if (S.compose === owner) {
+      renderComposeAttachments();
+      scheduleDraftSave();
+    }
   }
 
   function removeComposeUpload(key) {
@@ -263,10 +467,273 @@
     const idx = c.uploads.findIndex((u) => u.key === key);
     if (idx === -1) return;
     const u = c.uploads[idx];
+    c.queue = c.queue.filter((job) => job.entry !== u);
+    u.removed = true;
     if (u.status === 'done' && u.id) api('/api/uploads/' + u.id, { method: 'DELETE' }).catch(() => {});
     c.uploads.splice(idx, 1);
     c.dirty = true;
     renderComposeAttachments();
+    scheduleDraftSave();
+  }
+
+  /* ---------- 撤销发送 ---------- */
+  function setComposeLocked(c, locked) {
+    const modal = document.querySelector('.compose-modal');
+    if (!modal) return;
+    modal.classList.toggle('compose-locked', locked);
+    const editor = $id('compose-editor');
+    if (locked) {
+      const els = [];
+      modal.querySelectorAll('.compose-body input, .compose-body select, .compose-body button, .compose-foot button').forEach((el) => {
+        if (!el.disabled) { el.disabled = true; els.push(el); }
+      });
+      if (editor) { editor.setAttribute('contenteditable', 'false'); els.push(editor); }
+      c.lockedEls = els;
+    } else {
+      (c.lockedEls || []).forEach((el) => {
+        if (el === editor) el.setAttribute('contenteditable', 'true');
+        else el.disabled = false;
+      });
+      c.lockedEls = [];
+    }
+  }
+
+  function startUndoSend(c, payload) {
+    c.pendingPayload = payload;
+    c.pending = { until: Date.now() + UNDO_MS, timer: null, raf: 0 };
+    setComposeLocked(c, true);
+    const btn = $id('send-btn');
+    if (btn) btn.disabled = true;
+    const modal = document.querySelector('.compose-modal');
+    const foot = modal ? modal.querySelector('.compose-foot') : null;
+    if (modal && foot && !$id('compose-undo')) {
+      const bar = document.createElement('div');
+      bar.className = 'compose-undo';
+      bar.id = 'compose-undo';
+      bar.setAttribute('role', 'status');
+      bar.innerHTML = '<span id="compose-undo-text">将在 ' + (UNDO_MS / 1000) + ' 秒后发送</span>' +
+        '<div class="undo-bar" aria-hidden="true"><div class="undo-fill" id="compose-undo-fill" style="width:100%"></div></div>' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="compose-undo-btn">' + I('rotate-ccw', 'ic-sm') + '撤销</button>';
+      modal.insertBefore(bar, foot);
+    }
+    const text = $id('compose-undo-text');
+    const fill = $id('compose-undo-fill');
+    const tick = () => {
+      if (!c.pending || S.compose !== c) return;
+      const remain = Math.max(0, c.pending.until - Date.now());
+      if (fill) fill.style.width = (remain / UNDO_MS * 100).toFixed(1) + '%';
+      if (text) text.textContent = '将在 ' + Math.max(1, Math.ceil(remain / 1000)) + ' 秒后发送';
+      if (remain > 0) c.pending.raf = requestAnimationFrame(tick);
+    };
+    tick();
+    c.pending.timer = setTimeout(() => { finishPendingSend(c); }, UNDO_MS);
+    XM.announce('邮件将在 ' + (UNDO_MS / 1000) + ' 秒后发送，可撤销');
+  }
+
+  function cancelPendingSend(c) {
+    if (!c || !c.pending) return false;
+    cancelAnimationFrame(c.pending.raf);
+    clearTimeout(c.pending.timer);
+    c.pending = null;
+    c.pendingPayload = null;
+    const bar = $id('compose-undo');
+    if (bar) bar.remove();
+    setComposeLocked(c, false);
+    const btn = $id('send-btn');
+    if (btn) { btn.disabled = !!c.demoOnly; btn.innerHTML = I('send') + '发送'; }
+    return true;
+  }
+
+  async function finishPendingSend(c) {
+    if (!c || !c.pending || S.compose !== c) return;
+    const payload = c.pendingPayload;
+    cancelAnimationFrame(c.pending.raf);
+    clearTimeout(c.pending.timer);
+    c.pending = null;
+    c.pendingPayload = null;
+    c.sending = true;
+    const btn = $id('send-btn');
+    if (btn) { btn.disabled = true; btn.innerHTML = I('loader', 'spin') + '发送中…'; }
+    const text = $id('compose-undo-text');
+    if (text) text.textContent = '正在发送…';
+    const fill = $id('compose-undo-fill');
+    if (fill) fill.style.width = '100%';
+    const undoBtn = $id('compose-undo-btn');
+    if (undoBtn) undoBtn.hidden = true;
+    try {
+      await api('/api/send', { method: 'POST', body: payload, timeout: 120000 });
+      c.sent = true;
+      deleteDraft(composeKey(c));
+      closeModal();
+      S.compose = null;
+      toast('邮件已发送', 'success', 3000);
+      XM.announce('邮件已发送');
+      await refreshOverviewOnly();
+    } catch (e) {
+      if (S.compose !== c) return;
+      c.sending = false;
+      const bar = $id('compose-undo');
+      if (bar) bar.remove();
+      setComposeLocked(c, false);
+      if (btn) { btn.disabled = !!c.demoOnly; btn.innerHTML = I('send') + '发送'; }
+      if (e.status === 401) return;
+      if (e.timeout) {
+        showComposeError('发送超时，结果未知：请先检查「已发送」文件夹，确认未发出后再重试。');
+      } else {
+        showComposeError(e.message || '发送失败，请重试');
+      }
+      scheduleDraftSave();
+    }
+  }
+
+  /* ---------- 收件人自动补全 ---------- */
+  const AC_FIELDS = ['compose-to', 'compose-cc', 'compose-bcc'];
+
+  function acState() {
+    const c = S.compose;
+    if (!c.ac) c.ac = { field: '', items: [], index: -1, timer: null, seq: 0 };
+    return c.ac;
+  }
+
+  function acCurrentSegment(input) {
+    const val = input.value || '';
+    const m = val.match(/^(.*[,;，；]\s*)?([^,;，；]*)$/);
+    const prefix = m && m[1] ? m[1] : '';
+    const raw = m && m[2] != null ? m[2] : '';
+    return { prefix, seg: raw.trim() };
+  }
+
+  function acHide() {
+    const c = S.compose;
+    if (!c) return;
+    const ac = acState();
+    clearTimeout(ac.timer);
+    ac.timer = null;
+    ac.field = '';
+    ac.items = [];
+    ac.index = -1;
+    ac.seq++;
+    const list = $id('ac-list');
+    if (list) { list.hidden = true; list.innerHTML = ''; }
+    document.querySelectorAll('.ac-wrap input[role="combobox"]').forEach((inp) => {
+      inp.setAttribute('aria-expanded', 'false');
+      inp.removeAttribute('aria-activedescendant');
+    });
+  }
+
+  function acSetActive(index, scroll) {
+    const c = S.compose;
+    if (!c) return;
+    const ac = acState();
+    if (!ac.items.length) return;
+    const n = ac.items.length;
+    ac.index = ((index % n) + n) % n;
+    const list = $id('ac-list');
+    if (list) {
+      list.querySelectorAll('.ac-item').forEach((el, i) => {
+        const on = i === ac.index;
+        el.classList.toggle('active', on);
+        el.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+    const input = $id(ac.field);
+    if (input) input.setAttribute('aria-activedescendant', 'ac-opt-' + ac.index);
+    if (scroll) {
+      const active = $id('ac-opt-' + ac.index);
+      if (active && active.scrollIntoView) {
+        try { active.scrollIntoView({ block: 'nearest' }); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  function acShow(input, items, index) {
+    const wrap = input.closest('.ac-wrap');
+    if (!wrap) return;
+    let list = $id('ac-list');
+    if (!list) {
+      list = document.createElement('div');
+      list.id = 'ac-list';
+      list.className = 'ac-list';
+      list.setAttribute('role', 'listbox');
+    }
+    if (list.parentNode !== wrap) wrap.appendChild(list);
+    let html = '';
+    items.forEach((it, i) => {
+      html += '<button type="button" class="ac-item' + (i === index ? ' active' : '') + '" role="option" id="ac-opt-' + i +
+        '" data-ac-index="' + i + '" aria-selected="' + (i === index ? 'true' : 'false') + '">' +
+        (it.name ? '<span class="ac-name">' + esc(it.name) + '</span>' : '') +
+        '<span class="ac-mail">' + esc(it.email) + '</span></button>';
+    });
+    list.innerHTML = html;
+    list.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    input.setAttribute('aria-controls', 'ac-list');
+    acSetActive(index, true);
+  }
+
+  function acPick(input, index) {
+    const c = S.compose;
+    if (!c) return;
+    const ac = acState();
+    const item = ac.items[index];
+    if (!item) return;
+    const prefix = acCurrentSegment(input).prefix;
+    const text = item.name ? (item.name + ' <' + item.email + '>') : item.email;
+    const next = prefix + text + ', ';
+    input.value = next;
+    c.dirty = true;
+    const err = $id('compose-error');
+    if (err && !err.hidden) err.hidden = true;
+    acHide();
+    try {
+      input.focus();
+      input.setSelectionRange(next.length, next.length);
+    } catch (e) { /* ignore */ }
+    scheduleDraftSave();
+  }
+
+  function onAcInput(input) {
+    const c = S.compose;
+    if (!c) return;
+    const ac = acState();
+    clearTimeout(ac.timer);
+    ac.timer = null;
+    const seg = acCurrentSegment(input).seg;
+    if (!seg || seg.length > 80 || seg.indexOf('<') >= 0 || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(seg)) {
+      if (ac.field === input.id) acHide();
+      return;
+    }
+    const seq = ++ac.seq;
+    ac.timer = setTimeout(async () => {
+      ac.timer = null;
+      if (S.compose !== c || seq !== ac.seq) return;
+      try {
+        const res = await api('/api/contacts?q=' + encodeURIComponent(seg) + '&limit=8', { timeout: 6000 });
+        if (S.compose !== c || seq !== ac.seq) return;
+        const items = (res && Array.isArray(res.items)) ? res.items : [];
+        if (!items.length) { acHide(); return; }
+        ac.field = input.id;
+        ac.items = items;
+        ac.index = 0;
+        acShow(input, items, 0);
+      } catch (e) {
+        if (S.compose === c && seq === ac.seq) acHide();
+      }
+    }, 160);
+  }
+
+  function handleAcKey(e, input) {
+    const c = S.compose;
+    if (!c) return false;
+    const ac = acState();
+    const list = $id('ac-list');
+    const open = ac.field === input.id && ac.items.length > 0 && list && !list.hidden;
+    if (!open) return false;
+    if (e.key === 'ArrowDown') { e.preventDefault(); acSetActive(ac.index + 1, true); return true; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); acSetActive(ac.index - 1, true); return true; }
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acPick(input, ac.index); return true; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); acHide(); return true; }
+    return false;
   }
 
   function editorCommand(cmd) {
@@ -340,9 +807,9 @@
     c.dirty = true;
   }
 
-  async function sendCompose() {
+  function sendCompose() {
     const c = S.compose;
-    if (!c || c.busy) return;
+    if (!c || c.pending || c.sending) return;
     if (c.demoOnly) { showComposeError('当前只有演示账户，无法发信。请先添加真实邮箱。'); return; }
     const editor = $id('compose-editor');
     const fromEl = $id('compose-from');
@@ -367,32 +834,30 @@
       account_id: accountId, to, cc, bcc, subject, text, html,
       reply_to_id: c.replyToId || null, attachments,
     };
+    if (c.forwardOf && c.fwdAttach) payload.forward_of_id = c.forwardOf;
     const err = $id('compose-error');
     if (err) err.hidden = true;
-    c.busy = true;
-    const btn = $id('send-btn');
-    if (btn) { btn.disabled = true; btn.innerHTML = I('loader', 'spin') + '发送中…'; }
-    try {
-      await api('/api/send', { method: 'POST', body: payload });
-      c.sent = true;
-      closeModal();
-      S.compose = null;
-      toast('邮件已发送', 'success', 3000);
-      await refreshOverviewOnly();
-    } catch (e) {
-      if (S.compose === c) {
-        c.busy = false;
-        if (btn) { btn.disabled = false; btn.innerHTML = I('send') + '发送'; }
-        if (e.status !== 401) showComposeError(e.message || '发送失败，请重试');
-      }
-    }
+    c.dirty = true;
+    acHide();
+    persistDraft(c);
+    startUndoSend(c, payload);
   }
 
   function bindCompose() {
     const root = $id('modal-root');
     if (!root) return;
+    window.addEventListener('beforeunload', (e) => {
+      const c = S.compose;
+      if (c && (c.pending || c.sending)) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (S.compose) saveComposeDraftNow();
+    });
     root.addEventListener('mousedown', (e) => {
-      if (S.modalType === 'compose' && e.target.closest('.editor-toolbar button')) e.preventDefault();
+      if (S.modalType === 'compose' && e.target.closest('.editor-toolbar button, .ac-item')) e.preventDefault();
     });
     root.addEventListener('paste', (e) => {
       if (S.modalType !== 'compose') return;
@@ -409,6 +874,16 @@
         S.compose.dirty = true;
         const err = $id('compose-error');
         if (err && !err.hidden) err.hidden = true;
+        scheduleDraftSave();
+        if (e.target.id && AC_FIELDS.includes(e.target.id)) onAcInput(e.target);
+      }
+    });
+    root.addEventListener('focusout', (e) => {
+      if (S.modalType !== 'compose' || !S.compose) return;
+      if (e.target && e.target.id && AC_FIELDS.includes(e.target.id)) {
+        const list = $id('ac-list');
+        if (e.relatedTarget && list && list.contains(e.relatedTarget)) return;
+        acHide();
       }
     });
     root.addEventListener('change', (e) => {
@@ -419,10 +894,18 @@
       } else if (e.target && e.target.id === 'compose-from' && S.compose) {
         S.compose.fromId = Number(e.target.value);
         S.compose.dirty = true;
+        scheduleDraftSave();
+      } else if (e.target && e.target.id === 'fwd-attach' && S.compose) {
+        S.compose.fwdAttach = !!e.target.checked;
+        S.compose.dirty = true;
+        scheduleDraftSave();
       }
     });
     root.addEventListener('keydown', (e) => {
-      if (S.modalType !== 'compose') return;
+      if (S.modalType !== 'compose' || !S.compose) return;
+      if (e.target && e.target.id && AC_FIELDS.includes(e.target.id)) {
+        if (handleAcKey(e, e.target)) return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         sendCompose();
@@ -438,11 +921,26 @@
       const c = S.compose;
       if (e.target.classList && e.target.classList.contains('modal-backdrop')) { requestCloseCompose(); return; }
       if (e.target.closest('[data-compose-close]')) { requestCloseCompose(); return; }
+      const acItem = e.target.closest('.ac-item');
+      if (acItem) {
+        const ac = acState();
+        const input = $id(ac.field);
+        if (input) acPick(input, Number(acItem.dataset.acIndex));
+        return;
+      }
+      if (e.target.closest('#compose-undo-btn')) {
+        if (cancelPendingSend(c)) {
+          toast('已撤销发送，可继续编辑', 'info', 2400);
+          XM.announce('已撤销发送');
+          const ed = $id('compose-editor');
+          if (ed) { try { ed.focus(); } catch (err) { /* ignore */ } }
+        }
+        return;
+      }
+      if (e.target.closest('[data-compose-action="discard-draft"]')) { discardDraft(); return; }
       if (e.target.closest('[data-compose-goto-add]')) {
-        c.dirty = false;
-        cleanupComposeUploads();
-        closeModal();
-        S.compose = null;
+        persistDraft(c);
+        discardComposeState();
         XM.openWizard();
         return;
       }

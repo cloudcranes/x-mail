@@ -994,6 +994,8 @@ class MailService:
             if not orig_path.is_file():
                 raise ApiError("原始邮件文件已丢失，无法附带原附件", 404)
             for a in extract_attachments(orig_path.read_bytes()):
+                if a.get("inline"):
+                    continue
                 data = a["data"]
                 total_size += len(data)
                 attachments.append({

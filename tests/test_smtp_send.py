@@ -315,7 +315,9 @@ def test_send_forward_of_id_attaches_original_attachments(service, fake_smtp):
     acc = _account(svc, fake_smtp)
     orig_id = ingest_message(
         svc.db, svc.data_dir, acc["id"], "INBOX",
-        make_raw("带附件", "正文", date_ts=1700000000, attachments=[("原文件.txt", "text/plain", b"orig-attach")]),
+        make_raw("带附件", "正文", date_ts=1700000000,
+                 html='<p>正文<img src="cid:logo@x"></p>', inline_images=[("logo@x", "image/png", b"pngdata")],
+                 attachments=[("原文件.txt", "text/plain", b"orig-attach")]),
         uid=None,
     )
     up = svc.create_upload("新增.txt", "text/plain", b"new-attach")
@@ -327,6 +329,7 @@ def test_send_forward_of_id_attaches_original_attachments(service, fake_smtp):
     msg = email.message_from_bytes(fake_smtp.state.messages[0]["raw"], policy=email.policy.default)
     atts = [(p.get_filename(), p.get_payload(decode=True)) for p in msg.walk() if p.get_content_disposition() == "attachment"]
     assert ("原文件.txt", b"orig-attach") in atts and ("新增.txt", b"new-attach") in atts
+    assert not any(b"pngdata" in (data or b"") for _, data in atts)
     assert svc.db.query_one("SELECT id FROM uploads WHERE id=?", (up["id"],)) is None
     assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (orig_id,)) is not None
     with pytest.raises(ApiError):
