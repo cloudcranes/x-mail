@@ -493,7 +493,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(r"/api/messages/(\d+)", path)
         if m and method == "GET":
-            self._send_json(200, svc.get_message(int(m.group(1))))
+            images = (qs.get("images") or ["1"])[0].lower() not in ("0", "false", "no")
+            theme = (qs.get("theme") or ["light"])[0]
+            self._send_json(200, svc.get_message(int(m.group(1)), images=images, theme=theme))
             return
         m = re.fullmatch(r"/api/messages/(\d+)/attachments/(\d+)", path)
         if m and method == "GET":

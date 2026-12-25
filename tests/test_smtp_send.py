@@ -308,3 +308,26 @@ def test_send_outlook_graph_retries_on_401(service, monkeypatch):
         svc.send_message({"account_id": acc["id"], "to": "a@example.com", "subject": "s", "text": "t"})
     assert ei.value.status == 502 and len(attempts) == 1
     assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='Sent'") == 1
+
+
+def test_send_forward_of_id_attaches_original_attachments(service, fake_smtp):
+    svc = service
+    acc = _account(svc, fake_smtp)
+    orig_id = ingest_message(
+        svc.db, svc.data_dir, acc["id"], "INBOX",
+        make_raw("带附件", "正文", date_ts=1700000000, attachments=[("原文件.txt", "text/plain", b"orig-attach")]),
+        uid=None,
+    )
+    up = svc.create_upload("新增.txt", "text/plain", b"new-attach")
+    res = svc.send_message({
+        "account_id": acc["id"], "to": "bob@example.com", "subject": "Fwd: 带附件",
+        "text": "见附件", "attachments": [up["id"]], "forward_of_id": orig_id,
+    })
+    assert res["ok"] is True
+    msg = email.message_from_bytes(fake_smtp.state.messages[0]["raw"], policy=email.policy.default)
+    atts = [(p.get_filename(), p.get_payload(decode=True)) for p in msg.walk() if p.get_content_disposition() == "attachment"]
+    assert ("原文件.txt", b"orig-attach") in atts and ("新增.txt", b"new-attach") in atts
+    assert svc.db.query_one("SELECT id FROM uploads WHERE id=?", (up["id"],)) is None
+    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (orig_id,)) is not None
+    with pytest.raises(ApiError):
+        svc.send_message({"account_id": acc["id"], "to": "bob@example.com", "text": "x", "forward_of_id": 99999})

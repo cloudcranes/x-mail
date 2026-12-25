@@ -404,9 +404,17 @@ pre{white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Consolas,monosp
 .xmail-plain{white-space:pre-wrap;font-family:inherit}
 h1,h2,h3,h4{line-height:1.35}
 """
+EMAIL_DOC_DARK_CSS = """
+html{color-scheme:dark}
+body{color:#e6e2d6;background:#161b18}
+img[data-xmail-blocked]{outline-color:#3a4640;background:#1e2622}
+a{color:#7fc7ae}
+blockquote{border-left-color:#3a4640;color:#b6bdb3}
+pre{background:#1e2622;color:#e6e2d6}
+"""
 
 
-def render_email_document(fragment: str, allow_remote: bool = False) -> str:
+def render_email_document(fragment: str, allow_remote: bool = False, theme: str = "light") -> str:
     img_src = "data: https: http:" if allow_remote else "data:"
     csp = (
         "default-src 'none'; "
@@ -414,10 +422,13 @@ def render_email_document(fragment: str, allow_remote: bool = False) -> str:
         "style-src 'unsafe-inline'; font-src data:; media-src 'none'; "
         "form-action 'none'; base-uri 'none'"
     )
+    dark = theme == "dark"
+    css = EMAIL_DOC_CSS + (EMAIL_DOC_DARK_CSS if dark else "")
+    theme_attr = ' data-xmail-theme="dark"' if dark else ""
     return (
-        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        f"<!doctype html><html{theme_attr}><head><meta charset=\"utf-8\">"
         f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
-        f"<style>{EMAIL_DOC_CSS}</style></head><body>{fragment or ''}</body></html>"
+        f"<style>{css}</style></head><body>{fragment or ''}</body></html>"
     )
 
 
@@ -647,13 +658,16 @@ def parse_raw_message(raw: bytes) -> dict[str, Any]:
     }
 
 
-def extract_attachment(raw: bytes, idx: int) -> tuple[str, str, bytes] | None:
+def extract_attachments(raw: bytes) -> list[dict[str, Any]]:
     try:
         msg = email.message_from_bytes(raw, policy=email.policy.default)
     except Exception:  # noqa: BLE001
         msg = email.message_from_bytes(raw, policy=email.policy.compat32)
-    parts = _analyze(msg)
-    atts = parts["attachments"]
+    return _analyze(msg)["attachments"]
+
+
+def extract_attachment(raw: bytes, idx: int) -> tuple[str, str, bytes] | None:
+    atts = extract_attachments(raw)
     if 0 <= idx < len(atts):
         a = atts[idx]
         return a["filename"], a["content_type"], a["data"]

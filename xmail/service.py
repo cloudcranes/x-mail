@@ -23,7 +23,7 @@ from .crypto import Crypto
 from .db import Database
 from .imap_client import MailError, describe_error
 from .oauth import PROVIDERS as OAUTH_PROVIDERS, GraphError, OAuthError, OAuthManager, graph_send_mail
-from .parser import extract_attachment, render_email_document, sanitize_email_html, strip_html, text_to_html
+from .parser import extract_attachment, extract_attachments, render_email_document, sanitize_email_html, strip_html, text_to_html
 from .providers import ACCOUNT_COLORS, PROVIDERS, detect_provider, provider_public
 from .store import _remove_raw, ingest_message, raw_abs
 from .sync import SyncManager
@@ -124,6 +124,18 @@ class MailService:
         categories = {c: 0 for c in CATEGORIES}
         for r in cat_rows:
             categories[r["category"]] = int(r["c"])
+        latest = self.db.query_one(
+            "SELECT id, subject, sender_name, sender_email, date_ts, seen FROM messages "
+            "WHERE folder='INBOX' ORDER BY id DESC LIMIT 1"
+        )
+        latest_inbox = None if latest is None else {
+            "id": int(latest["id"]),
+            "subject": latest["subject"],
+            "sender_name": latest["sender_name"],
+            "sender_email": latest["sender_email"],
+            "date_ts": int(latest["date_ts"]),
+            "seen": bool(latest["seen"]),
+        }
         return {
             "accounts": accounts,
             "counts": {
@@ -136,6 +148,7 @@ class MailService:
             "sync": self.sync.status(),
             "server_time": int(time.time()),
             "demo": self.config.demo,
+            "latest_inbox": latest_inbox,
         }
 
     def _validate_connection_fields(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -436,24 +449,30 @@ class MailService:
         args.extend(clause_params)
         return where, args, view, category
 
-    def list_messages(self, params: dict[str, Any]) -> dict[str, Any]:
-        where, base_params, view, category = self._message_filter(params)
-        base_sql = " AND ".join(where)
-        cat_rows = self.db.query(
-            f"SELECT m.category AS category, COUNT(*) AS c FROM messages m WHERE {base_sql} GROUP BY m.category",
-            base_params,
-        )
-        category_counts = {c: 0 for c in CATEGORIES}
-        for r in cat_rows:
-            if r["category"] in category_counts:
-                category_counts[r["category"]] = int(r["c"])
-        total = sum(category_counts.values())
-        query_where = base_sql
-        query_params = list(base_params)
-        if category:
-            query_where += " AND m.category=?"
-            query_params.append(category)
-            total = category_counts[category]
+    _LIST_COLUMNS = (
+        "m.id, m.account_id, m.folder, m.subject, m.sender_name, m.sender_email, m.date_ts, m.snippet, "
+        "m.has_attachments, m.code_value, m.category, m.seen, m.flagged, m.size, m.uid IS NOT NULL AS remote"
+    )
+
+    def _list_item(self, r: Any) -> dict[str, Any]:
+        return {
+            "id": int(r["id"]),
+            "account_id": int(r["account_id"]),
+            "folder": r["folder"],
+            "subject": r["subject"],
+            "sender_name": r["sender_name"],
+            "sender_email": r["sender_email"],
+            "date_ts": int(r["date_ts"]),
+            "snippet": r["snippet"],
+            "has_attachments": bool(r["has_attachments"]),
+            "code_value": r["code_value"],
+            "category": r["category"],
+            "seen": bool(r["seen"]),
+            "flagged": bool(r["flagged"]),
+            "size": int(r["size"]),
+        }
+
+    def _page_args(self, params: dict[str, Any]) -> tuple[int, int]:
         try:
             limit = max(1, min(100, int(params.get("limit") or 50)))
         except (TypeError, ValueError):
@@ -462,33 +481,46 @@ class MailService:
             offset = max(0, int(params.get("offset") or 0))
         except (TypeError, ValueError):
             offset = 0
+        return limit, offset
+
+    def _category_counts(self, base_sql: str, base_params: list[Any]) -> dict[str, int]:
+        cat_rows = self.db.query(
+            f"SELECT m.category AS category, COUNT(*) AS c FROM messages m WHERE {base_sql} GROUP BY m.category",
+            base_params,
+        )
+        category_counts = {c: 0 for c in CATEGORIES}
+        for r in cat_rows:
+            if r["category"] in category_counts:
+                category_counts[r["category"]] = int(r["c"])
+        return category_counts
+
+    def list_messages(self, params: dict[str, Any]) -> dict[str, Any]:
+        thread_key = str(params.get("thread") or "").strip()
+        if thread_key:
+            if not re.fullmatch(r"[0-9a-f]{24}", thread_key):
+                raise ApiError("无效的会话标识")
+            return self._list_thread_messages(thread_key, params)
+        where, base_params, view, category = self._message_filter(params)
+        base_sql = " AND ".join(where)
+        category_counts = self._category_counts(base_sql, base_params)
+        total = sum(category_counts.values())
+        query_where = base_sql
+        query_params = list(base_params)
+        if category:
+            query_where += " AND m.category=?"
+            query_params.append(category)
+            total = category_counts[category]
+        limit, offset = self._page_args(params)
+        threaded = str(params.get("threads") or "").lower() in ("1", "true", "yes")
+        if threaded:
+            return self._list_threads(query_where, query_params, view, category, category_counts, total, limit, offset)
         rows = self.db.query(
-            "SELECT m.id, m.account_id, m.folder, m.subject, m.sender_name, m.sender_email, m.date_ts, m.snippet, "
-            "m.has_attachments, m.code_value, m.category, m.seen, m.flagged, m.size, m.uid IS NOT NULL AS remote "
-            f"FROM messages m WHERE {query_where} ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
+            f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {query_where} "
+            "ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
             [*query_params, limit, offset],
         )
-        items = [
-            {
-                "id": int(r["id"]),
-                "account_id": int(r["account_id"]),
-                "folder": r["folder"],
-                "subject": r["subject"],
-                "sender_name": r["sender_name"],
-                "sender_email": r["sender_email"],
-                "date_ts": int(r["date_ts"]),
-                "snippet": r["snippet"],
-                "has_attachments": bool(r["has_attachments"]),
-                "code_value": r["code_value"],
-                "category": r["category"],
-                "seen": bool(r["seen"]),
-                "flagged": bool(r["flagged"]),
-                "size": int(r["size"]),
-            }
-            for r in rows
-        ]
         return {
-            "items": items,
+            "items": [self._list_item(r) for r in rows],
             "total": total,
             "offset": offset,
             "limit": limit,
@@ -497,7 +529,81 @@ class MailService:
             "category": category,
         }
 
-    def get_message(self, message_id: int) -> dict[str, Any]:
+    def _list_thread_messages(self, thread_key: str, params: dict[str, Any]) -> dict[str, Any]:
+        base_sql = "m.folder='INBOX' AND m.thread_key=?"
+        base_params: list[Any] = [thread_key]
+        category_counts = self._category_counts(base_sql, base_params)
+        limit, offset = self._page_args(params)
+        rows = self.db.query(
+            f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {base_sql} "
+            "ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
+            [*base_params, limit, offset],
+        )
+        return {
+            "items": [self._list_item(r) for r in rows],
+            "total": sum(category_counts.values()),
+            "offset": offset,
+            "limit": limit,
+            "category_counts": category_counts,
+            "view": "inbox",
+            "category": "",
+        }
+
+    def _list_threads(
+        self, query_where: str, query_params: list[Any], view: str, category: str,
+        category_counts: dict[str, int], message_total: int, limit: int, offset: int,
+    ) -> dict[str, Any]:
+        gkey = "(CASE WHEN thread_key<>'' THEN thread_key ELSE 'id:'||id END)"
+        thread_total = int(self.db.scalar(
+            f"SELECT COUNT(DISTINCT {gkey}) FROM messages m WHERE {query_where}", query_params, default=0,
+        ))
+        rows = self.db.query(
+            f"WITH filtered AS (SELECT m.* FROM messages m WHERE {query_where}), "
+            f"ranked AS (SELECT filtered.*, "
+            f"COUNT(*) OVER (PARTITION BY {gkey}) AS thread_count, "
+            f"SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END) OVER (PARTITION BY {gkey}) AS thread_unread, "
+            f"MAX(CASE WHEN flagged=1 THEN 1 ELSE 0 END) OVER (PARTITION BY {gkey}) AS thread_flagged, "
+            f"ROW_NUMBER() OVER (PARTITION BY {gkey} ORDER BY date_ts DESC, id DESC) AS rn "
+            "FROM filtered) "
+            "SELECT * FROM ranked WHERE rn=1 ORDER BY date_ts DESC, id DESC LIMIT ? OFFSET ?",
+            [*query_params, limit, offset],
+        )
+        keys = [str(r["thread_key"]) for r in rows if r["thread_key"]]
+        ids_by_key: dict[str, list[int]] = {}
+        if keys:
+            marks = ",".join("?" for _ in keys)
+            id_rows = self.db.query(
+                f"SELECT m.id, m.thread_key FROM messages m WHERE {query_where} AND m.thread_key IN ({marks}) "
+                "ORDER BY m.date_ts DESC, m.id DESC",
+                [*query_params, *keys],
+            )
+            for r in id_rows:
+                ids_by_key.setdefault(str(r["thread_key"]), []).append(int(r["id"]))
+        items = []
+        for r in rows:
+            item = self._list_item(r)
+            tk = str(r["thread_key"])
+            item["thread_key"] = tk
+            item["thread_count"] = int(r["thread_count"])
+            item["thread_unread"] = int(r["thread_unread"])
+            item["thread_flagged"] = bool(r["thread_flagged"])
+            item["thread_ids"] = ids_by_key.get(tk, [int(r["id"])]) if tk else [int(r["id"])]
+            items.append(item)
+        return {
+            "items": items,
+            "total": thread_total,
+            "message_total": message_total,
+            "threaded": True,
+            "offset": offset,
+            "limit": limit,
+            "category_counts": category_counts,
+            "view": view,
+            "category": category,
+        }
+
+    def get_message(self, message_id: int, *, images: bool = True, theme: str = "light") -> dict[str, Any]:
+        if theme not in ("light", "dark"):
+            raise ApiError("无效的主题")
         row = self.db.query_one("SELECT * FROM messages WHERE id=?", (int(message_id),))
         if row is None:
             raise ApiError("邮件不存在", 404)
@@ -510,7 +616,7 @@ class MailService:
             attachments = json.loads(row["attachments_json"] or "[]")
         except Exception:  # noqa: BLE001
             to_list, cc_list, attachments = [], [], []
-        return {
+        out = {
             "id": int(row["id"]),
             "account_id": int(row["account_id"]),
             "folder": row["folder"],
@@ -527,8 +633,7 @@ class MailService:
             "snippet": row["snippet"],
             "body_text": row["body_text"],
             "plain_text": row["body_text"] or strip_html(row["body_html"] or "")[:20000],
-            "html": render_email_document(fragment, allow_remote=False),
-            "html_images": render_email_document(fragment_images, allow_remote=True),
+            "html": render_email_document(fragment, allow_remote=False, theme=theme),
             "has_remote_images": 'data-xmail-src="' in (row["body_html"] or ""),
             "has_attachments": bool(row["has_attachments"]),
             "attachments": [a for a in attachments if not a.get("inline")],
@@ -540,6 +645,9 @@ class MailService:
             "size": int(row["size"]),
             "account": self.account_public(account) if account else None,
         }
+        if images:
+            out["html_images"] = render_email_document(fragment_images, allow_remote=True, theme=theme)
+        return out
 
     # ---------- 邮件操作 ----------
     def _action_auth(self, account: Any) -> tuple[str, str]:
@@ -873,6 +981,26 @@ class MailService:
             data = p.read_bytes()
             total_size += len(data)
             attachments.append({"id": row["id"], "path": row["path"], "filename": row["filename"], "content_type": row["content_type"], "data": data})
+        forward_of = payload.get("forward_of_id")
+        if forward_of not in (None, "", 0, "0"):
+            try:
+                forward_id = int(forward_of)
+            except (TypeError, ValueError):
+                raise ApiError("原邮件无效") from None
+            orig = self.db.query_one("SELECT raw_path FROM messages WHERE id=?", (forward_id,))
+            if orig is None:
+                raise ApiError("原邮件不存在", 404)
+            orig_path = raw_abs(self.data_dir, orig["raw_path"] or "")
+            if not orig_path.is_file():
+                raise ApiError("原始邮件文件已丢失，无法附带原附件", 404)
+            for a in extract_attachments(orig_path.read_bytes()):
+                data = a["data"]
+                total_size += len(data)
+                attachments.append({
+                    "id": None, "path": "", "filename": a["filename"], "content_type": a["content_type"], "data": data,
+                })
+            if len(attachments) > MAX_ATTACHMENTS:
+                raise ApiError(f"附件数量不能超过 {MAX_ATTACHMENTS} 个")
         if total_size > MAX_TOTAL_ATTACHMENTS:
             raise ApiError("附件总大小不能超过 25 MB", 413)
 
@@ -961,7 +1089,8 @@ class MailService:
             uid=None, flags=None, seen_override=1, category_override="sent",
         )
         for att in attachments:
-            self.delete_upload(att["id"])
+            if att.get("id"):
+                self.delete_upload(att["id"])
         self._contacts_cache = None
         return {"ok": True, "id": sent_id, "message_id": msg["Message-ID"]}
 

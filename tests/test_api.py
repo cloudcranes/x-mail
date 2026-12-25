@@ -592,3 +592,56 @@ def test_search_operators_scope_actions_and_contacts(web):
     assert len(emails) == len(set(emails))
     assert len(s.get(web.base + "/api/contacts", params={"limit": 1}).json()["items"]) == 1
     assert s.get(web.base + "/api/contacts", params={"q": "nobody"}).json()["items"] == []
+
+
+def test_threads_lazy_themed_detail_and_latest_inbox(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    aid = acc["id"]
+    assert s.get(web.base + "/api/overview").json()["latest_inbox"] is None
+
+    t1 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw("Re: 项目进度", "第一条", sender_name="A", sender_email="a@x.com", date_ts=1700000300), uid=None)
+    t2 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw("项目进度", "第二条", sender_name="B", sender_email="b@x.com", date_ts=1700000200), uid=None, flags={"\\Seen"})
+    t3 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw("回复：项目进度", "第三条", sender_name="C", sender_email="c@x.com", date_ts=1700000100), uid=None)
+    t4 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw("发票", "账单", sender_name="财务", sender_email="fin@x.com", date_ts=1700000250), uid=None)
+    acc2 = add_account(svc, email="other@example.com", username="other@example.com")
+    t5 = ingest_message(svc.db, svc.data_dir, acc2["id"], "INBOX", make_raw("项目进度", "别账户", sender_name="D", sender_email="d@x.com", date_ts=1700000240), uid=None)
+    n1 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw("", "无主题一", sender_name="N", sender_email="n@x.com", date_ts=1700000050, message_id="<n1@x>"), uid=None)
+    n2 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw("（无主题）", "无主题二", sender_name="N", sender_email="n@x.com", date_ts=1700000040, message_id="<n2@x>"), uid=None)
+
+    plain = s.get(web.base + "/api/messages").json()
+    assert "threaded" not in plain and "message_total" not in plain and plain["total"] == 7
+
+    th = s.get(web.base + "/api/messages", params={"threads": "1"}).json()
+    assert th["threaded"] is True and th["total"] == 5 and th["message_total"] == 7
+    assert [i["id"] for i in th["items"]] == [t1, t4, t5, n1, n2]
+    first = th["items"][0]
+    assert first["thread_key"] and len(first["thread_key"]) == 24
+    assert first["thread_count"] == 3 and first["thread_unread"] == 2 and first["thread_flagged"] is False
+    assert first["thread_ids"] == [t1, t2, t3]
+    assert th["items"][3]["thread_count"] == 1 and th["items"][3]["thread_ids"] == [n1]
+    assert th["items"][2]["thread_count"] == 1  # 跨账户同主题不合并
+
+    exp = s.get(web.base + "/api/messages", params={"thread": first["thread_key"]}).json()
+    assert [i["id"] for i in exp["items"]] == [t1, t2, t3] and exp["total"] == 3
+    assert s.get(web.base + "/api/messages", params={"thread": "bogus"}).status_code == 400
+
+    un = s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread"}).json()
+    un_first = next(i for i in un["items"] if i["thread_key"] == first["thread_key"])
+    assert un_first["thread_count"] == 2 and un_first["thread_ids"] == [t1, t3] and un_first["thread_unread"] == 2
+    assert un["total"] == 5 and un["message_total"] == 6
+
+    # 详情按需返回图片版本与主题
+    d0 = s.get(web.base + f"/api/messages/{t1}").json()
+    assert "html_images" in d0 and "data-xmail-theme" not in d0["html"]
+    d1 = s.get(web.base + f"/api/messages/{t1}", params={"images": "0"}).json()
+    assert "html_images" not in d1 and d1["html"].startswith("<!doctype html>")
+    d2 = s.get(web.base + f"/api/messages/{t1}", params={"images": "0", "theme": "dark"}).json()
+    assert 'data-xmail-theme="dark"' in d2["html"] and "color-scheme:dark" in d2["html"]
+    assert "html_images" not in d2
+    assert s.get(web.base + f"/api/messages/{t1}", params={"theme": "blue"}).status_code == 400
+
+    ov = s.get(web.base + "/api/overview").json()
+    assert ov["latest_inbox"]["id"] == n2 and ov["latest_inbox"]["subject"] == "（无主题）"
+    assert ov["counts"] == {"inbox": 7, "unread": 6, "starred": 0, "attachments": 0}
