@@ -39,7 +39,7 @@ SKIP_CONTENT = {
 GLOBAL_ATTRS = {"style", "class", "dir", "lang", "title", "align"}
 TAG_ATTRS: dict[str, set[str]] = {
     "a": {"href", "name", "rel", "target"},
-    "img": {"src", "alt", "width", "height", "border", "referrerpolicy"},
+    "img": {"src", "alt", "width", "height", "border"},
     "table": {"width", "height", "border", "cellpadding", "cellspacing", "bgcolor", "summary"},
     "td": {"width", "height", "colspan", "rowspan", "valign", "bgcolor", "nowrap"},
     "th": {"width", "height", "colspan", "rowspan", "valign", "bgcolor", "nowrap", "scope"},
@@ -264,7 +264,7 @@ class _Sanitizer(HTMLParser):
             kind, src = _safe_img_src(clean.pop("src", ""), self.inline_images)
             if not src:
                 return
-            clean.setdefault("referrerpolicy", "no-referrer")
+            clean["referrerpolicy"] = "no-referrer"
             if kind == "remote":
                 blocked = dict(clean)
                 blocked["src"] = TRANSPARENT_GIF
@@ -424,6 +424,16 @@ pre{background:#1e2622;color:#e6e2d6}
 _TAG_ATTR_RE = re.compile(r"(?is)<[a-z][a-z0-9]*\b([^>]*)>")
 _ATTR_PAIR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*"([^"]*)"')
 _STYLE_COLOR_RE = re.compile(r"(?i)(?:^|[;\s])(?:color|background(?:-color|-image)?)\s*:")
+_IMG_TAG_RE = re.compile(r"(?is)<img\b[^>]*>")
+_IMG_REFERRER_RE = re.compile(r'(?i)\sreferrerpolicy="[^"]*"')
+
+
+def force_img_no_referrer(fragment: str) -> str:
+    """Overwrite any stored/sender-supplied referrerpolicy on images."""
+    def fix(match: re.Match[str]) -> str:
+        tag = _IMG_REFERRER_RE.sub("", match.group(0))
+        return re.sub(r"(?i)\A<img\b", '<img referrerpolicy="no-referrer"', tag, count=1)
+    return _IMG_TAG_RE.sub(fix, fragment or "")
 
 
 def html_uses_colors(fragment: str) -> bool:
@@ -443,6 +453,7 @@ def html_uses_colors(fragment: str) -> bool:
 
 
 def render_email_document(fragment: str, allow_remote: bool = False, theme: str = "light") -> str:
+    fragment = force_img_no_referrer(fragment)
     img_src = "data: https: http:" if allow_remote else "data:"
     csp = (
         "default-src 'none'; "

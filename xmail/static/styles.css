@@ -427,9 +427,6 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
 .code-callout .cc-value { font-family: var(--font-mono); font-size: 23px; font-weight: 750; letter-spacing: .14em; color: #6d4710; line-height: 1.2; }
 .code-callout .btn { margin-left: 4px; background: #fffaf0; border-color: #e8d3a9; color: #7a5517; }
 .code-callout .btn:hover { background: #fff; }
-.img-banner { display: flex; align-items: center; gap: 9px; margin-top: 13px; padding: 8px 11px; background: var(--paper-2); border: 1px solid var(--line); border-radius: 11px; font-size: 12.3px; color: var(--ink-2); flex-wrap: wrap; }
-.img-banner .ic { color: var(--muted); }
-.img-banner .btn { margin-left: auto; }
 .attachments { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 13px; }
 .att-head { flex-basis: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.8px; color: var(--muted); margin-bottom: 1px; }
 .att-zip { display: inline-flex; align-items: center; gap: 4px; height: 25px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); color: var(--accent); font-size: 11.5px; font-weight: 600; text-decoration: none; }

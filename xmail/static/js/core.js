@@ -53,7 +53,6 @@
     limit: 40,
     selectedId: null,
     detail: null,
-    showImages: false,
     selectedIds: new Set(),
     excludedIds: new Set(),
     scopeAll: false,
@@ -522,7 +521,6 @@
     S.localChangeAt = 0;
     S.detail = null;
     S.selectedId = null;
-    S.showImages = false;
     S.selectedIds = new Set();
     S.excludedIds = new Set();
     S.scopeAll = false;

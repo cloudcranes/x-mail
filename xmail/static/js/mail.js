@@ -854,7 +854,7 @@
       '<div class="onboard-steps">' +
       '<div class="onboard-step"><span class="n">1</span><span>选择邮箱服务商，填写授权码或授权登录</span></div>' +
       '<div class="onboard-step"><span class="n">2</span><span>自动同步最近邮件，统一阅读与回复</span></div>' +
-      '<div class="onboard-step"><span class="n">3</span><span>凭据加密保存在本机，远程图片默认拦截</span></div>' +
+      '<div class="onboard-step"><span class="n">3</span><span>凭据加密保存在本机，正文沙箱隔离渲染</span></div>' +
       '</div>' +
       '<div class="empty-actions"><button type="button" class="btn btn-primary btn-lg" data-list-action="open-wizard">' + I('plus') + '添加邮箱账户</button></div>' +
       '</div>';
@@ -1196,7 +1196,6 @@
       if (window.innerWidth <= 760) document.body.classList.add('reading');
       pushReaderHistory();
       S.selectedId = id;
-      S.showImages = false;
       S.readerError = '';
       setActiveRow(id);
       loadDetail(id);
@@ -1486,7 +1485,7 @@
     }
     html += '<div class="menu-sep"></div>' +
       '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/raw" download>' + I('download', 'ic-sm') + '导出 .eml</a>' +
-      '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/print?images=' + (S.showImages ? 1 : 0) + '&theme=' + encodeURIComponent(XM.effectiveTheme()) + '" target="_blank" rel="noopener">' + I('printer', 'ic-sm') + '打印</a>';
+      '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/print?images=1&theme=' + encodeURIComponent(XM.effectiveTheme()) + '" target="_blank" rel="noopener">' + I('printer', 'ic-sm') + '打印</a>';
     if (attachments.length > 1) {
       html += '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/attachments.zip" download>' + I('paperclip', 'ic-sm') + '全部附件（ZIP）</a>';
     }
@@ -1565,11 +1564,6 @@
         '<button type="button" class="btn btn-sm" data-reader-action="copy-code">' + I('copy', 'ic-sm') + '复制验证码</button></div>';
     }
 
-    if (d.has_remote_images && !S.showImages) {
-      html += '<div class="img-banner">' + I('shield') + '<span>已拦截远程图片，避免发件人追踪你的阅读状态。</span>' +
-        '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="show-images">显示图片</button></div>';
-    }
-
     if (attachments.length) {
       html += '<div class="attachments">';
       if (attachments.length > 1) {
@@ -1595,7 +1589,7 @@
     html += '</div>';
     pane.innerHTML = html;
     const frame = pane.querySelector('iframe.email-frame');
-    if (frame) frame.srcdoc = (S.showImages && d.html_images) ? d.html_images : (d.html || '');
+    if (frame) frame.srcdoc = d.html_images || d.html || '';
   }
 
   function updateReaderToolbar() {
@@ -1648,7 +1642,6 @@
     S.readerPushed = false;
     S.selectedId = null;
     S.detail = null;
-    S.showImages = false;
     S.readerLoading = false;
     S.readerError = '';
     S.detailSeq++;
@@ -1669,8 +1662,12 @@
     renderReader();
     try {
       const theme = XM.effectiveTheme();
-      const detail = await api('/api/messages/' + id + '?images=0&theme=' + encodeURIComponent(theme));
+      const detail = await api('/api/messages/' + id + '?images=1&theme=' + encodeURIComponent(theme));
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
+      if (theme !== XM.effectiveTheme()) {
+        loadDetail(id);
+        return;
+      }
       S.detail = detail;
       S.readerLoading = false;
       renderReader();
@@ -1694,7 +1691,6 @@
       return;
     }
     S.selectedId = id;
-    S.showImages = false;
     S.readerError = '';
     document.body.classList.add('reading');
     pushReaderHistory();
@@ -1955,25 +1951,6 @@
     return await doAction(ids, 'delete');
   }
 
-  async function showImages() {
-    const d = S.detail;
-    if (!d || S.showImages || !d.has_remote_images) return;
-    const id = Number(d.id);
-    try {
-      const detail = await api('/api/messages/' + id + '?images=1&theme=' + encodeURIComponent(XM.effectiveTheme()));
-      if (!S.detail || Number(S.detail.id) !== id) return;
-      S.detail = detail;
-      S.showImages = true;
-      const frame = document.querySelector('#reader-pane iframe.email-frame');
-      if (frame) frame.srcdoc = detail.html_images || detail.html || '';
-      const banner = document.querySelector('#reader-pane .img-banner');
-      if (banner) banner.remove();
-      updateReaderToolbar();
-    } catch (e) {
-      if (e.status !== 401) toast(e.message || '加载图片失败', 'error', 3500);
-    }
-  }
-
   function revokePreviewUrl() {
     if (S.attPreviewUrl && window.URL && URL.revokeObjectURL) {
       try { URL.revokeObjectURL(S.attPreviewUrl); } catch (e) { /* ignore */ }
@@ -2078,14 +2055,15 @@
     renderSidebar();
     if (S.detail && Number(S.selectedId) === Number(S.detail.id)) {
       const id = Number(S.detail.id);
-      const images = S.showImages ? 1 : 0;
       const seq = ++themeRefetchSeq;
       try {
-        const detail = await api('/api/messages/' + id + '?images=' + images + '&theme=' + encodeURIComponent(XM.effectiveTheme()));
+        const detail = await api('/api/messages/' + id + '?images=1&theme=' + encodeURIComponent(XM.effectiveTheme()));
         if (seq !== themeRefetchSeq || !S.detail || Number(S.detail.id) !== id) return;
         S.detail = detail;
         const frame = document.querySelector('#reader-pane iframe.email-frame');
-        if (frame) frame.srcdoc = (images && detail.html_images) ? detail.html_images : (detail.html || '');
+        if (frame) frame.srcdoc = detail.html_images || detail.html || '';
+        const printLink = document.querySelector('#reader-pane .reader-menu a[href*="/print"]');
+        if (printLink) printLink.href = '/api/messages/' + id + '/print?images=1&theme=' + encodeURIComponent(XM.effectiveTheme());
       } catch (e) { /* ignore */ }
     }
     if (S.settingsOpen && XM.onSettingsThemeChanged) {
@@ -2119,7 +2097,6 @@
     }
     if (action === 'delete') { confirmDelete([d.id]); return; }
     if (action === 'copy-code') { copyText(d.code_value, '验证码已复制'); return; }
-    if (action === 'show-images') { showImages(); return; }
     if (action === 'toggle-recipients') {
       const box = el.closest('.sender-info').querySelector('.recipients-detail');
       if (!box) return;

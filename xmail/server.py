@@ -605,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(r"/api/messages/(\d+)/print", path)
         if m and method == "GET":
-            images = (qs.get("images") or ["0"])[0].lower() not in ("0", "false", "no")
+            images = (qs.get("images") or ["1"])[0].lower() not in ("0", "false", "no")
             theme = (qs.get("theme") or ["light"])[0]
             nonce = secrets.token_urlsafe(16)
             doc = svc.print_document(int(m.group(1)), images, theme, nonce)

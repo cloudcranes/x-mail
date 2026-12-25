@@ -134,7 +134,8 @@ def test_sanitizer_self_closing_skip_tags_do_not_stick():
 def test_sanitizer_styles_and_remote_images():
     html = (
         "<style>@import url(https://evil.example/a.css); body{background:url(javascript:alert(1));color:#123}</style>"
-        '<img src="https://cdn.example.com/a.png" alt="pic">'
+        '<img src="https://cdn.example.com/a.png" alt="pic" referrerpolicy="unsafe-url">'
+        '<img src="https://cdn.example.com/b.png" alt="track" referrerpolicy="origin">'
         '<img src="data:image/svg+xml;base64,PHN2Zz4=">'
         '<img src="data:image/png;base64,AAAA">'
     )
@@ -147,6 +148,11 @@ def test_sanitizer_styles_and_remote_images():
     assert "https://cdn.example.com/a.png" not in blocked.split("data-xmail-src=")[0]
     assert 'src="https://cdn.example.com/a.png"' in allowed
     assert "data-xmail-src" not in allowed
+    # 发件人提供的 referrerpolicy 一律覆盖为 no-referrer
+    assert "unsafe-url" not in blocked and "unsafe-url" not in allowed
+    assert 'referrerpolicy="origin"' not in blocked and 'referrerpolicy="origin"' not in allowed
+    assert blocked.count('referrerpolicy="no-referrer"') == 3
+    assert allowed.count('referrerpolicy="no-referrer"') == 3
     # svg data URI 被拒绝，png data URI 保留
     assert "svg+xml" not in allowed
     assert 'src="data:image/png;base64,AAAA"' in allowed
@@ -169,6 +175,10 @@ def test_render_email_document_csp():
     doc2 = parser.render_email_document("<p>hi</p>", allow_remote=True)
     assert "img-src data: https: http:;" in doc2
     assert "<script" not in doc
+    legacy = parser.render_email_document(
+        '<img src="https://cdn.example.com/x.png" referrerpolicy="unsafe-url">', allow_remote=True
+    )
+    assert "unsafe-url" not in legacy and 'referrerpolicy="no-referrer"' in legacy
 
 
 def test_dark_email_document_only_for_unstyled_bodies():

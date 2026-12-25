@@ -572,17 +572,32 @@ def test_attachments_zip_raw_and_print(web):
     assert ".eml" in r.headers["Content-Disposition"] and b"Subject:" in r.content
     assert s.get(base + "/api/messages/99999/raw").status_code == 404
 
+    # 打印默认加载远程图片，images=0 可切回拦截占位版
     r = s.get(base + f"/api/messages/{mid}/print", params={"theme": "light"})
     assert r.status_code == 200 and r.headers["Content-Type"].startswith("text/html")
     csp = r.headers["Content-Security-Policy"]
-    assert "default-src 'none'" in csp and "script-src 'nonce-" in csp and "img-src data:;" in csp
+    assert "default-src 'none'" in csp and "script-src 'nonce-" in csp and "img-src data: https: http:" in csp
     assert "window.print()" in r.text and "季度报表 &lt;草稿&gt;" in r.text
+    assert re.search(r'(?<!data-xmail-)src="https://cdn\.example\.com/chart\.png"', r.text)
+    assert '<html lang="zh-CN" data-xmail-theme="dark">' not in r.text
+    r = s.get(base + f"/api/messages/{mid}/print", params={"images": "0", "theme": "light"})
+    assert "img-src data:;" in r.headers["Content-Security-Policy"]
     assert 'data-xmail-src="https://cdn.example.com/chart.png"' in r.text
     assert re.search(r'(?<!data-xmail-)src="https?://', r.text) is None
-    assert '<html lang="zh-CN" data-xmail-theme="dark">' not in r.text
     r = s.get(base + f"/api/messages/{mid}/print", params={"images": "1", "theme": "dark"})
     assert '<html lang="zh-CN" data-xmail-theme="dark">' in r.text and "img-src data: https: http:" in r.headers["Content-Security-Policy"]
     assert re.search(r'(?<!data-xmail-)src="https://cdn\.example\.com/chart\.png"', r.text)
+    # 存量邮件中残留的发件人 referrerpolicy 渲染时也强制覆盖
+    svc.db.execute(
+        "UPDATE messages SET body_html=replace(body_html, 'referrerpolicy=\"no-referrer\"', 'referrerpolicy=\"unsafe-url\"'), "
+        "body_html_images=replace(body_html_images, 'referrerpolicy=\"no-referrer\"', 'referrerpolicy=\"unsafe-url\"') WHERE id=?",
+        (mid,),
+    )
+    detail_legacy = s.get(base + f"/api/messages/{mid}").json()
+    assert "unsafe-url" not in detail_legacy["html"] and "unsafe-url" not in detail_legacy["html_images"]
+    assert 'referrerpolicy="no-referrer"' in detail_legacy["html_images"]
+    r = s.get(base + f"/api/messages/{mid}/print", params={"theme": "light"})
+    assert "unsafe-url" not in r.text and 'referrerpolicy="no-referrer"' in r.text
     assert s.get(base + f"/api/messages/{mid}/print", params={"theme": "blue"}).status_code == 400
     assert s.get(base + "/api/messages/99999/print").status_code == 404
 

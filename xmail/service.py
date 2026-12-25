@@ -28,7 +28,7 @@ from .db import Database
 from .events import EventBus
 from .imap_client import MailError, describe_error
 from .oauth import PROVIDERS as OAUTH_PROVIDERS, GraphError, OAuthError, OAuthManager, graph_send_mail
-from .parser import extract_attachment, extract_attachments, render_email_document, sanitize_email_html, strip_html, text_to_html
+from .parser import extract_attachment, extract_attachments, force_img_no_referrer, render_email_document, sanitize_email_html, strip_html, text_to_html
 from .providers import ACCOUNT_COLORS, PROVIDERS, detect_provider, provider_public
 from .rules import RuleEngine, RuleNotFound
 from .store import _remove_raw, delete_message_rows, ingest_message, raw_abs
@@ -1057,9 +1057,9 @@ class MailService:
             raise ApiError("无效的主题")
         row = self._message_row(message_id)
         if images and row["body_html_images"]:
-            fragment = row["body_html_images"]
+            fragment = force_img_no_referrer(row["body_html_images"])
         else:
-            fragment = row["body_html"] or text_to_html(row["body_text"])
+            fragment = force_img_no_referrer(row["body_html"] or text_to_html(row["body_text"]))
 
         def addrs(raw_json: str) -> str:
             try:
