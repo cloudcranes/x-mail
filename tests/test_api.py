@@ -414,6 +414,7 @@ def test_promo_hidden_from_main_views_and_scope_actions(web):
     keep_thread = threaded["items"][1]
     assert keep_thread["thread_key"] == tk and keep_thread["thread_count"] == 1
     assert keep_thread["thread_ids"] == [m_keep] and keep_thread["thread_unread"] == 1
+    assert keep_thread["thread_unread_ids"] == [m_keep]
     assert keep_thread["thread_flagged"] is False
     exp = s.get(web.base + "/api/messages", params={"thread": tk}).json()
     assert [i["id"] for i in exp["items"]] == [m_keep] and exp["total"] == 1 and exp["unread_total"] == 1
@@ -427,6 +428,7 @@ def test_promo_hidden_from_main_views_and_scope_actions(web):
     assert [i["id"] for i in promo_threaded["items"]] == [m_other_promo, m_promo_unread, m_promo_seen]
     tp = promo_threaded["items"][1]
     assert tp["thread_count"] == 1 and tp["thread_ids"] == [m_promo_unread]
+    assert tp["thread_unread_ids"] == [m_promo_unread]
     assert tp["thread_flagged"] is True and tp["thread_unread"] == 1
     unread_threaded = s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread"}).json()
     assert unread_threaded["total"] == 2 and unread_threaded["message_total"] == 2
@@ -856,8 +858,12 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
     assert first["thread_key"] and len(first["thread_key"]) == 24
     assert first["thread_count"] == 3 and first["thread_unread"] == 2 and first["thread_flagged"] is False
     assert first["thread_ids"] == [t1, t2, t3]
+    assert first["thread_unread_ids"] == [t1, t3]
+    assert th["items"][1]["thread_unread_ids"] == [t4]
     assert th["items"][3]["thread_count"] == 1 and th["items"][3]["thread_ids"] == [n1]
+    assert th["items"][3]["thread_unread_ids"] == [n1]
     assert th["items"][2]["thread_count"] == 1  # 跨账户同主题不合并
+    assert th["items"][2]["thread_unread_ids"] == [t5]
 
     exp = s.get(web.base + "/api/messages", params={"thread": first["thread_key"]}).json()
     assert [i["id"] for i in exp["items"]] == [t1, t2, t3] and exp["total"] == 3 and exp["unread_total"] == 2
@@ -866,6 +872,7 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
     un = s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread"}).json()
     un_first = next(i for i in un["items"] if i["thread_key"] == first["thread_key"])
     assert un_first["thread_count"] == 2 and un_first["thread_ids"] == [t1, t3] and un_first["thread_unread"] == 2
+    assert un_first["thread_unread_ids"] == [t1, t3]
     assert un["total"] == 5 and un["message_total"] == 6 and un["unread_total"] == 6
     assert s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread", "category": "bill"}).json()["unread_total"] == 1
     # 展开会话与列表保持同一分类范围，避免分类内一键已读后残留其他分类的未读子项
@@ -896,6 +903,17 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
         "inbox": 7, "unread": 6, "starred": 0, "attachments": 0,
         "sent": 0, "archive": 0, "junk": 0, "trash": 0,
     }
+
+    # 打开会话摘要时按 thread_unread_ids 整体标为已读：即使最新一封已读，其余未读也能清除
+    act = lambda ids, action: s.post(web.base + "/api/messages/action", json={"ids": ids, "action": action})
+    assert act([t1], "read").json() == {"ok": True, "updated": 1}
+    th_latest_read = s.get(web.base + "/api/messages", params={"threads": "1"}).json()["items"][0]
+    assert th_latest_read["id"] == t1 and th_latest_read["seen"] is True
+    assert th_latest_read["thread_unread"] == 1 and th_latest_read["thread_unread_ids"] == [t3]
+    assert act(th_latest_read["thread_unread_ids"], "read").json() == {"ok": True, "updated": 1}
+    th_done = s.get(web.base + "/api/messages", params={"threads": "1"}).json()["items"][0]
+    assert th_done["thread_unread"] == 0 and th_done["thread_unread_ids"] == []
+    assert s.get(web.base + "/api/overview").json()["counts"]["unread"] == 4
 
 
 def test_dark_theme_detail_keeps_styled_html(web):

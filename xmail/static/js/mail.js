@@ -107,6 +107,11 @@
     if (item && Array.isArray(item.thread_ids) && item.thread_ids.length) return item.thread_ids.map(Number);
     return item ? [Number(item.id)] : [];
   }
+  function summaryUnreadIds(item) {
+    if (item && Array.isArray(item.thread_unread_ids)) return item.thread_unread_ids.map(Number);
+    if (item && !item.seen) return [Number(item.id)];
+    return [];
+  }
   function itemUnread(item) {
     if (isThreadItem(item)) return (Number(item.thread_unread) || 0) > 0;
     return !item.seen;
@@ -1626,6 +1631,37 @@
     return eff;
   }
 
+  function applyThreadReadOptimistic(thread, ids) {
+    const eff = { unread: 0, scopeUnread: 0, starred: 0, changed: 0, acc: {} };
+    const n = (ids || []).length;
+    if (!thread || !n) return eff;
+    const counts = S.overview.counts || (S.overview.counts = {});
+    const affectsOverview = INBOX_VIEWS.has(S.view) && thread.category !== 'promo';
+    thread.seen = true;
+    thread.thread_unread = Math.max(0, (Number(thread.thread_unread) || 0) - n);
+    eff.scopeUnread -= n;
+    eff.changed = n;
+    if (affectsOverview) {
+      eff.unread -= n;
+      eff.acc[thread.account_id] = (eff.acc[thread.account_id] || 0) - n;
+    }
+    S.unreadTotal = Math.max(0, (S.unreadTotal || 0) - n);
+    counts.unread = Math.max(0, (counts.unread || 0) - n);
+    Object.keys(eff.acc).forEach((aid) => {
+      const a = accountById(Number(aid));
+      if (a) a.unread = Math.max(0, (a.unread || 0) - n);
+    });
+    const setIds = new Set((ids || []).map(Number));
+    const kids = (Array.isArray(S.threadChildren[thread.thread_key]) ? S.threadChildren[thread.thread_key] : [])
+      .filter((k) => Number(k.id) !== Number(thread.id));
+    kids.forEach((k) => { if (setIds.has(Number(k.id))) k.seen = true; });
+    if (S.detail && (setIds.has(Number(S.detail.id)) || Number(S.detail.id) === Number(thread.id))) S.detail.seen = true;
+    stateVersion++;
+    patchRowDom(Number(thread.id), false);
+    kids.forEach((k) => { if (setIds.has(Number(k.id))) patchRowDom(Number(k.id), true); });
+    return eff;
+  }
+
   function removeLocalRows(ids) {
     const set = new Set(ids.map(Number));
     const listEl = $id('message-list');
@@ -2039,15 +2075,30 @@
   async function markReadOnOpen(id) {
     id = Number(id);
     const loc = findRow(id);
-    if (!loc || loc.item.seen) return;
-    const eff = applyOptimistic([id], 'read');
-    if (!eff.changed) return;
+    if (!loc) {
+      // 当前列表未加载该邮件（如直接打开链接）：仍按详情状态标记已读
+      if (S.detail && Number(S.detail.id) === id && !S.detail.seen) await toggleFlag(id, 'read');
+      return;
+    }
+    const item = loc.item;
+    const isThreadSummary = !loc.child && isThreadItem(item) && (Number(item.thread_count) || 0) > 1;
+    let ids = [id];
+    if (isThreadSummary) {
+      ids = summaryUnreadIds(item);
+      if (!ids.length) return;
+      const eff = applyThreadReadOptimistic(item, ids);
+      if (!eff.changed) return;
+    } else {
+      if (item.seen) return;
+      const eff = applyOptimistic([id], 'read');
+      if (!eff.changed) return;
+    }
     renderSidebar();
     renderListHeader();
     updateReaderToolbar();
     try {
       markLocalChange();
-      await api('/api/messages/action', { method: 'POST', body: { ids: [id], action: 'read' } });
+      await api('/api/messages/action', { method: 'POST', body: { ids, action: 'read' } });
     } catch (e) {
       if (e.status !== 401) toast(e.message || '标记已读失败', 'error', 4000);
       await refreshAfterMutation();

@@ -652,15 +652,19 @@ class MailService:
         )
         keys = [str(r["thread_key"]) for r in rows if r["thread_key"]]
         ids_by_key: dict[str, list[int]] = {}
+        unread_by_key: dict[str, list[int]] = {}
         if keys:
             marks = ",".join("?" for _ in keys)
             id_rows = self.db.query(
-                f"SELECT m.id, m.thread_key FROM messages m WHERE {query_where} AND m.thread_key IN ({marks}) "
+                f"SELECT m.id, m.thread_key, m.seen FROM messages m WHERE {query_where} AND m.thread_key IN ({marks}) "
                 "ORDER BY m.date_ts DESC, m.id DESC",
                 [*query_params, *keys],
             )
             for r in id_rows:
-                ids_by_key.setdefault(str(r["thread_key"]), []).append(int(r["id"]))
+                tk = str(r["thread_key"])
+                ids_by_key.setdefault(tk, []).append(int(r["id"]))
+                if not r["seen"]:
+                    unread_by_key.setdefault(tk, []).append(int(r["id"]))
         items = []
         for r in rows:
             item = self._list_item(r)
@@ -670,6 +674,7 @@ class MailService:
             item["thread_unread"] = int(r["thread_unread"])
             item["thread_flagged"] = bool(r["thread_flagged"])
             item["thread_ids"] = ids_by_key.get(tk, [int(r["id"])]) if tk else [int(r["id"])]
+            item["thread_unread_ids"] = unread_by_key.get(tk, []) if tk else ([] if r["seen"] else [int(r["id"])])
             items.append(item)
         return {
             "items": items,
