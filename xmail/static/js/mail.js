@@ -1202,7 +1202,15 @@
       next.remove();
       next = after;
     }
-    if (threadExpanded(item)) {
+    const expanded = threadExpanded(item);
+    const toggle = summary.querySelector('[data-thread-toggle]');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      toggle.setAttribute('aria-label', expanded ? '收起会话' : '展开会话');
+      toggle.title = expanded ? '收起会话' : '展开会话';
+      toggle.innerHTML = I(expanded ? 'chevron-up' : 'chevron-down', 'ic-sm');
+    }
+    if (expanded) {
       const html = threadChildrenHtml(item);
       if (html) summary.insertAdjacentHTML('afterend', html);
     }
