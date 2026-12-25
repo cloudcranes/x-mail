@@ -6,4 +6,5 @@ venv/
 .env
 data/
 data-demo/
+bench-results/
 *.log

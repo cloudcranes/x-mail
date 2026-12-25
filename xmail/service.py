@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import email.policy
+import hashlib
 import html as html_lib
 import io
 import json
@@ -24,7 +25,7 @@ from typing import Any
 import unicodedata
 from urllib.parse import urlsplit
 
-from . import imap_client, net_guard, query as querymod, smtp_client
+from . import imap_client, net_guard, query as querymod, render_cache, smtp_client
 from .classifier import CATEGORIES, CATEGORY_LABELS
 from .config import Config
 from .crypto import Crypto
@@ -42,7 +43,7 @@ from .rules import RuleEngine, RuleNotFound
 from .search import SearchIndex
 from .store import _remove_raw, delete_message_rows, ingest_message, raw_abs
 from .sync import SyncManager
-from .worker import JobRunner, cancel_job, cancel_jobs, enqueue as enqueue_job
+from .worker import JobRunner, cancel_job, cancel_jobs, enqueue as enqueue_job, enqueue_many as enqueue_jobs
 
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_TOTAL_ATTACHMENTS = 25 * 1024 * 1024
@@ -132,42 +133,46 @@ class MailService:
         return out
 
     def list_accounts(self) -> list[dict[str, Any]]:
-        rows = self.db.query("SELECT * FROM accounts ORDER BY id")
         now = self._now()
-        counts = {
-            int(r["account_id"]): (int(r["total"]), int(r["unread"]))
-            for r in self.db.query(
-                "SELECT account_id, COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread "
-                "FROM messages WHERE folder_role='inbox' AND category<>'promo' "
-                "AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY account_id",
-                (now,),
-            )
-        }
-        out = []
-        for r in rows:
-            total, unread = counts.get(int(r["id"]), (0, 0))
-            out.append(self.account_public(r, unread=unread, total=total))
-        return out
+        rows = self.db.query(
+            "SELECT a.*, COALESCE(c.total, 0) AS xmail_total, COALESCE(c.unread, 0) AS xmail_unread "
+            "FROM accounts a LEFT JOIN ("
+            "SELECT account_id, COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END), 0) AS unread "
+            "FROM messages WHERE folder_role='inbox' AND category<>'promo' "
+            "AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY account_id"
+            ") c ON c.account_id=a.id ORDER BY a.id",
+            (now,),
+        )
+        return [
+            self.account_public(r, unread=int(r["xmail_unread"] or 0), total=int(r["xmail_total"] or 0))
+            for r in rows
+        ]
 
     def overview(self) -> dict[str, Any]:
         accounts = self.list_accounts()
         now = self._now()
-        inbox_counts = self.db.query_one(
-            "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread, "
-            "COALESCE(SUM(CASE WHEN flagged=1 THEN 1 ELSE 0 END),0) AS starred, "
-            "COALESCE(SUM(CASE WHEN has_attachments=1 THEN 1 ELSE 0 END),0) AS attachments "
-            "FROM messages WHERE folder_role='inbox' AND category<>'promo' "
-            "AND (snoozed_until IS NULL OR snoozed_until <= ?)",
-            (now,),
-        )
         cat_rows = self.db.query(
-            "SELECT category, COUNT(*) AS c FROM messages WHERE folder_role='inbox' "
+            "SELECT category, COUNT(*) AS c, "
+            "COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END), 0) AS unread, "
+            "COALESCE(SUM(CASE WHEN flagged=1 THEN 1 ELSE 0 END), 0) AS starred, "
+            "COALESCE(SUM(CASE WHEN has_attachments=1 THEN 1 ELSE 0 END), 0) AS attachments "
+            "FROM messages WHERE folder_role='inbox' "
             "AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY category",
             (now,),
         )
         categories = {c: 0 for c in CATEGORIES}
+        inbox_total = inbox_unread = inbox_starred = inbox_attachments = 0
         for r in cat_rows:
-            categories[r["category"]] = int(r["c"])
+            cat = str(r["category"])
+            count = int(r["c"])
+            categories[cat] = count
+            if cat == "promo":
+                continue
+            inbox_total += count
+            inbox_unread += int(r["unread"])
+            inbox_starred += int(r["starred"])
+            inbox_attachments += int(r["attachments"])
         role_rows = self.db.query("SELECT folder_role, COUNT(*) AS c FROM messages GROUP BY folder_role")
         role_totals = {str(r["folder_role"]): int(r["c"]) for r in role_rows}
         folder_rows = self.db.query(
@@ -201,10 +206,10 @@ class MailService:
         return {
             "accounts": accounts,
             "counts": {
-                "inbox": int(inbox_counts["total"]),
-                "unread": int(inbox_counts["unread"]),
-                "starred": int(inbox_counts["starred"]),
-                "attachments": int(inbox_counts["attachments"]),
+                "inbox": inbox_total,
+                "unread": inbox_unread,
+                "starred": inbox_starred,
+                "attachments": inbox_attachments,
                 "sent": role_totals.get("sent", 0),
                 "archive": role_totals.get("archive", 0),
                 "junk": role_totals.get("junk", 0),
@@ -339,12 +344,13 @@ class MailService:
 
     def list_labels(self) -> dict[str, Any]:
         rows = self.db.query(
-            "SELECT l.*, "
-            "(SELECT COUNT(*) FROM message_labels ml JOIN messages m ON m.id=ml.message_id "
-            " WHERE ml.label_id=l.id AND m.folder_role<>'trash') AS total, "
-            "(SELECT COUNT(*) FROM message_labels ml JOIN messages m ON m.id=ml.message_id "
-            " WHERE ml.label_id=l.id AND m.folder_role<>'trash' AND m.seen=0) AS unread "
-            "FROM labels l ORDER BY lower(l.name), l.id"
+            "SELECT l.*, COALESCE(agg.total, 0) AS total, COALESCE(agg.unread, 0) AS unread "
+            "FROM labels l LEFT JOIN ("
+            "SELECT ml.label_id AS label_id, COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN m.seen=0 THEN 1 ELSE 0 END), 0) AS unread "
+            "FROM message_labels ml JOIN messages m ON m.id=ml.message_id "
+            "WHERE m.folder_role<>'trash' GROUP BY ml.label_id"
+            ") agg ON agg.label_id=l.id ORDER BY lower(l.name), l.id"
         )
         out = []
         for r in rows:
@@ -416,7 +422,7 @@ class MailService:
     MAX_VIEWS = 50
     _ICON_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
-    def _view_public(self, row: Any) -> dict[str, Any]:
+    def _view_public(self, row: Any, known_label_ids: set[int] | None = None) -> dict[str, Any]:
         try:
             raw = json.loads(row["filters_json"] or "{}")
             norm = querymod.normalize_filters(raw)
@@ -433,9 +439,12 @@ class MailService:
                         label_ids.append(int(v))
         missing: list[int] = []
         if label_ids:
-            marks = ",".join("?" for _ in label_ids)
-            found = {int(r["id"]) for r in self.db.query(f"SELECT id FROM labels WHERE id IN ({marks})", label_ids)}
-            missing = [i for i in label_ids if i not in found]
+            if known_label_ids is None:
+                marks = ",".join("?" for _ in label_ids)
+                known_label_ids = {
+                    int(r["id"]) for r in self.db.query(f"SELECT id FROM labels WHERE id IN ({marks})", label_ids)
+                }
+            missing = [i for i in label_ids if i not in known_label_ids]
         scope = str(row["scope"] or "inbox")
         return {
             "id": int(row["id"]),
@@ -454,7 +463,8 @@ class MailService:
 
     def list_views(self) -> dict[str, Any]:
         rows = self.db.query("SELECT * FROM views ORDER BY position, id")
-        return {"views": [self._view_public(r) for r in rows]}
+        known_labels = {int(r["id"]) for r in self.db.query("SELECT id FROM labels")}
+        return {"views": [self._view_public(r, known_labels) for r in rows]}
 
     def _view_row(self, view_id: int) -> Any:
         row = self.db.query_one("SELECT * FROM views WHERE id=?", (int(view_id),))
@@ -1007,6 +1017,8 @@ class MailService:
         "m.has_attachments, m.code_value, m.category, m.seen, m.flagged, m.size, m.uid IS NOT NULL AS remote, "
         "m.snoozed_until, m.notify_suppressed"
     )
+    _ACTION_COLUMNS = "id, account_id, folder, folder_role, uid, raw_path"
+    _ACTION_COLUMNS_M = "m.id, m.account_id, m.folder, m.folder_role, m.uid, m.raw_path"
 
     def _list_item(self, r: Any) -> dict[str, Any]:
         return {
@@ -1204,7 +1216,11 @@ class MailService:
             f"SELECT COUNT(DISTINCT {gkey}) FROM messages m WHERE {query_where}", query_params, default=0,
         ))
         rparams = list(rank_params or [])
-        filtered = f"filtered AS (SELECT m.*" + (f", {rank_expr} AS xmail_rank" if rank_expr else "") + f" FROM messages m WHERE {query_where})"
+        filtered = (
+            f"filtered AS (SELECT {self._LIST_COLUMNS}, m.thread_key"
+            + (f", {rank_expr} AS xmail_rank" if rank_expr else "")
+            + f" FROM messages m WHERE {query_where})"
+        )
         ranked_extra = ""
         if rank_expr:
             ranked_extra = f", MIN(xmail_rank) OVER (PARTITION BY {gkey}) AS thread_rank"
@@ -1317,6 +1333,9 @@ class MailService:
             "sender_email": sender,
         }
 
+    def clear_render_cache(self) -> None:
+        render_cache.clear()
+
     def get_message(
         self, message_id: int, *, images: bool | None = None, theme: str = "light", compact: bool = False,
     ) -> dict[str, Any]:
@@ -1326,12 +1345,39 @@ class MailService:
         if row is None:
             raise ApiError("邮件不存在", 404)
         account = self.db.query_one("SELECT * FROM accounts WHERE id=?", (row["account_id"],))
-        raw_blocked = row["body_html"] or text_to_html(row["body_text"])
-        blocked_fragment = harden_blocked_fragment(raw_blocked)
-        allowed_fragment = row["body_html_images"] or blocked_fragment
+        body_html = row["body_html"] or ""
+        body_text = row["body_text"] or ""
+        body_images = row["body_html_images"] or ""
+        content_key = hashlib.sha1(
+            b"\0".join(
+                (body_html.encode("utf-8", "replace"), body_text.encode("utf-8", "replace"),
+                 body_images.encode("utf-8", "replace"))
+            )
+        ).hexdigest()
+        prep = render_cache.get(("prep", content_key))
+        if prep is None:
+            raw_blocked = body_html or text_to_html(body_text)
+            blocked_fragment = harden_blocked_fragment(raw_blocked)
+            allowed_fragment = body_images or blocked_fragment
+            remote_count = remote_resource_count(raw_blocked, allowed_fragment)
+            plain_text = body_text or strip_html(body_html)[:20000]
+            prep = (blocked_fragment, allowed_fragment, remote_count, plain_text)
+            render_cache.put(
+                ("prep", content_key), prep,
+                len(blocked_fragment) + len(allowed_fragment) + len(plain_text) + 64,
+            )
+        blocked_fragment, allowed_fragment, remote_count, plain_text = prep
         fragment_images = allowed_fragment
-        remote_count = remote_resource_count(raw_blocked, row["body_html_images"] or allowed_fragment)
         should_load, image_state = self._image_loading(row, images)
+
+        def render_doc(allow_remote: bool, fragment: str) -> str:
+            key = ("doc", content_key, theme, allow_remote)
+            cached = render_cache.get(key)
+            if cached is not None:
+                return cached
+            doc = render_email_document(fragment, allow_remote=allow_remote, theme=theme)
+            render_cache.put(key, doc, len(doc))
+            return doc
         try:
             to_list = json.loads(row["recipients_to"] or "[]")
             cc_list = json.loads(row["recipients_cc"] or "[]")
@@ -1369,9 +1415,9 @@ class MailService:
         }
         if not compact:
             out["body_text"] = row["body_text"]
-        out["plain_text"] = row["body_text"] or strip_html(row["body_html"] or "")[:20000]
+        out["plain_text"] = plain_text
         if not compact or not should_load:
-            out["html"] = render_email_document(blocked_fragment, allow_remote=False, theme=theme)
+            out["html"] = render_doc(False, blocked_fragment)
         blocked = bool(not should_load and remote_count > 0)
         out.update({
             "has_remote_images": remote_count > 0,
@@ -1394,7 +1440,7 @@ class MailService:
             "account": self.account_public(account) if account else None,
         })
         if should_load:
-            out["html_images"] = render_email_document(fragment_images, allow_remote=True, theme=theme)
+            out["html_images"] = render_doc(True, fragment_images)
         return out
 
     def set_sender_images_allowed(self, message_id: int, allow: Any = True) -> dict[str, Any]:
@@ -1615,7 +1661,8 @@ class MailService:
             base_sql = " AND ".join(where)
             total_need = int(self.db.scalar(f"SELECT COUNT(*) FROM messages m WHERE {base_sql}", where_args, default=0))
             rows = self.db.query(
-                f"SELECT m.* FROM messages m WHERE {base_sql} ORDER BY m.date_ts DESC, m.id DESC LIMIT 200",
+                f"SELECT {self._ACTION_COLUMNS_M} FROM messages m WHERE {base_sql} "
+                "ORDER BY m.date_ts DESC, m.id DESC LIMIT 200",
                 where_args,
             )
             remaining = max(0, total_need - len(rows))
@@ -1643,7 +1690,7 @@ class MailService:
             for i in range(0, len(clean_ids), 200):
                 chunk = clean_ids[i:i + 200]
                 placeholders = ",".join("?" for _ in chunk)
-                rows.extend(self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", chunk))
+                rows.extend(self.db.query(f"SELECT {self._ACTION_COLUMNS} FROM messages WHERE id IN ({placeholders})", chunk))
             if not rows:
                 raise ApiError("邮件不存在", 404)
         if action in ("add_label", "remove_label"):
@@ -1704,6 +1751,16 @@ class MailService:
         if clear_snooze:
             cancel_job(self.db, f"snooze:{int(m['id'])}")
 
+    def _move_local_rows(
+        self, msgs: list[Any], dest_name: str, dest_role: str,
+        located_map: dict[int, tuple[int, int]] | None = None,
+    ) -> None:
+        located_map = located_map or {}
+        with self.db.tx():
+            for m in msgs:
+                located = located_map.get(int(m["uid"])) if m["uid"] is not None else None
+                self._move_local_row(m, dest_name, dest_role, located)
+
     def _apply_action_rows(self, rows: list[Any], action: str, target_name: str = "") -> tuple[int, int]:
         accounts = {int(r["id"]): r for r in self.db.query("SELECT * FROM accounts")}
         updated = 0
@@ -1729,10 +1786,11 @@ class MailService:
                 flag, add, set_sql = flag_ops[action]
                 if not remote:
                     now = self.db.now()
-                    self.db.executemany(
-                        f"UPDATE messages SET {set_sql}, updated_at=? WHERE id=?",
-                        [(now, m["id"]) for m in msgs],
-                    )
+                    with self.db.tx() as conn:
+                        conn.executemany(
+                            f"UPDATE messages SET {set_sql}, updated_at=? WHERE id=?",
+                            [(now, m["id"]) for m in msgs],
+                        )
                     updated += len(msgs)
                     continue
                 imap = None
@@ -1741,10 +1799,11 @@ class MailService:
                     imap_client.select_folder(imap, folder)
                     imap_client.store_flag_many(imap, [int(m["uid"]) for m in msgs], flag, add)
                     now = self.db.now()
-                    self.db.executemany(
-                        f"UPDATE messages SET {set_sql}, updated_at=? WHERE id=?",
-                        [(now, m["id"]) for m in msgs],
-                    )
+                    with self.db.tx() as conn:
+                        conn.executemany(
+                            f"UPDATE messages SET {set_sql}, updated_at=? WHERE id=?",
+                            [(now, m["id"]) for m in msgs],
+                        )
                     updated += len(msgs)
                 except (MailError, OAuthError, ValueError) as exc:
                     raise ApiError(str(exc), 502) from exc
@@ -1765,8 +1824,7 @@ class MailService:
                             raise ApiError(str(exc), 502) from exc
                         finally:
                             self._close_imap(imap)
-                    for m in permanent:
-                        self._delete_local_message(m)
+                    delete_message_rows(self.db, self.data_dir, permanent)
                     updated += len(permanent)
                 if normal:
                     trash = self._trash_target(acc)
@@ -1781,18 +1839,19 @@ class MailService:
                         try:
                             imap = self._open_action_imap(acc)
                             imap_client.select_folder(imap, folder)
-                            for m in normal:
-                                located = None
-                                if m["folder"].lower() != trash_name.lower():
-                                    located = imap_client.move_selected(imap, int(m["uid"]), trash_name)
-                                self._move_local_row(m, trash_name, trash_role, located)
+                            move_msgs = [
+                                m for m in normal if (m["folder"] or "").lower() != trash_name.lower()
+                            ]
+                            located_map = imap_client.move_many_selected(
+                                imap, [int(m["uid"]) for m in move_msgs], trash_name
+                            ) if move_msgs else {}
+                            self._move_local_rows(normal, trash_name, trash_role, located_map)
                         except (MailError, OAuthError, ValueError) as exc:
                             raise ApiError(str(exc), 502) from exc
                         finally:
                             self._close_imap(imap)
                     else:
-                        for m in normal:
-                            self._move_local_row(m, trash_name, trash_role)
+                        self._move_local_rows(normal, trash_name, trash_role)
                     updated += len(normal)
                 continue
             # 归档 / 垃圾邮件 / 非垃圾邮件 / 移动到指定文件夹
@@ -1819,11 +1878,11 @@ class MailService:
                         skipped += len(msgs)
                         continue
                     dest_name, dest_role = dest
-                    for m in msgs:
-                        located = None
-                        if m["folder"].lower() != dest_name.lower():
-                            located = imap_client.move_selected(imap, int(m["uid"]), dest_name)
-                        self._move_local_row(m, dest_name, dest_role, located)
+                    move_msgs = [m for m in msgs if (m["folder"] or "").lower() != dest_name.lower()]
+                    located_map = imap_client.move_many_selected(
+                        imap, [int(m["uid"]) for m in move_msgs], dest_name
+                    ) if move_msgs else {}
+                    self._move_local_rows(msgs, dest_name, dest_role, located_map)
                     updated += len(msgs)
                 except (MailError, OAuthError, ValueError) as exc:
                     raise ApiError(str(exc), 502) from exc
@@ -1836,8 +1895,7 @@ class MailService:
                 skipped += len(msgs)
                 continue
             dest_name, dest_role = dest
-            for m in msgs:
-                self._move_local_row(m, dest_name, dest_role)
+            self._move_local_rows(msgs, dest_name, dest_role)
             updated += len(msgs)
         return updated, skipped
 
@@ -1903,7 +1961,7 @@ class MailService:
         for i in range(0, len(clean_ids), 200):
             chunk = clean_ids[i:i + 200]
             placeholders = ",".join("?" for _ in chunk)
-            rows.extend(self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", chunk))
+            rows.extend(self.db.query(f"SELECT id FROM messages WHERE id IN ({placeholders})", chunk))
         if not rows:
             raise ApiError("邮件不存在", 404)
         return rows
@@ -1934,14 +1992,15 @@ class MailService:
         now = self._now()
         row_ids = sorted({int(r["id"]) for r in rows})
         with self.db.tx() as conn:
-            for mid in row_ids:
-                conn.execute(
-                    "UPDATE messages SET snoozed_until=?, updated_at=? WHERE id=?", (until_ts, now, mid)
-                )
-                enqueue_job(
-                    self.db, "snooze", {"message_id": mid, "until": until_ts},
-                    run_at=until_ts, dedupe_key=f"snooze:{mid}", now=now, conn=conn,
-                )
+            conn.executemany(
+                "UPDATE messages SET snoozed_until=?, updated_at=? WHERE id=?",
+                [(until_ts, now, mid) for mid in row_ids],
+            )
+            enqueue_jobs(
+                self.db, "snooze",
+                [({"message_id": mid, "until": until_ts}, f"snooze:{mid}", until_ts) for mid in row_ids],
+                now=now, conn=conn,
+            )
         self.events.publish("change", {"scope": "messages", "action": "snooze", "ids": row_ids, "until": until_ts})
         self.worker.wake()
         return {"ok": True, "updated": len(row_ids), "until": until_ts}
@@ -1951,10 +2010,10 @@ class MailService:
         now = self._now()
         row_ids = sorted({int(r["id"]) for r in rows})
         with self.db.tx() as conn:
-            for mid in row_ids:
-                conn.execute(
-                    "UPDATE messages SET snoozed_until=NULL, updated_at=? WHERE id=?", (now, mid)
-                )
+            conn.executemany(
+                "UPDATE messages SET snoozed_until=NULL, updated_at=? WHERE id=?",
+                [(now, mid) for mid in row_ids],
+            )
             cancel_jobs(self.db, [f"snooze:{mid}" for mid in row_ids])
         self.events.publish("change", {"scope": "messages", "action": "unsnooze", "ids": row_ids})
         return {"ok": True, "updated": len(row_ids)}

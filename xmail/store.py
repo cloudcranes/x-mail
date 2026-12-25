@@ -10,6 +10,7 @@ from typing import Any
 
 from .db import Database
 from .parser import parse_raw_message, thread_key_for
+from .refs import KIND_MESSAGE_ID, KIND_REFERENCE, own_message_ref, reference_tokens, rows_for_message
 
 
 def _folder_key(folder: str) -> str:
@@ -48,40 +49,36 @@ def resolve_thread_key(
     existing_key: str = "",
 ) -> str:
     """F1：优先按 References/In-Reply-To 归并会话；无可用引用时回退主题分组。"""
-    ref_ids: list[str] = []
-    seen: set[str] = set()
-    for token in (parsed.get("refs", "") + " " + parsed.get("in_reply_to", "")).split():
-        low = token.strip().lower()
-        if low and low not in seen:
-            seen.add(low)
-            ref_ids.append(low)
+    ref_ids = reference_tokens(parsed.get("refs", ""), parsed.get("in_reply_to", ""))
     matched: list[tuple[int, str]] = []
 
-    ref_ids = ref_ids[:30]
     if ref_ids:
         placeholders = ",".join("?" for _ in ref_ids)
         params: list[Any] = [int(account_id), *ref_ids]
         sql = (
-            f"SELECT id, thread_key, date_ts FROM messages "
-            f"WHERE account_id=? AND lower(message_id) IN ({placeholders})"
+            "SELECT m.id, m.thread_key, m.date_ts FROM message_refs r "
+            "JOIN messages m ON m.id=r.msg_id "
+            f"WHERE r.account_id=? AND r.kind={KIND_MESSAGE_ID} AND r.ref IN ({placeholders})"
         )
         if existing_id is not None:
-            sql += " AND id<>?"
+            sql += " AND r.msg_id<>?"
             params.append(int(existing_id))
         for row in db.query(sql, params):
             if row["thread_key"]:
                 matched.append((int(row["date_ts"] or 0), str(row["thread_key"])))
 
-    own_mid = (parsed.get("message_id") or "").strip().lower()
+    own_mid = own_message_ref(parsed.get("message_id", ""))
     if own_mid:
-        padded = f" {own_mid} "
-        params = [int(account_id), int(existing_id) if existing_id is not None else 0, padded, padded]
-        rows = db.query(
-            "SELECT id, thread_key, date_ts FROM messages WHERE account_id=? AND id<>? AND ("
-            "instr(' '||lower(in_reply_to)||' ', ?)>0 OR instr(' '||lower(refs)||' ', ?)>0)",
-            params,
+        params = [int(account_id), own_mid]
+        sql = (
+            "SELECT m.id, m.thread_key, m.date_ts FROM message_refs r "
+            "JOIN messages m ON m.id=r.msg_id "
+            f"WHERE r.account_id=? AND r.kind={KIND_REFERENCE} AND r.ref=?"
         )
-        for row in rows:
+        if existing_id is not None:
+            sql += " AND r.msg_id<>?"
+            params.append(int(existing_id))
+        for row in db.query(sql, params):
             if row["thread_key"]:
                 matched.append((int(row["date_ts"] or 0), str(row["thread_key"])))
 
@@ -149,19 +146,24 @@ def _remove_raw(data_dir: Path, rel_path: str) -> None:
 
 def delete_folder_messages(db: Database, data_dir: Path, account_id: int, folder: str) -> None:
     rows = db.query("SELECT id, raw_path FROM messages WHERE account_id=? AND folder=?", (account_id, folder))
+    if rows:
+        with db.tx():
+            db.executemany(
+                "DELETE FROM jobs WHERE dedupe_key=?",
+                [(f"snooze:{int(row['id'])}",) for row in rows],
+            )
+            db.execute("DELETE FROM messages WHERE account_id=? AND folder=?", (account_id, folder))
     for row in rows:
         _remove_raw(data_dir, row["raw_path"])
-    for row in rows:
-        db.execute("DELETE FROM jobs WHERE dedupe_key=?", (f"snooze:{int(row['id'])}",))
-    db.execute("DELETE FROM messages WHERE account_id=? AND folder=?", (account_id, folder))
 
 
 def delete_message_rows(db: Database, data_dir: Path, rows: list[Any]) -> int:
+    if rows:
+        with db.tx():
+            db.executemany("DELETE FROM jobs WHERE dedupe_key=?", [(f"snooze:{int(r['id'])}",) for r in rows])
+            db.executemany("DELETE FROM messages WHERE id=?", [(int(r["id"]),) for r in rows])
     for row in rows:
         _remove_raw(data_dir, row["raw_path"] or "")
-    if rows:
-        db.executemany("DELETE FROM jobs WHERE dedupe_key=?", [(f"snooze:{int(r['id'])}",) for r in rows])
-        db.executemany("DELETE FROM messages WHERE id=?", [(int(r["id"]),) for r in rows])
     return len(rows)
 
 
@@ -203,78 +205,91 @@ def ingest_message(
     category = category_override or parsed["category"]
     if not folder_role:
         folder_role = resolve_folder_role(db, account_id, folder)
-    existing = None
-    if uid is not None:
-        existing = db.query_one(
-            "SELECT id, raw_path, uid, category, thread_key FROM messages "
-            "WHERE account_id=? AND folder=? AND uid=?",
-            (account_id, folder, uid),
-        )
-        if existing is None and parsed["message_id"]:
-            existing = db.query_one(
-                "SELECT id, raw_path, uid, category, thread_key FROM messages "
-                "WHERE account_id=? AND folder=? AND uid IS NULL AND message_id=?",
-                (account_id, folder, parsed["message_id"]),
-            )
-    thread_key = resolve_thread_key(
-        db,
-        account_id,
-        parsed,
-        existing_id=int(existing["id"]) if existing is not None else None,
-        existing_key=str(existing["thread_key"] or "") if existing is not None else "",
-    )
-    values = {
-        "folder": folder,
-        "folder_role": folder_role,
-        "uid": uid,
-        "uidvalidity": uidvalidity,
-        "message_id": parsed["message_id"],
-        "in_reply_to": parsed["in_reply_to"],
-        "refs": parsed["refs"],
-        "thread_key": thread_key,
-        "subject": parsed["subject"],
-        "sender_name": parsed["sender_name"],
-        "sender_email": parsed["sender_email"],
-        "recipients_to": json.dumps(parsed["recipients_to"], ensure_ascii=False),
-        "recipients_cc": json.dumps(parsed["recipients_cc"], ensure_ascii=False),
-        "date_ts": parsed["date_ts"],
-        "date_raw": parsed["date_raw"],
-        "snippet": parsed["snippet"],
-        "body_text": parsed["body_text"],
-        "body_html": parsed["body_html"],
-        "body_html_images": parsed["body_html_images"],
-        "has_attachments": 1 if parsed["has_attachments"] else 0,
-        "attachments_json": json.dumps(parsed["attachments"], ensure_ascii=False),
-        "code_value": parsed["code_value"],
-        "category": category,
-        "seen": seen,
-        "flagged": flagged,
-        "size": parsed["size"],
-        "updated_at": now,
-    }
     new_path = _write_raw(data_dir, account_id, folder, raw, uid)
     old_paths: list[str] = []
 
-    if existing is not None and category_override is None and existing["category"]:
-        # 移动/规则留下的记录被远端同步接管或刷新时，保留已应用的分类
-        category = str(existing["category"])
-        values["category"] = category
     try:
-        if existing is not None:
-            old_paths.append(existing["raw_path"])
-            cols = ", ".join(f"{k}=?" for k in values)
-            db.execute(
-                f"UPDATE messages SET {cols}, raw_path=? WHERE id=?",
-                (*values.values(), new_path, existing["id"]),
+        with db.tx() as conn:
+            existing = None
+            if uid is not None:
+                existing = conn.execute(
+                    "SELECT id, raw_path, uid, category, thread_key FROM messages "
+                    "WHERE account_id=? AND folder=? AND uid=?",
+                    (account_id, folder, uid),
+                ).fetchone()
+                if existing is None and parsed["message_id"]:
+                    existing = conn.execute(
+                        "SELECT id, raw_path, uid, category, thread_key FROM messages "
+                        "WHERE account_id=? AND folder=? AND uid IS NULL AND message_id=?",
+                        (account_id, folder, parsed["message_id"]),
+                    ).fetchone()
+            thread_key = resolve_thread_key(
+                db,
+                account_id,
+                parsed,
+                existing_id=int(existing["id"]) if existing is not None else None,
+                existing_key=str(existing["thread_key"] or "") if existing is not None else "",
             )
-            msg_id = int(existing["id"])
-        else:
-            cols = ["account_id", "raw_path", "created_at", *values.keys()]
-            params = [account_id, new_path, now, *values.values()]
-            placeholders = ", ".join("?" for _ in cols)
-            cur = db.execute(f"INSERT INTO messages({', '.join(cols)}) VALUES({placeholders})", params)
-            msg_id = int(cur.lastrowid)
-        _upsert_message_meta(db, msg_id, parsed, now)
+            values = {
+                "folder": folder,
+                "folder_role": folder_role,
+                "uid": uid,
+                "uidvalidity": uidvalidity,
+                "message_id": parsed["message_id"],
+                "in_reply_to": parsed["in_reply_to"],
+                "refs": parsed["refs"],
+                "thread_key": thread_key,
+                "subject": parsed["subject"],
+                "sender_name": parsed["sender_name"],
+                "sender_email": parsed["sender_email"],
+                "recipients_to": json.dumps(parsed["recipients_to"], ensure_ascii=False),
+                "recipients_cc": json.dumps(parsed["recipients_cc"], ensure_ascii=False),
+                "date_ts": parsed["date_ts"],
+                "date_raw": parsed["date_raw"],
+                "snippet": parsed["snippet"],
+                "body_text": parsed["body_text"],
+                "body_html": parsed["body_html"],
+                "body_html_images": parsed["body_html_images"],
+                "has_attachments": 1 if parsed["has_attachments"] else 0,
+                "attachments_json": json.dumps(parsed["attachments"], ensure_ascii=False),
+                "code_value": parsed["code_value"],
+                "category": category,
+                "seen": seen,
+                "flagged": flagged,
+                "size": parsed["size"],
+                "updated_at": now,
+            }
+            if existing is not None and category_override is None and existing["category"]:
+                # 移动/规则留下的记录被远端同步接管或刷新时，保留已应用的分类
+                category = str(existing["category"])
+                values["category"] = category
+            if existing is not None:
+                old_paths.append(existing["raw_path"])
+                cols = ", ".join(f"{k}=?" for k in values)
+                db.execute(
+                    f"UPDATE messages SET {cols}, raw_path=? WHERE id=?",
+                    (*values.values(), new_path, existing["id"]),
+                )
+                msg_id = int(existing["id"])
+            else:
+                cols = ["account_id", "raw_path", "created_at", *values.keys()]
+                params = [account_id, new_path, now, *values.values()]
+                placeholders = ", ".join("?" for _ in cols)
+                cur = db.execute(
+                    f"INSERT INTO messages({', '.join(cols)}) VALUES({placeholders})", params
+                )
+                msg_id = int(cur.lastrowid)
+            db.execute("DELETE FROM message_refs WHERE msg_id=?", (msg_id,))
+            ref_rows = rows_for_message(
+                account_id, msg_id, parsed.get("message_id", ""),
+                parsed.get("refs", ""), parsed.get("in_reply_to", ""),
+            )
+            if ref_rows:
+                db.executemany(
+                    "INSERT OR IGNORE INTO message_refs(account_id, kind, ref, msg_id) VALUES(?,?,?,?)",
+                    ref_rows,
+                )
+            _upsert_message_meta(db, msg_id, parsed, now)
     except Exception:
         _remove_raw(data_dir, new_path)
         raise

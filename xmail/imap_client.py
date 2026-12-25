@@ -480,29 +480,57 @@ def set_flag(imap: imaplib.IMAP4, folder: str, uid: int, flag: str, add: bool) -
     store_flag_selected(imap, uid, flag, add)
 
 
-def _read_copyuid(imap: imaplib.IMAP4, src_uid: int) -> tuple[int, int] | None:
-    """读取 UIDPLUS 的 COPYUID 响应码，返回 (uidvalidity, 新 UID)。"""
+def _parse_uid_set(text: str) -> list[int]:
+    out: list[int] = []
+    for part in str(text or "").strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            lo_s, hi_s = part.split(":", 1)
+            try:
+                lo = int(lo_s)
+                hi = int(hi_s) if hi_s != "*" else lo
+            except ValueError:
+                continue
+            if lo <= hi and hi - lo <= 100000:
+                out.extend(range(lo, hi + 1))
+        else:
+            try:
+                out.append(int(part))
+            except ValueError:
+                continue
+    return out
+
+
+def _read_copyuid_many(imap: imaplib.IMAP4) -> dict[int, tuple[int, int]]:
+    """读取 UIDPLUS 的 COPYUID 响应码，返回 {源 UID: (uidvalidity, 新 UID)}。"""
     try:
         typ, data = imap.response("COPYUID")
     except Exception:  # noqa: BLE001
-        return None
+        return {}
     if typ != "COPYUID" or not data:
-        return None
+        return {}
     raw = data[0]
     if isinstance(raw, bytes):
         raw = raw.decode("ascii", "replace")
     parts = str(raw).strip().split()
     if len(parts) != 3:
-        return None
+        return {}
     try:
-        validity, src_set, dst_set = int(parts[0]), parts[1], parts[2]
-        srcs = [int(x) for x in src_set.split(",")]
-        dsts = [int(x) for x in dst_set.split(",")]
-        if len(dsts) == len(srcs) and src_uid in srcs and validity > 0:
-            return validity, dsts[srcs.index(src_uid)]
+        validity = int(parts[0])
+        srcs = _parse_uid_set(parts[1])
+        dsts = _parse_uid_set(parts[2])
+        if validity <= 0 or not srcs or len(srcs) != len(dsts):
+            return {}
+        return {src: (validity, dst) for src, dst in zip(srcs, dsts)}
     except (TypeError, ValueError):
-        return None
-    return None
+        return {}
+
+
+def _read_copyuid(imap: imaplib.IMAP4, src_uid: int) -> tuple[int, int] | None:
+    """读取 UIDPLUS 的 COPYUID 响应码，返回 (uidvalidity, 新 UID)。"""
+    return _read_copyuid_many(imap).get(int(src_uid))
 
 
 def move_selected(imap: imaplib.IMAP4, uid: int, dest_folder: str) -> tuple[int, int] | None:
@@ -529,6 +557,24 @@ def move_selected(imap: imaplib.IMAP4, uid: int, dest_folder: str) -> tuple[int,
             imap.expunge()
         except Exception:  # noqa: BLE001
             pass
+    return located
+
+
+def move_many_selected(imap: imaplib.IMAP4, uids: list[int], dest_folder: str) -> dict[int, tuple[int, int]]:
+    """批量移动当前文件夹中的多封邮件；返回 {源 UID: (uidvalidity, 新 UID)}。"""
+    clean = sorted({int(u) for u in uids})
+    if not clean:
+        return {}
+    uid_set = ",".join(str(u) for u in clean)
+    typ, _data = imap.uid("MOVE", uid_set, quote_mailbox(dest_folder))
+    if typ == "OK":
+        return _read_copyuid_many(imap)
+    # 服务器不支持批量 MOVE 或拒绝命令：回退到逐封 MOVE/COPY 路径。
+    located: dict[int, tuple[int, int]] = {}
+    for uid in clean:
+        item = move_selected(imap, uid, dest_folder)
+        if item is not None:
+            located[uid] = item
     return located
 
 

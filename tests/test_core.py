@@ -549,16 +549,78 @@ def test_db_migrates_old_messages_table(tmp_path):
     assert {
         "idx_messages_folder_thread", "idx_messages_acct_folder_thread", "idx_messages_folder_seen",
         "idx_messages_role_date", "idx_messages_role_seen", "idx_messages_role_cat", "idx_messages_acct_role",
+        "idx_messages_role_id", "idx_messages_date_id", "idx_messages_role_thread_date",
+        "idx_messages_acct_thread", "idx_messages_role_flagged_date", "idx_messages_role_attach_date",
     } <= idx
+    assert db.scalar("SELECT COUNT(*) FROM message_refs WHERE account_id=1 AND kind=0 AND ref='<a@b>' AND msg_id=1") == 1
+    assert "last_reconcile_at" in {r["name"] for r in db.query("PRAGMA table_info(folders)")}
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
     versions = [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5, 6, 7]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
     db.close()
     db2 = Database(path)
     assert db2.query_one("SELECT thread_key FROM messages WHERE folder='INBOX'")["thread_key"] == row["thread_key"]
     assert db2.scalar("SELECT COUNT(*) FROM account_folders") == 3
     assert db2.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
     db2.close()
+
+
+def test_v8_backfills_refs_and_runtime_uses_them(tmp_path):
+    import sqlite3
+
+    from xmail.db import Database
+
+    path = tmp_path / "refs.db"
+    db = Database(path)
+    db.execute("INSERT INTO accounts(email, created_at) VALUES('u@example.com', 1)")
+    root_key = parser.thread_key_for(1, "Root", "<root@example>", 100, "a@example.com")
+    db.execute(
+        "INSERT INTO messages(account_id, folder, thread_key, message_id, subject, date_ts, created_at, updated_at) "
+        "VALUES(1, 'INBOX', ?, 'Root@Example', 'Root', 100, 1, 1)",
+        (root_key,),
+    )
+    db.execute(
+        "INSERT INTO messages(account_id, folder, thread_key, message_id, refs, in_reply_to, subject, date_ts, "
+        "created_at, updated_at) VALUES(1, 'INBOX', 'other', 'Child@Example', "
+        "'root@example root@example', 'root@example missing@example', 'Re: Root', 101, 1, 1)"
+    )
+    db.execute(
+        "INSERT INTO messages(account_id, folder, message_id, subject, date_ts, created_at, updated_at) "
+        "VALUES(1, 'INBOX', '', 'No id', 102, 1, 1)"
+    )
+    db.close()
+
+    # 模拟 v7 库重新升级，验证 v8 回填（含去重与缺失 Message-ID）。
+    conn = sqlite3.connect(str(path))
+    conn.execute("DELETE FROM schema_migrations WHERE version=8")
+    conn.execute("DROP TABLE message_refs")
+    conn.execute("PRAGMA user_version=7")
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    rows = db.query("SELECT msg_id, kind, ref FROM message_refs ORDER BY msg_id, kind, ref")
+    assert [(int(r["msg_id"]), int(r["kind"]), r["ref"]) for r in rows] == [
+        (1, 0, "root@example"),
+        (2, 0, "child@example"),
+        (2, 1, "missing@example"),
+        (2, 1, "root@example"),
+    ]
+
+    child_id = store.ingest_message(
+        db, tmp_path / "data", 1, "INBOX",
+        make_raw("Re: Root", "body", message_id="<child2@example>", references="<root@example>", date_ts=103),
+    )
+    assert db.query_one("SELECT thread_key FROM messages WHERE id=?", (child_id,))["thread_key"] == root_key
+    assert db.scalar(
+        "SELECT COUNT(*) FROM message_refs WHERE msg_id=? AND kind=1 AND ref='root@example'", (child_id,)
+    ) == 1
+
+    # 删除消息时引用随外键级联清理。
+    db.execute("DELETE FROM messages WHERE id=1")
+    assert db.scalar("SELECT COUNT(*) FROM message_refs WHERE msg_id=1") == 0
+    assert db.scalar("SELECT COUNT(*) FROM message_refs WHERE msg_id=? AND ref='root@example'", (child_id,)) == 1
+    db.close()
 
 
 def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypatch):
@@ -570,7 +632,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     path = tmp_path / "app.db"
     db = Database(path)
     assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
-        1, 2, 3, 4, 5, 6, 7
+        1, 2, 3, 4, 5, 6, 7, 8
     ]
     for table in ("settings", "message_meta", "labels", "message_labels", "views", "sender_blocks",
                   "thread_mutes", "jobs", "unsubscribe_log"):
@@ -584,7 +646,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     conn.close()
     db = Database(path)
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
-    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 7
+    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 8
     db.close()
 
     # 较新版本数据库拒绝启动
@@ -628,7 +690,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     monkeypatch.setattr(dbmod, "MIGRATIONS", original)
     db = Database(path)
     assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
-        1, 2, 3, 4, 5, 6, 7
+        1, 2, 3, 4, 5, 6, 7, 8
     ]
     assert db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='labels'") == 1
     db.close()

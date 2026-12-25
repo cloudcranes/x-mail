@@ -133,6 +133,28 @@ def test_static_cache_gzip_etag_304_and_head(web):
     assert "/static/js/core.js" in html.text
 
 
+def test_json_gzip_vary_and_head(web):
+    base = web.base
+    svc = web.service
+    acc = add_account(svc)
+    for i in range(12):
+        ingest_message(
+            svc.db, svc.data_dir, acc["id"], "INBOX",
+            make_raw(f"Gzip message {i}", "正文" * 300, message_id=f"<gzip-{i}@example.com>", date_ts=1700000000 + i),
+        )
+    url = base + "/api/messages?view=inbox&threads=0&limit=50"
+    plain = requests.get(url, headers={"Accept-Encoding": "identity"})
+    assert plain.status_code == 200 and "Content-Encoding" not in plain.headers
+    assert plain.headers.get("Vary") == "Accept-Encoding"
+    gz = requests.get(url, headers={"Accept-Encoding": "gzip"})
+    assert gz.status_code == 200
+    assert gz.headers.get("Content-Encoding") == "gzip"
+    assert gz.headers.get("Vary") == "Accept-Encoding"
+    assert gz.json() == plain.json()
+    small = requests.get(base + "/api/health", headers={"Accept-Encoding": "gzip"})
+    assert small.status_code == 200 and "Content-Encoding" not in small.headers
+
+
 def test_overview_providers_and_accounts_crud(web):
     s = _session(web.base)
     ov = s.get(web.base + "/api/overview").json()

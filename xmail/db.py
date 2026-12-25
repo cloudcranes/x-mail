@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 # 当前程序能理解的最高结构版本。旧版本的 user_version 仅作提示，升级判断以 schema_migrations 为准。
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SNAPSHOT_KEEP = 3
 
 SCHEMA = """
@@ -232,11 +232,100 @@ def _migration_v7(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_unsubscribe_log_message ON unsubscribe_log(message_id, created_at)")
 
 
+def _migration_v8(conn: sqlite3.Connection) -> None:
+    """线程引用归一化表、定向索引与文件夹对账时间。"""
+    from .refs import rows_for_message
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_refs ("
+        "account_id INTEGER NOT NULL, kind INTEGER NOT NULL, ref TEXT NOT NULL, "
+        "msg_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, "
+        "PRIMARY KEY(account_id, kind, ref, msg_id)) WITHOUT ROWID"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_message_refs_msg ON message_refs(msg_id)")
+
+    # 按 id 分批回填已有消息的 Message-ID 与引用 token。
+    last_id = 0
+    while True:
+        rows = conn.execute(
+            "SELECT id, account_id, message_id, refs, in_reply_to FROM messages "
+            "WHERE id>? ORDER BY id LIMIT 1000",
+            (last_id,),
+        ).fetchall()
+        if not rows:
+            break
+        batch: list[tuple[int, int, str, int]] = []
+        for row in rows:
+            batch.extend(rows_for_message(
+                int(row["account_id"]), int(row["id"]), row["message_id"] or "",
+                row["refs"] or "", row["in_reply_to"] or "",
+            ))
+        if batch:
+            conn.executemany(
+                "INSERT OR IGNORE INTO message_refs(account_id, kind, ref, msg_id) VALUES(?,?,?,?)",
+                batch,
+            )
+        last_id = int(rows[-1]["id"])
+
+    _add_column(conn, "folders", "last_reconcile_at", "INTEGER")
+
+    # 现有索引追加 id DESC，配合游标与稳定排序。
+    for name in (
+        "idx_messages_role_date", "idx_messages_role_seen", "idx_messages_role_cat",
+        "idx_messages_acct_role", "idx_messages_account_folder_date",
+    ):
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_date "
+        "ON messages(folder_role, date_ts DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_seen "
+        "ON messages(folder_role, seen, date_ts DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_cat "
+        "ON messages(folder_role, category, date_ts DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_acct_role "
+        "ON messages(account_id, folder_role, date_ts DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_account_folder_date "
+        "ON messages(account_id, folder, date_ts DESC, id DESC)"
+    )
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_id ON messages(folder_role, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_date_id ON messages(date_ts DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_thread_date "
+        "ON messages(folder_role, thread_key, date_ts DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_acct_thread ON messages(account_id, thread_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_flagged_date "
+        "ON messages(folder_role, date_ts DESC, id DESC) WHERE flagged=1"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_role_attach_date "
+        "ON messages(folder_role, date_ts DESC, id DESC) WHERE has_attachments=1"
+    )
+    conn.execute("ANALYZE")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (4, "foundation_settings_meta", _migration_v4),
     (5, "governance_labels_rules", _migration_v5),
     (6, "jobs_and_snooze", _migration_v6),
     (7, "unsubscribe_audit", _migration_v7),
+    (8, "thread_refs_and_indexes", _migration_v8),
 ]
 
 
@@ -261,6 +350,10 @@ class Database:
             conn = self.conn()
             conn.executescript(SCHEMA)
             self._migrate_framework(conn)
+            try:
+                conn.execute("PRAGMA optimize")
+            except sqlite3.Error:
+                pass
             self._initialized = True
 
     def _migrate_framework(self, conn: sqlite3.Connection) -> None:
@@ -432,6 +525,12 @@ class Database:
             conn = sqlite3.connect(str(self.path), timeout=20, isolation_level=None)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
+            sync_mode = (os.environ.get("XMAIL_SQLITE_SYNCHRONOUS") or "NORMAL").strip().upper()
+            if sync_mode not in ("OFF", "NORMAL", "FULL", "EXTRA"):
+                sync_mode = "NORMAL"
+            conn.execute(f"PRAGMA synchronous={sync_mode}")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-8000")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=20000")
             conn.create_function("xm_casefold", 1, _sql_casefold)
@@ -553,6 +652,10 @@ class Database:
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
         if conn is not None:
+            try:
+                conn.execute("PRAGMA optimize")
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 conn.close()
             except Exception:  # noqa: BLE001

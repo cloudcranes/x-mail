@@ -169,12 +169,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _json_body(self, payload: Any) -> tuple[bytes, bool]:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(body) > 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+            return gzip.compress(body, 6, mtime=0), True
+        return body, False
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body, compressed = self._json_body(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self._security_headers()
         self.end_headers()
         if self.command != "HEAD":
@@ -781,16 +790,20 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError("接口不存在", 404)
 
     def _send_json_with_cookie(self, status: int, payload: Any, token: str) -> None:
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body, compressed = self._json_body(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         if token:
             self._set_session_cookie(token)
         self._security_headers()
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _oauth_callback(self, qs: dict[str, list[str]], token: str) -> None:
         svc = self.app.service

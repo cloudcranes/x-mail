@@ -279,6 +279,24 @@ def test_bulk_archive_junk_notjunk_move_and_copyuid(service, fake_imap):
         svc.bulk_action([m1], "move")
 
 
+def test_bulk_move_uses_single_remote_move(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    for i in range(3):
+        state.add_message("INBOX", make_raw(f"批量{i}", "x", date_ts=1700000010 + i))
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"])["ok"]
+    ids = [int(r["id"]) for r in svc.db.query("SELECT id FROM messages WHERE folder_role='inbox' ORDER BY uid")]
+    before = len(state.commands)
+    assert svc.bulk_action(ids, "move", folder="项目") == {"ok": True, "updated": 3}
+    moves = [c for c in state.commands[before:] if " UID MOVE " in c.upper()]
+    assert len(moves) == 1 and "," in moves[0]
+    assert state.count("INBOX") == 0 and state.count("项目") == 3
+    rows = svc.db.query("SELECT folder, uid FROM messages WHERE id IN (?,?,?)", tuple(ids))
+    assert all(r["folder"] == "项目" and r["uid"] is not None for r in rows)
+    assert len({int(r["uid"]) for r in rows}) == 3
+
+
 def test_archive_creates_folder_when_missing(service, fake_imap):
     svc, state = service, fake_imap.state
     state.add_message("INBOX", make_raw("待归档", "x", date_ts=1700000001))

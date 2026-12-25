@@ -1184,6 +1184,63 @@ def test_a4_worker_lease_retry_restart_and_store_delete(service, tmp_path):
     svc2.db.close()
 
 
+def test_detail_render_cache_hits_and_invalidates(service, monkeypatch):
+    import xmail.service as service_mod
+    from xmail import render_cache
+
+    svc = service
+    render_cache.clear()
+    acc = add_account(svc)
+    mid = _ingest(
+        svc, acc["id"], "Render cache", "body",
+        html='<p>hello</p><img src="https://cdn.example.com/a.png">',
+    )
+    calls = {"harden": 0, "render": 0}
+    orig_harden = service_mod.harden_blocked_fragment
+    orig_render = service_mod.render_email_document
+
+    def harden(*args, **kwargs):
+        calls["harden"] += 1
+        return orig_harden(*args, **kwargs)
+
+    def render(*args, **kwargs):
+        calls["render"] += 1
+        return orig_render(*args, **kwargs)
+
+    monkeypatch.setattr(service_mod, "harden_blocked_fragment", harden)
+    monkeypatch.setattr(service_mod, "render_email_document", render)
+    first = svc.get_message(mid)
+    first_render = calls["render"]
+    second = svc.get_message(mid)
+    assert first == second and calls["harden"] == 1 and calls["render"] == first_render
+    svc.get_message(mid, theme="dark")
+    assert calls["harden"] == 1 and calls["render"] > first_render
+    svc.db.execute("UPDATE messages SET body_html=? WHERE id=?", ('<p>changed</p>', mid))
+    changed = svc.get_message(mid)
+    assert changed["html"] != first["html"] and calls["harden"] == 2
+    render_cache.clear()
+
+
+def test_worker_claim_due_skips_idle_write_transaction(service, monkeypatch):
+    svc = service
+    db = svc.db
+    runner = workermod.JobRunner(db, clock=lambda: 5000, lease_seconds=10)
+    orig_tx = db.tx
+    tx_calls = []
+
+    def counting_tx():
+        tx_calls.append(1)
+        return orig_tx()
+
+    monkeypatch.setattr(db, "tx", counting_tx)
+    assert runner.claim_due(now=5000, limit=1) == []
+    assert tx_calls == []
+    workermod.enqueue(db, "noop", {}, run_at=5000, dedupe_key="noop:1", now=5000)
+    tx_calls.clear()
+    claimed = runner.claim_due(now=5000, limit=1)
+    assert len(claimed) == 1 and len(tx_calls) == 1
+
+
 # ============================================================
 # HTTP 路由集成
 # ============================================================

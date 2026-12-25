@@ -310,22 +310,32 @@ class SyncManager:
         now = self.db.now()
         known = {f["name"] for f in classed}
         old = {r["name"] for r in self.db.query("SELECT name FROM account_folders WHERE account_id=?", (account_id,))}
-        for f in classed:
-            self.db.execute(
+        with self.db.tx() as conn:
+            conn.executemany(
                 "INSERT INTO account_folders(account_id, name, role, delimiter, synced, updated_at) VALUES(?,?,?,?,?,?) "
                 "ON CONFLICT(account_id, name) DO UPDATE SET role=excluded.role, delimiter=excluded.delimiter, "
                 "synced=excluded.synced, updated_at=excluded.updated_at",
-                (account_id, f["name"], f["role"], f["delimiter"] or delimiter, 1 if f["synced"] else 0, now),
+                [
+                    (account_id, f["name"], f["role"], f["delimiter"] or delimiter, 1 if f["synced"] else 0, now)
+                    for f in classed
+                ],
             )
         if "INBOX" not in known:
             log.warning("folder list for account %s missing INBOX; keep cached folders", account_id)
             return
-        for name in old - known:
-            if name == "INBOX":
-                continue
+        removed = [name for name in old - known if name != "INBOX"]
+        for name in removed:
             delete_folder_messages(self.db, self.data_dir, account_id, name)
-            self.db.execute("DELETE FROM account_folders WHERE account_id=? AND name=?", (account_id, name))
-            self.db.execute("DELETE FROM folders WHERE account_id=? AND name=?", (account_id, name))
+        if removed:
+            with self.db.tx() as conn:
+                conn.executemany(
+                    "DELETE FROM account_folders WHERE account_id=? AND name=?",
+                    [(account_id, name) for name in removed],
+                )
+                conn.executemany(
+                    "DELETE FROM folders WHERE account_id=? AND name=?",
+                    [(account_id, name) for name in removed],
+                )
 
     def _sync_folder(
         self, imap: Any, account_id: int, folder: str, initial_limit: int,
@@ -421,15 +431,19 @@ class SyncManager:
                 return
             local = {int(r["uid"]): (int(r["seen"]), int(r["flagged"])) for r in rows}
             remote = imap_client.fetch_flags(imap, list(local.keys()))
-            for uid, flags in remote.items():
-                if uid not in local:
-                    continue
-                seen = 1 if "\\seen" in flags else 0
-                flagged = 1 if "\\flagged" in flags else 0
-                if (seen, flagged) != local[uid]:
-                    self.db.execute(
+            now = self.db.now()
+            updates = [
+                (seen, flagged, now, account_id, folder, uid)
+                for uid, flags in remote.items()
+                if uid in local
+                for seen, flagged in ((1 if "\\seen" in flags else 0, 1 if "\\flagged" in flags else 0),)
+                if (seen, flagged) != local[uid]
+            ]
+            if updates:
+                with self.db.tx() as conn:
+                    conn.executemany(
                         "UPDATE messages SET seen=?, flagged=?, updated_at=? WHERE account_id=? AND folder=? AND uid=?",
-                        (seen, flagged, self.db.now(), account_id, folder, uid),
+                        updates,
                     )
         except Exception:  # noqa: BLE001
             log.warning("flag sync failed", exc_info=True)

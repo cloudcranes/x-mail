@@ -57,6 +57,37 @@ def enqueue(
     return _run(db.conn())
 
 
+def enqueue_many(
+    db: Any,
+    kind: str,
+    items: list[tuple[dict[str, Any], str, int]],
+    *,
+    now: int | None = None,
+    conn: Any = None,
+) -> int:
+    """批量写入带 dedupe_key 的任务；items 为 (payload, dedupe_key, run_at)。"""
+    if not items:
+        return 0
+    stamp = int(now if now is not None else time.time())
+    rows = [
+        (kind, json.dumps(payload or {}, ensure_ascii=False, separators=(",", ":")), key, int(run_at), stamp, stamp)
+        for payload, key, run_at in items
+    ]
+    sql = (
+        "INSERT INTO jobs(kind, payload_json, dedupe_key, state, run_at, attempts, lease_until, "
+        "last_error, created_at, updated_at) VALUES(?,?,?,'pending',?,0,NULL,'',?,?) "
+        "ON CONFLICT(dedupe_key) DO UPDATE SET kind=excluded.kind, payload_json=excluded.payload_json, "
+        "state='pending', run_at=excluded.run_at, attempts=0, lease_until=NULL, last_error='', "
+        "updated_at=excluded.updated_at"
+    )
+    if conn is not None:
+        conn.executemany(sql, rows)
+        return len(rows)
+    with db.tx() as c:
+        c.executemany(sql, rows)
+    return len(rows)
+
+
 def cancel_job(db: Any, dedupe_key: str) -> int:
     cur = db.execute("DELETE FROM jobs WHERE dedupe_key=?", (dedupe_key,))
     return int(cur.rowcount or 0)
@@ -121,6 +152,15 @@ class JobRunner:
     def claim_due(self, now: int | None = None, limit: int = 1) -> list[dict[str, Any]]:
         stamp = int(now if now is not None else self.now())
         lease_until = stamp + self.lease_seconds
+        # 空闲时先用只读查询挡掉，避免每轮 poll 都开一次写事务
+        due = self.db.query_one(
+            "SELECT 1 FROM jobs WHERE "
+            "(state='running' AND lease_until IS NOT NULL AND lease_until<=?) OR "
+            "(state='pending' AND run_at<=? AND attempts<?) LIMIT 1",
+            (stamp, stamp, self.max_attempts),
+        )
+        if due is None:
+            return []
         claimed: list[dict[str, Any]] = []
         with self.db.tx() as conn:
             # 租约过期且已达最大次数的任务标记失败
