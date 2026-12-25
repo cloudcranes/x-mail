@@ -1,6 +1,7 @@
 """SQLite 数据层。"""
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 import time
@@ -320,13 +321,23 @@ class Database:
             return
         backup_dir = self.path.parent / "backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
         stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
         dest_path = backup_dir / f"pre-migration-v{target_version}-{stamp}.db"
         dest = sqlite3.connect(str(dest_path))
         try:
             self.conn().backup(dest)
+            # 快照转回 DELETE 日志模式，成为可独立还原的单文件，避免附带 -wal/-shm。
+            dest.execute("PRAGMA journal_mode=DELETE")
         finally:
             dest.close()
+        try:
+            os.chmod(dest_path, 0o600)
+        except OSError:
+            pass
         snapshots = sorted(backup_dir.glob("pre-migration-v*.db"), key=lambda p: (p.stat().st_mtime_ns, p.name))
         for old in snapshots[:-SNAPSHOT_KEEP]:
             try:

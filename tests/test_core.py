@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import imaplib
 import json
+import os
+import stat
 import time
 
 import pytest
@@ -634,3 +636,8 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     backups = sorted((path.parent / "backups").glob("pre-migration-v*.db"))
     assert 1 <= len(backups) <= dbmod.SNAPSHOT_KEEP
     assert dbmod.SNAPSHOT_KEEP == 3
+    # 快照为 DELETE 日志模式的单文件，且权限仅属主可用
+    assert backups[-1].read_bytes()[18:20] == b"\x01\x01"
+    if os.name == "posix":
+        assert stat.S_IMODE(backups[-1].stat().st_mode) == 0o600
+        assert stat.S_IMODE((path.parent / "backups").stat().st_mode) == 0o700
