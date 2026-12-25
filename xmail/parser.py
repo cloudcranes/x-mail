@@ -59,8 +59,16 @@ MAX_INLINE_IMAGE = 1_500_000
 MAX_BODY_TEXT = 300_000
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_text(value: str) -> str:
+    """替换非 UTF-8 原始头字节解码产生的代理字符，避免 SQLite 写入失败。"""
+    return _SURROGATE_RE.sub("�", value or "")
+
+
 def collapse(text: str) -> str:
-    return re.sub(r"\s+", " ", text or "").strip()
+    return re.sub(r"\s+", " ", _clean_text(text)).strip()
 
 
 def normalize_mid(value: str) -> str:
@@ -478,7 +486,7 @@ def _addresses(msg: Any, name: str) -> list[dict[str, str]]:
     addrs = getattr(header, "addresses", None)
     if addrs is not None:
         for a in addrs:
-            email_addr = (getattr(a, "addr_spec", "") or "").strip()
+            email_addr = _clean_text(getattr(a, "addr_spec", "") or "").strip()
             if email_addr:
                 out.append({"name": collapse(getattr(a, "display_name", "") or ""), "email": email_addr})
         if out:
@@ -489,7 +497,7 @@ def _addresses(msg: Any, name: str) -> list[dict[str, str]]:
         pairs = []
     for n, e in pairs:
         if e:
-            out.append({"name": collapse(n), "email": e.strip()})
+            out.append({"name": collapse(n), "email": _clean_text(e).strip()})
     return out
 
 

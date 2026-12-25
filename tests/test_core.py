@@ -290,6 +290,31 @@ def test_parse_gbk_encoded_body():
     assert "中文正文内容" in p["body_text"]
 
 
+def test_parse_raw_8bit_headers_replace_surrogates():
+    raw = (
+        b"From: \xff\xfe <sender@example.com>\r\n"
+        b"To: \xff <to@example.com>\r\n"
+        b"Subject: \xfe\xff raw\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=\"bb\"\r\n\r\n"
+        b"--bb\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n"
+        b"--bb\r\nContent-Disposition: attachment; filename=\"\xff\xfe.txt\"\r\n"
+        b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n"
+        b"--bb--\r\n"
+    )
+    p = parser.parse_raw_message(raw)
+    values = [
+        p["subject"], p["sender_name"], p["sender_email"], p["snippet"],
+        p["body_text"], p["body_html"], p["message_id"], p["date_raw"],
+        *(a["filename"] for a in p["attachments"]),
+        *(f[k] for f in (p["recipients_to"] + p["recipients_cc"]) for k in ("name", "email")),
+    ]
+    for v in values:
+        v.encode("utf-8")
+    assert "�" in p["sender_name"] and "raw" in p["subject"]
+    assert p["attachments"][0]["filename"].endswith(".txt")
+
+
 # ---------------- store ----------------
 def test_store_ingest_dedupe_flags_and_raw_files(service):
     svc = service

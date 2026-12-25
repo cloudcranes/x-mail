@@ -137,9 +137,9 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-测试覆盖 74 个用例，全部离线运行：
+测试覆盖 75 个用例，全部离线运行：
 
-- `tests/test_core.py`：加解密、IMAP 修改版 UTF-7、分类与验证码提取、HTML 清洗与 CSP、MIME 解析、主题规范化与线程键、旧库迁移（含文件夹与规则表）、落库去重。
+- `tests/test_core.py`：加解密、IMAP 修改版 UTF-7、分类与验证码提取、HTML 清洗与 CSP、MIME 解析（含非 UTF-8 原始头清洗）、主题规范化与线程键、旧库迁移（含文件夹与规则表）、落库去重。
 - `tests/test_imap_sync.py`：基于本机假 IMAP 服务器的首次/增量同步、文件夹归类、UIDVALIDITY 重置、标记同步、远端操作（STORE/MOVE 与批量 UID STORE）、服务器端删除同步、演示账户跳过。
 - `tests/test_smtp_send.py`：基于本机假 SMTP 服务器的发信、附件、回复头、转发附带原附件（跳过内嵌图片）、本地已发送副本、上传清理与校验。
 - `tests/test_oauth.py`：OAuth 授权 URL、state 生命周期、换取/刷新令牌、令牌缓存与轮换、错误处理（网络调用打桩）。
