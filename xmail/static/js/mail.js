@@ -589,6 +589,7 @@
 
   async function loadMessages(opts) {
     opts = opts || {};
+    renderSidebar();
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
       S.items = [];
