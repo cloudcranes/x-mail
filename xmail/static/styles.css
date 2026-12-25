@@ -149,11 +149,11 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .callout strong { font-weight: 650; }
 
 /* ============ Login ============ */
-.login-view { min-height: 100vh; min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, .94fr); background: var(--paper); overflow-y: auto; }
+.login-view { height: 100vh; height: 100dvh; display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, .94fr); background: var(--paper); overflow-y: auto; }
 .login-art {
   position: relative; overflow: hidden; color: var(--sidebar-text);
   background: radial-gradient(120% 120% at 12% 8%, #243d33 0%, #172922 46%, #101c17 100%);
-  padding: 58px 62px; display: flex; align-items: center; min-height: 100vh;
+  padding: 58px 62px; display: flex; align-items: center; min-height: 100vh; min-height: 100dvh;
 }
 .login-art::before {
   content: ""; position: absolute; right: -180px; bottom: -220px; width: 620px; height: 620px; border-radius: 50%;
@@ -201,6 +201,7 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .app {
   height: 100vh; height: 100dvh; display: grid;
   grid-template-columns: 256px minmax(370px, 408px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   background: var(--paper); overflow: hidden;
 }
 .sidebar-overlay { display: none; }
@@ -307,9 +308,9 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .filter-chip { display: inline-flex; align-items: center; gap: 5px; height: 25px; padding: 0 4px 0 9px; border-radius: 999px; background: var(--accent-soft); color: #204b3f; font-size: 11.5px; font-weight: 550; }
 .filter-chip button { border: 0; background: transparent; color: inherit; width: 19px; height: 19px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; opacity: .7; padding: 0; }
 .filter-chip button:hover { background: rgba(31, 93, 77, .12); opacity: 1; }
-.bulk-bar { display: flex; align-items: center; gap: 4px; margin-top: 10px; background: var(--ink); color: #f8f4e8; border-radius: 11px; padding: 5px 7px 5px 12px; font-size: 12.5px; animation: fadeIn .15s ease; }
+.bulk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 10px; background: var(--ink); color: #f8f4e8; border-radius: 11px; padding: 5px 7px 5px 12px; font-size: 12.5px; animation: fadeIn .15s ease; }
 .bulk-bar .bulk-count { font-weight: 650; margin-right: 4px; white-space: nowrap; }
-.bulk-bar .bulk-btn { border: 0; background: transparent; color: #ded8c9; height: 28px; padding: 0 8px; border-radius: 7px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }
+.bulk-bar .bulk-btn { border: 0; background: transparent; color: #ded8c9; height: 28px; padding: 0 8px; border-radius: 7px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .bulk-bar .bulk-btn:hover { background: rgba(255, 255, 255, .12); color: #fff; }
 .bulk-bar .bulk-btn.danger { color: #f2b4a7; }
 .bulk-bar .bulk-btn.danger:hover { background: rgba(200, 85, 61, .25); color: #ffd9d0; }
@@ -388,9 +389,10 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); background: var(--paper-2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 1px 6px; line-height: 16px; }
 
 .reader-view { display: flex; flex-direction: column; height: 100%; min-height: 0; animation: fadeIn .18s ease; }
-.reader-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 20px; border-bottom: 1px solid var(--line-2); flex-shrink: 0; background: var(--paper); }
+.reader-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 11px 20px; border-bottom: 1px solid var(--line-2); flex-shrink: 0; background: var(--paper); }
 .tb-left, .tb-right { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .tb-left { gap: 7px; overflow: hidden; }
+.tb-right { margin-left: auto; }
 .acct-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .acct-chip i { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .tb-btn { height: 34px; padding: 0 11px; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--ink-2); font-size: 12.5px; font-weight: 580; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -536,7 +538,7 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
 /* Settings */
 .settings-modal { max-width: 880px; height: min(730px, calc(100dvh - 44px)); }
 .settings-layout { display: flex; flex: 1; min-height: 0; }
-.settings-nav { width: 176px; flex-shrink: 0; background: var(--paper-2); border-right: 1px solid var(--line-2); padding: 13px 9px; display: flex; flex-direction: column; gap: 2px; }
+.settings-nav { width: 176px; flex-shrink: 0; background: var(--paper-2); border-right: 1px solid var(--line-2); padding: 13px 9px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
 .settings-tab { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px; border: 0; background: transparent; border-radius: 9px; font-size: 13px; font-weight: 550; color: var(--ink-3); text-align: left; }
 .settings-tab:hover { background: #ece6d9; color: var(--ink); }
 .settings-tab.active { background: var(--paper); color: var(--ink); font-weight: 650; box-shadow: var(--shadow-sm); }
@@ -663,7 +665,7 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
   .reader-head { padding: 14px 16px 11px; max-height: 44vh; }
   .reader-subject { font-size: 21px; margin-bottom: 12px; }
   .sender-row { flex-wrap: wrap; }
-  .reader-date { width: 100%; margin: 2px 0 0 53px; padding: 0; }
+  .reader-date { width: calc(100% - 53px); margin: 2px 0 0 53px; padding: 0; }
   .code-callout { flex-wrap: wrap; gap: 8px 12px; }
   .code-callout .cc-value { font-size: 21px; }
   .msg-row { grid-template-columns: 16px 36px minmax(0, 1fr); padding: 11px 8px 10px 5px; gap: 8px; }
