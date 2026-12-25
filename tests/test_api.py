@@ -137,7 +137,11 @@ def test_overview_providers_and_accounts_crud(web):
     s = _session(web.base)
     ov = s.get(web.base + "/api/overview").json()
     assert ov["accounts"] == [] and ov["demo"] is False
-    assert ov["counts"] == {"inbox": 0, "unread": 0, "starred": 0, "attachments": 0}
+    assert ov["counts"] == {
+        "inbox": 0, "unread": 0, "starred": 0, "attachments": 0,
+        "sent": 0, "archive": 0, "junk": 0, "trash": 0,
+    }
+    assert ov["folders"] == []
     assert ov["categories"] == {"important": 0, "code": 0, "bill": 0, "notice": 0, "promo": 0, "social": 0}
     assert ov["sync"] == {"syncing": [], "errors": {}}
 
@@ -316,10 +320,19 @@ def test_messages_list_detail_attachment_and_actions(web):
 
     assert act([m_promo], "delete").json() == {"ok": True, "updated": 1}
     assert s.get(web.base + "/api/messages").json()["total"] == 3
-    assert s.get(web.base + f"/api/messages/{m_promo}").status_code == 404
+    moved = s.get(web.base + f"/api/messages/{m_promo}").json()
+    assert moved["folder_role"] == "trash"
+    assert s.get(web.base + "/api/messages", params={"view": "trash"}).json()["total"] == 1
     ov = s.get(web.base + "/api/overview").json()
-    assert ov["counts"] == {"inbox": 3, "unread": 1, "starred": 2, "attachments": 1}
+    assert ov["counts"] == {
+        "inbox": 3, "unread": 1, "starred": 2, "attachments": 1,
+        "sent": 0, "archive": 0, "junk": 0, "trash": 1,
+    }
     assert ov["accounts"][0]["total"] == 3 and ov["accounts"][0]["unread"] == 1
+    # 在废纸篓中再删一次 → 永久删除
+    assert act([m_promo], "delete").json() == {"ok": True, "updated": 1}
+    assert s.get(web.base + f"/api/messages/{m_promo}").status_code == 404
+    assert s.get(web.base + "/api/messages", params={"view": "trash"}).json()["total"] == 0
 
 
 def test_uploads_send_and_demo_block(web):
@@ -644,7 +657,10 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
 
     ov = s.get(web.base + "/api/overview").json()
     assert ov["latest_inbox"]["id"] == n2 and ov["latest_inbox"]["subject"] == "（无主题）"
-    assert ov["counts"] == {"inbox": 7, "unread": 6, "starred": 0, "attachments": 0}
+    assert ov["counts"] == {
+        "inbox": 7, "unread": 6, "starred": 0, "attachments": 0,
+        "sent": 0, "archive": 0, "junk": 0, "trash": 0,
+    }
 
 
 def test_dark_theme_detail_keeps_styled_html(web):

@@ -191,39 +191,108 @@ def list_folders(imap: imaplib.IMAP4) -> list[dict[str, Any]]:
 
 
 _SENT_NAMES = {
-    "sent", "sent messages", "sent items", "sent mail", "sent items", "[gmail]/sent mail",
-    "已发送", "发件箱", "已发送邮件", "sent-mail",
+    "sent", "sent messages", "sent items", "sent mail", "sent-mail", "[gmail]/sent mail",
+    "已发送", "发件箱", "已发送邮件", "[gmail]/已发邮件",
 }
 _TRASH_NAMES = {
     "trash", "deleted messages", "deleted items", "deleted", "[gmail]/trash",
-    "已删除", "垃圾箱", "废纸篓", "已删除邮件",
+    "已删除", "废纸篓", "已删除邮件", "[gmail]/已删除邮件",
 }
+_JUNK_NAMES = {
+    "junk", "junk e-mail", "junk email", "junk mail", "spam", "bulk mail", "[gmail]/spam",
+    "垃圾邮件", "垃圾箱", "[gmail]/垃圾邮件",
+}
+_DRAFTS_NAMES = {"drafts", "draft", "草稿", "草稿箱", "[gmail]/drafts", "[gmail]/草稿"}
+_ARCHIVE_NAMES = {"archive", "archives", "archived", "归档", "存档"}
+_SKIP_NAMES = {
+    "outbox", "notes", "journal", "conversation history", "sync issues", "同步问题",
+    "病毒文件夹", "virus", "rss", "rss feeds", "其他文件夹",
+}
+_SKIP_PREFIXES = ("同步问题/", "sync issues/", "[gmail]/")  # [gmail]/ 下的系统目录都带 special-use 标记
+SPECIAL_ROLES = {
+    "\\sent": "sent", "\\trash": "trash", "\\drafts": "drafts", "\\junk": "junk",
+    "\\archive": "archive", "\\all": "all", "\\flagged": "flagged", "\\important": "important",
+}
+# 不拉取内容、仅作移动目标或忽略的系统目录
+UNSYNCED_ROLES = {"drafts", "all", "flagged", "important"}
+
+
+def normalize_folder_name(name: str) -> str:
+    name = (name or "").strip()
+    return "INBOX" if name.lower() == "inbox" else name
+
+
+def _role_from_name(name: str) -> str:
+    low = name.strip().lower()
+    if low == "inbox":
+        return "inbox"
+    if low in _SENT_NAMES:
+        return "sent"
+    if low in _TRASH_NAMES:
+        return "trash"
+    if low in _JUNK_NAMES:
+        return "junk"
+    if low in _DRAFTS_NAMES:
+        return "drafts"
+    if low in _ARCHIVE_NAMES:
+        return "archive"
+    return "custom"
+
+
+def classify_folders(folders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把 IMAP LIST 结果归类为可见/可同步的文件夹及用途（跳过 \\Noselect 与系统目录）。"""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    used_roles: set[str] = set()
+    for f in folders:
+        raw_name = str(f.get("name") or "")
+        name = normalize_folder_name(raw_name)
+        if not name:
+            continue
+        flags = {str(fl).lower() for fl in (f.get("flags") or [])}
+        if "\\noselect" in flags or "\\nonexistent" in flags:
+            continue
+        low = raw_name.strip().lower()
+        special = SPECIAL_ROLES.get(str(f.get("special_use") or "").lower())
+        if special is None:
+            if low in _SKIP_NAMES or any(low.startswith(p) for p in _SKIP_PREFIXES):
+                continue
+            role = _role_from_name(raw_name)
+        else:
+            role = special
+        if name in seen:
+            continue
+        if role != "custom":
+            if role in used_roles:
+                role = "custom"
+            else:
+                used_roles.add(role)
+        seen.add(name)
+        out.append({
+            "name": name,
+            "role": role,
+            "delimiter": f.get("delimiter") or "",
+            "synced": role not in UNSYNCED_ROLES,
+        })
+    return out
 
 
 def pick_special_folders(folders: list[dict[str, Any]]) -> dict[str, str | None]:
-    sent = None
-    trash = None
-    for f in folders:
-        if sent is None and f.get("special_use") == "\\sent":
-            sent = f["name"]
-        if trash is None and f.get("special_use") == "\\trash":
-            trash = f["name"]
-    if sent is None:
-        for f in folders:
-            if f["name"].lower() in _SENT_NAMES:
-                sent = f["name"]
-                break
-    if trash is None:
-        for f in folders:
-            if f["name"].lower() in _TRASH_NAMES:
-                trash = f["name"]
-                break
+    roles = {f["role"]: f["name"] for f in classify_folders(folders) if f["role"] != "custom"}
     delim = ""
     for f in folders:
         if f.get("delimiter"):
             delim = f["delimiter"]
             break
-    return {"sent": sent, "trash": trash, "delimiter": delim}
+    return {
+        "sent": roles.get("sent"),
+        "trash": roles.get("trash"),
+        "junk": roles.get("junk"),
+        "archive": roles.get("archive"),
+        "all": roles.get("all"),
+        "drafts": roles.get("drafts"),
+        "delimiter": delim,
+    }
 
 
 def select_folder(imap: imaplib.IMAP4, name: str, readonly: bool = False) -> int:
@@ -312,9 +381,12 @@ def _parse_uids(data: Any) -> list[int]:
     return sorted(set(out))
 
 
-def search_all_uids(imap: imaplib.IMAP4) -> list[int]:
+def search_all_uids(imap: imaplib.IMAP4, *, strict: bool = False) -> list[int]:
     typ, data = imap.uid("SEARCH", None, "ALL")
     if typ != "OK":
+        if strict:
+            detail = data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else ""
+            raise MailError(f"列出邮件失败：{detail[:120]}")
         return []
     return _parse_uids(data)
 
@@ -402,18 +474,48 @@ def set_flag(imap: imaplib.IMAP4, folder: str, uid: int, flag: str, add: bool) -
     store_flag_selected(imap, uid, flag, add)
 
 
-def move_to_trash_selected(imap: imaplib.IMAP4, uid: int, trash_folder: str) -> None:
-    typ, data = imap.uid("MOVE", str(uid), quote_mailbox(trash_folder))
+def _read_copyuid(imap: imaplib.IMAP4, src_uid: int) -> tuple[int, int] | None:
+    """读取 UIDPLUS 的 COPYUID 响应码，返回 (uidvalidity, 新 UID)。"""
+    try:
+        typ, data = imap.response("COPYUID")
+    except Exception:  # noqa: BLE001
+        return None
+    if typ != "COPYUID" or not data:
+        return None
+    raw = data[0]
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", "replace")
+    parts = str(raw).strip().split()
+    if len(parts) != 3:
+        return None
+    try:
+        validity, src_set, dst_set = int(parts[0]), parts[1], parts[2]
+        srcs = [int(x) for x in src_set.split(",")]
+        dsts = [int(x) for x in dst_set.split(",")]
+        if len(dsts) == len(srcs) and src_uid in srcs and validity > 0:
+            return validity, dsts[srcs.index(src_uid)]
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def move_selected(imap: imaplib.IMAP4, uid: int, dest_folder: str) -> tuple[int, int] | None:
+    """把当前选中文件夹里的一封邮件移动到目标文件夹（MOVE，失败则 COPY+删除原邮件）。
+
+    服务器支持 UIDPLUS 时返回新位置的 (uidvalidity, uid)，否则返回 None。
+    """
+    typ, data = imap.uid("MOVE", str(uid), quote_mailbox(dest_folder))
     if typ == "OK":
-        return
-    # 回退：COPY 到垃圾箱后标记删除
-    typ, data = imap.uid("COPY", str(uid), quote_mailbox(trash_folder))
+        return _read_copyuid(imap, int(uid))
+    # 回退：COPY 到目标文件夹后标记删除
+    typ, data = imap.uid("COPY", str(uid), quote_mailbox(dest_folder))
     if typ != "OK":
         detail = data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else ""
-        raise MailError(f"移动到垃圾箱失败：{detail[:120]}")
+        raise MailError(f"移动邮件失败：{detail[:120]}")
+    located = _read_copyuid(imap, int(uid))
     typ, data = imap.uid("STORE", str(uid), "+FLAGS.SILENT", "(\\Deleted)")
     if typ != "OK":
-        raise MailError("已复制到垃圾箱，但标记原邮件删除失败")
+        raise MailError("已复制到目标文件夹，但标记原邮件删除失败")
     try:
         imap.uid("EXPUNGE", str(uid))
     except Exception:  # noqa: BLE001
@@ -421,11 +523,44 @@ def move_to_trash_selected(imap: imaplib.IMAP4, uid: int, trash_folder: str) -> 
             imap.expunge()
         except Exception:  # noqa: BLE001
             pass
+    return located
+
+
+def move_to_trash_selected(imap: imaplib.IMAP4, uid: int, trash_folder: str) -> None:
+    move_selected(imap, uid, trash_folder)
 
 
 def move_to_trash(imap: imaplib.IMAP4, folder: str, uid: int, trash_folder: str) -> None:
     select_folder(imap, folder)
     move_to_trash_selected(imap, uid, trash_folder)
+
+
+def delete_permanently_selected(imap: imaplib.IMAP4, uids: list[int]) -> None:
+    """永久删除当前选中文件夹里的邮件：标记 \\Deleted 后 EXPUNGE。"""
+    if not uids:
+        return
+    store_flag_many(imap, uids, "\\Deleted", True)
+    uid_set = ",".join(str(int(u)) for u in uids)
+    try:
+        typ, _ = imap.uid("EXPUNGE", uid_set)
+        if typ == "OK":
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        imap.expunge()
+    except Exception as exc:  # noqa: BLE001
+        raise MailError(f"永久删除邮件失败：{exc}") from exc
+
+
+def create_folder(imap: imaplib.IMAP4, name: str) -> None:
+    try:
+        typ, data = imap.create(quote_mailbox(name))
+    except Exception as exc:  # noqa: BLE001
+        raise MailError(f"创建文件夹「{name}」失败：{exc}") from exc
+    if typ != "OK":
+        detail = data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else ""
+        raise MailError(f"创建文件夹「{name}」失败：{detail[:120]}")
 
 
 def test_connection(host: str, port: int, security: str, username: str, secret: str, auth_type: str = "password", oauth_token: str = "") -> dict[str, Any]:

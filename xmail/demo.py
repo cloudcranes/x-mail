@@ -63,6 +63,35 @@ def _msg(
     return msg.as_bytes(policy=SMTP)
 
 
+def _pdf(lines: list[str]) -> bytes:
+    """生成最小但合法的单页 PDF（ASCII 文本），供演示附件预览。"""
+    def _esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    body = ["BT", "/F1 15 Tf", "60 780 Td", "24 TL"]
+    for i, line in enumerate(lines):
+        body.append(("T* " if i else "") + f"({_esc(line)}) Tj")
+    body.append("ET")
+    stream = "\n".join(body).encode("latin-1", "replace")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for i, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
 def seed_demo(service: MailService) -> bool:
     """仅当没有任何账户时写入演示数据；返回是否写入。"""
     db = service.db
@@ -84,9 +113,26 @@ def seed_demo(service: MailService) -> bool:
         )
         ids.append(int(cur.lastrowid))
     gmail, qq, work = ids
+    now_ts = now
+    for aid in ids:
+        for fname, role in (("INBOX", "inbox"), ("已发送", "sent"), ("已删除", "trash"), ("垃圾邮件", "junk"), ("归档", "archive")):
+            db.execute(
+                "INSERT OR IGNORE INTO account_folders(account_id, name, role, delimiter, synced, updated_at) "
+                "VALUES(?,?,?,?,1,?)",
+                (aid, fname, role, "/", now_ts),
+            )
+    db.execute(
+        "INSERT OR IGNORE INTO account_folders(account_id, name, role, delimiter, synced, updated_at) "
+        "VALUES(?,?,?,?,1,?)",
+        (work, "官网改版", "custom", "/", now_ts),
+    )
 
-    def put(account_id: int, raw: bytes, flags: set[str], category: str | None = None) -> None:
-        ingest_message(db, service.data_dir, account_id, "INBOX", raw, uid=None, flags=flags, category_override=category)
+    def put(account_id: int, raw: bytes, flags: set[str], category: str | None = None,
+            folder: str = "INBOX", role: str = "inbox") -> None:
+        ingest_message(
+            db, service.data_dir, account_id, folder, raw, uid=None, flags=flags,
+            category_override=category, folder_role=role,
+        )
 
     # ---------------- Gmail · 个人 ----------------
     put(gmail, _msg(
@@ -128,7 +174,13 @@ def seed_demo(service: MailService) -> bool:
             "<tr><td><strong>合计</strong></td><td align='right'><strong>¥72.00</strong></td></tr></table>",
             "<p>支付方式：Visa •••• 4821。完整收据已随邮件附上。</p>",
         ], "Google Asia Pacific Pte. Ltd."),
-        attachments=[("Google_Workspace_收据_2026-09.pdf", "application/pdf", b"%PDF-1.4\n% demo receipt\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")],
+        attachments=[("Google_Workspace_收据_2026-09.pdf", "application/pdf", _pdf([
+            "Google Workspace - Monthly Receipt", "September 2026", "",
+            "Workspace Business Starter x 2        CNY 60.00",
+            "Additional storage 100 GB            CNY 12.00",
+            "Total                                CNY 72.00", "",
+            "Paid with Visa **** 4821",
+        ]))],
     ), {"\\Seen"}, "bill")
 
     put(gmail, _msg(
@@ -241,7 +293,18 @@ def seed_demo(service: MailService) -> bool:
             "<p>—— 周岚</p>",
         ], "Studio North · 让好设计发生"),
         cc="design@studio-north.com",
-        attachments=[("Q4视觉提案_v2.pdf", "application/pdf", b"%PDF-1.4\n% demo proposal\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n" * 8)],
+        attachments=[
+            ("Q4视觉提案_v2.pdf", "application/pdf", _pdf([
+                "Q4 Brand Visual Proposal v2", "",
+                "Direction: approved by client",
+                "1. Primary palette - approved",
+                "2. Typography - approved",
+                "3. Add two outdoor scene extensions", "",
+                "Draft due: Friday",
+            ])),
+            ("Q4提案_要点.md", "text/markdown",
+             "# Q4 品牌视觉提案 · 要点\n\n- 主色与字体方向：客户已认可\n- 补充两套户外场景延展\n- 周五前提交初稿\n".encode("utf-8")),
+        ],
     ), set(), "important")
 
     put(work, _msg(
@@ -268,7 +331,10 @@ def seed_demo(service: MailService) -> bool:
             "<tr><td><strong>合计</strong></td><td align='right'><strong>$25.00</strong></td></tr></table>",
             "<p>付款方式：Mastercard •••• 7710。PDF 发票见附件。</p>",
         ], "Cloudflare, Inc. · 101 Townsend St, San Francisco"),
-        attachments=[("Cloudflare_INV-20481.pdf", "application/pdf", b"%PDF-1.4\n% demo invoice\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")],
+        attachments=[("Cloudflare_INV-20481.pdf", "application/pdf", _pdf([
+            "Cloudflare Invoice INV-20481", "Pro Plan - September 2026", "",
+            "Amount: USD 25.00", "Paid with Mastercard **** 7710",
+        ]))],
     ), {"\\Seen"}, "bill")
 
     put(work, _msg(
@@ -337,5 +403,49 @@ def seed_demo(service: MailService) -> bool:
         ], "国家地理中文网 · 探索世界"),
         headers={"List-Unsubscribe": "<https://example.com/unsub/ng>"},
     ), {"\\Seen"}, "promo")
+
+    # ---------------- 其他文件夹示例 ----------------
+    put(gmail, _msg(
+        "林间", "linjian.work@gmail.com", "suhe@example.com",
+        "Re: 周末的展览，一起去吗？", now - 3600 * 20,
+        "苏禾：\n\n周六下午三点可以，美术馆门口见。看完去江边那家面包店。\n\n林间",
+        _body_html("已发送 · 周末计划", "", [
+            "<h1>Re: 周末的展览，一起去吗？</h1>",
+            "<p>苏禾：</p><p>周六下午三点可以，美术馆门口见。看完去江边那家面包店。</p><p>—— 林间</p>",
+        ], "发自我的 X-Mail"),
+    ), {"\\Seen"}, "sent", folder="已发送", role="sent")
+
+    put(gmail, _msg(
+        "Apple", "no-reply@apple.com", "linjian.work@gmail.com",
+        "您的 Apple ID 登录通知", now - 86400 * 5,
+        "您的 Apple ID 刚刚在一台新的 Mac 上登录。如非本人操作请立即修改密码。",
+        _body_html("Apple · 账户通知", "", [
+            "<h1>新的登录</h1><p>您的 Apple ID 刚刚在一台新的 Mac 上登录。</p>",
+            "<p class='muted'>如非本人操作，请立即在设备设置中修改密码。</p>",
+        ], "Apple · 隐私承诺"),
+    ), {"\\Seen"}, "notice", folder="归档", role="archive")
+
+    put(qq, _msg(
+        "幸运抽奖", "promo@unknown-mail.example", "482910336@qq.com",
+        "恭喜您获得 100 元话费！立即领取", now - 86400 * 3,
+        "点击链接立即领取 100 元话费，仅限今日。",
+        headers={"List-Unsubscribe": "<https://example.com/unsub/spam>"},
+    ), set(), "promo", folder="垃圾邮件", role="junk")
+
+    put(work, _msg(
+        "旧版报价单", "sales@old-vendor.example", "linjian@studio-north.com",
+        "已作废的报价单", now - 86400 * 12,
+        "附件为旧版报价单，已作废，请以最新版本为准。",
+    ), {"\\Seen"}, "notice", folder="已删除", role="trash")
+
+    put(work, _msg(
+        "周岚", "zhoulan@studio-north.com", "linjian@studio-north.com",
+        "官网改版 · 首屏动效评审结论", now - 3600 * 6,
+        "评审通过了 A 方案，节奏调整为 240ms，请按此更新设计稿。",
+        _body_html("项目 · 官网改版", "", [
+            "<h1>首屏动效评审结论</h1>",
+            "<p>评审通过了 A 方案，节奏调整为 240ms，请按此更新设计稿。</p>",
+        ], "Studio North 设计组"),
+    ), {"\\Seen"}, "important", folder="官网改版", role="custom")
 
     return True

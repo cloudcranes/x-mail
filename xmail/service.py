@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import base64
 import email.policy
+import html as html_lib
+import io
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
 import uuid
+import zipfile
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid
 from pathlib import Path
@@ -21,11 +25,13 @@ from .classifier import CATEGORIES, CATEGORY_LABELS
 from .config import Config
 from .crypto import Crypto
 from .db import Database
+from .events import EventBus
 from .imap_client import MailError, describe_error
 from .oauth import PROVIDERS as OAUTH_PROVIDERS, GraphError, OAuthError, OAuthManager, graph_send_mail
 from .parser import extract_attachment, extract_attachments, render_email_document, sanitize_email_html, strip_html, text_to_html
 from .providers import ACCOUNT_COLORS, PROVIDERS, detect_provider, provider_public
-from .store import _remove_raw, ingest_message, raw_abs
+from .rules import RuleEngine, RuleNotFound
+from .store import _remove_raw, delete_message_rows, ingest_message, raw_abs
 from .sync import SyncManager
 
 MAX_UPLOAD = 20 * 1024 * 1024
@@ -54,7 +60,11 @@ class MailService:
         self.db = Database(self.data_dir / "xmail.db")
         self.crypto = Crypto(self.data_dir, config.master_key)
         self.oauth = OAuthManager(self.db, self.crypto, config)
+        self.events = EventBus()
+        self.rules = RuleEngine(self.db, self._action_auth)
         self.sync = SyncManager(self.db, self.crypto, self.oauth, self.data_dir, config)
+        self.sync.rules = self.rules
+        self.sync.events = self.events
         self._contacts_lock = threading.Lock()
         self._contacts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.cleanup_uploads()
@@ -103,7 +113,7 @@ class MailService:
             int(r["account_id"]): (int(r["total"]), int(r["unread"]))
             for r in self.db.query(
                 "SELECT account_id, COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread "
-                "FROM messages WHERE folder='INBOX' GROUP BY account_id"
+                "FROM messages WHERE folder_role='inbox' GROUP BY account_id"
             )
         }
         out = []
@@ -118,15 +128,23 @@ class MailService:
             "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread, "
             "COALESCE(SUM(CASE WHEN flagged=1 THEN 1 ELSE 0 END),0) AS starred, "
             "COALESCE(SUM(CASE WHEN has_attachments=1 THEN 1 ELSE 0 END),0) AS attachments "
-            "FROM messages WHERE folder='INBOX'"
+            "FROM messages WHERE folder_role='inbox'"
         )
-        cat_rows = self.db.query("SELECT category, COUNT(*) AS c FROM messages WHERE folder='INBOX' GROUP BY category")
+        cat_rows = self.db.query("SELECT category, COUNT(*) AS c FROM messages WHERE folder_role='inbox' GROUP BY category")
         categories = {c: 0 for c in CATEGORIES}
         for r in cat_rows:
             categories[r["category"]] = int(r["c"])
+        role_rows = self.db.query("SELECT folder_role, COUNT(*) AS c FROM messages GROUP BY folder_role")
+        role_totals = {str(r["folder_role"]): int(r["c"]) for r in role_rows}
+        folder_rows = self.db.query(
+            "SELECT af.account_id, af.name, af.role, COUNT(m.id) AS total, "
+            "COALESCE(SUM(CASE WHEN m.seen=0 THEN 1 ELSE 0 END),0) AS unread "
+            "FROM account_folders af LEFT JOIN messages m ON m.account_id=af.account_id AND m.folder=af.name "
+            "WHERE af.synced=1 GROUP BY af.account_id, af.name ORDER BY af.account_id, af.name"
+        )
         latest = self.db.query_one(
             "SELECT id, subject, sender_name, sender_email, date_ts, seen FROM messages "
-            "WHERE folder='INBOX' ORDER BY id DESC LIMIT 1"
+            "WHERE folder_role='inbox' ORDER BY id DESC LIMIT 1"
         )
         latest_inbox = None if latest is None else {
             "id": int(latest["id"]),
@@ -143,7 +161,21 @@ class MailService:
                 "unread": int(inbox_counts["unread"]),
                 "starred": int(inbox_counts["starred"]),
                 "attachments": int(inbox_counts["attachments"]),
+                "sent": role_totals.get("sent", 0),
+                "archive": role_totals.get("archive", 0),
+                "junk": role_totals.get("junk", 0),
+                "trash": role_totals.get("trash", 0),
             },
+            "folders": [
+                {
+                    "account_id": int(r["account_id"]),
+                    "name": r["name"],
+                    "role": r["role"],
+                    "total": int(r["total"]),
+                    "unread": int(r["unread"]),
+                }
+                for r in folder_rows
+            ],
             "categories": categories,
             "sync": self.sync.status(),
             "server_time": int(time.time()),
@@ -421,33 +453,53 @@ class MailService:
             params.extend([pattern] * 6)
         return clauses, params
 
-    def _message_filter(self, params: dict[str, Any]) -> tuple[list[str], list[Any], str, str]:
+    VIEW_ROLES = {
+        "inbox": "inbox", "unread": "inbox", "starred": "inbox", "attachments": "inbox",
+        "sent": "sent", "archive": "archive", "junk": "junk", "trash": "trash",
+    }
+
+    def _message_filter(self, params: dict[str, Any]) -> tuple[list[str], list[Any], str, str, str]:
         view = str(params.get("view") or "inbox")
-        if view not in ("inbox", "unread", "starred", "attachments"):
+        if view not in (*self.VIEW_ROLES, "folder"):
             raise ApiError("无效的视图")
         category = str(params.get("category") or "").strip()
         if category and category not in CATEGORIES:
             raise ApiError("无效的分类")
-        where: list[str] = ["m.folder='INBOX'"]
+        where: list[str] = []
         args: list[Any] = []
+        folder = str(params.get("folder") or "").strip()[:255]
+        account_raw = params.get("account_id")
+        account_id: int | None = None
+        if account_raw not in (None, "", "all", 0, "0"):
+            try:
+                account_id = int(account_raw)
+            except (TypeError, ValueError):
+                raise ApiError("账户参数无效") from None
+        if view == "folder":
+            if account_id is None:
+                raise ApiError("请指定文件夹所属账户")
+            if not folder:
+                raise ApiError("请指定文件夹")
+            where.append("m.account_id=?")
+            args.append(account_id)
+            where.append("m.folder=?")
+            args.append(folder)
+        else:
+            where.append("m.folder_role=?")
+            args.append(self.VIEW_ROLES[view])
+            if account_id is not None:
+                where.append("m.account_id=?")
+                args.append(account_id)
         if view == "unread":
             where.append("m.seen=0")
         elif view == "starred":
             where.append("m.flagged=1")
         elif view == "attachments":
             where.append("m.has_attachments=1")
-        account_raw = params.get("account_id")
-        if account_raw not in (None, "", "all", 0, "0"):
-            try:
-                account_id = int(account_raw)
-            except (TypeError, ValueError):
-                raise ApiError("账户参数无效") from None
-            where.append("m.account_id=?")
-            args.append(account_id)
         clauses, clause_params = self._search_clauses(params.get("q") or "")
         where.extend(clauses)
         args.extend(clause_params)
-        return where, args, view, category
+        return where, args, view, category, folder
 
     _LIST_COLUMNS = (
         "m.id, m.account_id, m.folder, m.subject, m.sender_name, m.sender_email, m.date_ts, m.snippet, "
@@ -490,8 +542,7 @@ class MailService:
         )
         category_counts = {c: 0 for c in CATEGORIES}
         for r in cat_rows:
-            if r["category"] in category_counts:
-                category_counts[r["category"]] = int(r["c"])
+            category_counts[str(r["category"])] = int(r["c"])
         return category_counts
 
     def list_messages(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -500,7 +551,7 @@ class MailService:
             if not re.fullmatch(r"[0-9a-f]{24}", thread_key):
                 raise ApiError("无效的会话标识")
             return self._list_thread_messages(thread_key, params)
-        where, base_params, view, category = self._message_filter(params)
+        where, base_params, view, category, folder = self._message_filter(params)
         base_sql = " AND ".join(where)
         category_counts = self._category_counts(base_sql, base_params)
         total = sum(category_counts.values())
@@ -513,7 +564,9 @@ class MailService:
         limit, offset = self._page_args(params)
         threaded = str(params.get("threads") or "").lower() in ("1", "true", "yes")
         if threaded:
-            return self._list_threads(query_where, query_params, view, category, category_counts, total, limit, offset)
+            result = self._list_threads(query_where, query_params, view, category, category_counts, total, limit, offset)
+            result["folder"] = folder
+            return result
         rows = self.db.query(
             f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {query_where} "
             "ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
@@ -527,11 +580,15 @@ class MailService:
             "category_counts": category_counts,
             "view": view,
             "category": category,
+            "folder": folder,
         }
 
     def _list_thread_messages(self, thread_key: str, params: dict[str, Any]) -> dict[str, Any]:
-        base_sql = "m.folder='INBOX' AND m.thread_key=?"
-        base_params: list[Any] = [thread_key]
+        scope = {k: params.get(k) for k in ("view", "account_id", "folder", "q")}
+        where, base_params, view, _category, folder = self._message_filter(scope)
+        where.append("m.thread_key=?")
+        base_params.append(thread_key)
+        base_sql = " AND ".join(where)
         category_counts = self._category_counts(base_sql, base_params)
         limit, offset = self._page_args(params)
         rows = self.db.query(
@@ -545,8 +602,9 @@ class MailService:
             "offset": offset,
             "limit": limit,
             "category_counts": category_counts,
-            "view": "inbox",
+            "view": view,
             "category": "",
+            "folder": folder,
         }
 
     def _list_threads(
@@ -620,6 +678,7 @@ class MailService:
             "id": int(row["id"]),
             "account_id": int(row["account_id"]),
             "folder": row["folder"],
+            "folder_role": row["folder_role"] or "inbox",
             "message_id": row["message_id"],
             "in_reply_to": row["in_reply_to"],
             "refs": row["refs"],
@@ -658,23 +717,49 @@ class MailService:
             raise MailError("邮箱凭据为空")
         return secret, ""
 
-    def bulk_action(self, ids: Any, action: str, scope: Any = None) -> dict[str, Any]:
-        if action not in ("read", "unread", "star", "unstar", "delete"):
+    ACTIONS = ("read", "unread", "star", "unstar", "delete", "archive", "junk", "notjunk", "move")
+
+    def _eligible_accounts(self, action: str, target: str) -> list[int]:
+        accounts = self.db.query("SELECT * FROM accounts ORDER BY id")
+        if action in ("move", "junk"):
+            move_key = f"folder:{target}" if action == "move" else "junk"
+            return [int(a["id"]) for a in accounts if self.rules.account_can_move(a, move_key)]
+        if action == "archive":
+            return [int(a["id"]) for a in accounts]
+        return [int(a["id"]) for a in accounts]
+
+    def bulk_action(self, ids: Any, action: str, scope: Any = None, folder: Any = None) -> dict[str, Any]:
+        if action not in self.ACTIONS:
             raise ApiError("无效的操作")
+        target_name = str(folder or "").strip()[:255]
+        if action == "move" and not target_name:
+            raise ApiError("请选择目标文件夹")
         remaining: int | None = None
         if scope is not None:
             if not isinstance(scope, dict):
                 raise ApiError("无效的操作范围")
-            scope_params = {k: scope.get(k) for k in ("view", "category", "account_id", "q")}
-            where, where_args, _, _ = self._message_filter(scope_params)
+            scope_params = {k: scope.get(k) for k in ("view", "category", "account_id", "q", "folder")}
+            where, where_args, _, _, _ = self._message_filter(scope_params)
             need = {
                 "read": "m.seen=0",
                 "unread": "m.seen=1",
                 "star": "m.flagged=0",
                 "unstar": "m.flagged=1",
+                "archive": "m.folder_role NOT IN ('archive','all')",
+                "junk": "m.folder_role<>'junk'",
+                "notjunk": "m.folder_role<>'inbox'",
+                "move": "m.folder<>?",
             }.get(action)
+            if action in ("archive", "junk", "notjunk", "move"):
+                eligible = self._eligible_accounts(action, target_name)
+                if not eligible:
+                    return {"ok": True, "updated": 0, "remaining": 0}
+                where.append("m.account_id IN (" + ",".join("?" for _ in eligible) + ")")
+                where_args.extend(eligible)
             if need:
                 where.append(need)
+                if action == "move":
+                    where_args.append(target_name)
             excludes = scope.get("exclude_ids") or []
             clean_ex: list[int] = []
             if isinstance(excludes, list):
@@ -710,19 +795,44 @@ class MailService:
             rows = self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", clean_ids)
             if not rows:
                 raise ApiError("邮件不存在", 404)
-        updated = self._apply_action_rows(rows, action)
+        updated, skipped = self._apply_action_rows(rows, action, target_name)
+        if updated:
+            self.events.publish("change", {"scope": "messages", "action": action})
         if scope is not None:
-            return {"ok": True, "updated": updated, "remaining": remaining}
-        return {"ok": True, "updated": updated}
+            result: dict[str, Any] = {"ok": True, "updated": updated, "remaining": remaining}
+        else:
+            result = {"ok": True, "updated": updated}
+        if skipped:
+            result["skipped"] = skipped
+        return result
 
-    def _apply_action_rows(self, rows: list[Any], action: str) -> int:
+    def _move_local_row(self, m: Any, dest: str, dest_role: str, located: tuple[int, int] | None = None) -> None:
+        now = self.db.now()
+        if located is not None:
+            validity, uid = located
+            self.db.execute(
+                "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=? WHERE id=?",
+                (dest, dest_role, int(uid), int(validity), now, m["id"]),
+            )
+            return
+        if (m["folder"] or "").lower() == dest.lower():
+            self.db.execute("UPDATE messages SET folder_role=?, updated_at=? WHERE id=?", (dest_role, now, m["id"]))
+            return
+        self.db.execute(
+            "UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=? WHERE id=?",
+            (dest, dest_role, now, m["id"]),
+        )
+
+    def _apply_action_rows(self, rows: list[Any], action: str, target_name: str = "") -> tuple[int, int]:
         accounts = {int(r["id"]): r for r in self.db.query("SELECT * FROM accounts")}
         updated = 0
+        skipped = 0
         # 按账户 + 文件夹 + 是否远程分组
         groups: dict[tuple[int, str, bool], list[Any]] = {}
         for row in rows:
             acc = accounts.get(int(row["account_id"]))
             if acc is None:
+                skipped += 1
                 continue
             remote = bool(row["uid"] is not None and acc["provider"] != "demo" and acc["imap_host"])
             groups.setdefault((int(acc["id"]), row["folder"], remote), []).append(row)
@@ -734,35 +844,20 @@ class MailService:
         }
         for (account_id, folder, remote), msgs in groups.items():
             acc = accounts[account_id]
-            if not remote:
-                for m in msgs:
-                    self._apply_local_action(m, action)
-                    updated += 1
-                continue
-            imap = None
-            try:
-                secret, token = self._action_auth(acc)
-                imap = imap_client.connect(
-                    acc["imap_host"], int(acc["imap_port"]), acc["imap_security"],
-                    acc["username"] or acc["email"], secret, auth_type=acc["auth_type"], oauth_token=token,
-                )
-                imap_client.select_folder(imap, folder)
-                if action == "delete":
-                    trash_folder = acc["trash_folder"]
-                    if not trash_folder:
-                        folders = imap_client.list_folders(imap)
-                        special = imap_client.pick_special_folders(folders)
-                        trash_folder = special["trash"]
-                        self.db.execute("UPDATE accounts SET trash_folder=? WHERE id=?", (trash_folder, account_id))
-                    for m in msgs:
-                        if not trash_folder:
-                            raise MailError("未找到该邮箱的垃圾箱文件夹，无法删除")
-                        if folder.lower() != trash_folder.lower():
-                            imap_client.move_to_trash_selected(imap, int(m["uid"]), trash_folder)
-                        self._delete_local_message(m)
-                        updated += 1
-                else:
-                    flag, add, set_sql = flag_ops[action]
+            if action in flag_ops:
+                flag, add, set_sql = flag_ops[action]
+                if not remote:
+                    now = self.db.now()
+                    self.db.executemany(
+                        f"UPDATE messages SET {set_sql}, updated_at=? WHERE id=?",
+                        [(now, m["id"]) for m in msgs],
+                    )
+                    updated += len(msgs)
+                    continue
+                imap = None
+                try:
+                    imap = self._open_action_imap(acc)
+                    imap_client.select_folder(imap, folder)
                     imap_client.store_flag_many(imap, [int(m["uid"]) for m in msgs], flag, add)
                     now = self.db.now()
                     self.db.executemany(
@@ -770,15 +865,118 @@ class MailService:
                         [(now, m["id"]) for m in msgs],
                     )
                     updated += len(msgs)
-            except (MailError, OAuthError, ValueError) as exc:
-                raise ApiError(str(exc), 502) from exc
-            finally:
-                if imap is not None:
-                    try:
-                        imap.logout()
-                    except Exception:  # noqa: BLE001
-                        pass
-        return updated
+                except (MailError, OAuthError, ValueError) as exc:
+                    raise ApiError(str(exc), 502) from exc
+                finally:
+                    self._close_imap(imap)
+                continue
+            if action == "delete":
+                permanent = [m for m in msgs if (m["folder_role"] or "") == "trash"]
+                normal = [m for m in msgs if (m["folder_role"] or "") != "trash"]
+                if permanent:
+                    if remote:
+                        imap = None
+                        try:
+                            imap = self._open_action_imap(acc)
+                            imap_client.select_folder(imap, folder)
+                            imap_client.delete_permanently_selected(imap, [int(m["uid"]) for m in permanent])
+                        except (MailError, OAuthError, ValueError) as exc:
+                            raise ApiError(str(exc), 502) from exc
+                        finally:
+                            self._close_imap(imap)
+                    for m in permanent:
+                        self._delete_local_message(m)
+                    updated += len(permanent)
+                if normal:
+                    trash = self._trash_target(acc)
+                    if trash is None and not remote:
+                        trash = ("Trash", "trash")
+                    if trash is None:
+                        skipped += len(normal)
+                        continue
+                    trash_name, trash_role = trash
+                    if remote:
+                        imap = None
+                        try:
+                            imap = self._open_action_imap(acc)
+                            imap_client.select_folder(imap, folder)
+                            for m in normal:
+                                located = None
+                                if m["folder"].lower() != trash_name.lower():
+                                    located = imap_client.move_selected(imap, int(m["uid"]), trash_name)
+                                self._move_local_row(m, trash_name, trash_role, located)
+                        except (MailError, OAuthError, ValueError) as exc:
+                            raise ApiError(str(exc), 502) from exc
+                        finally:
+                            self._close_imap(imap)
+                    else:
+                        for m in normal:
+                            self._move_local_row(m, trash_name, trash_role)
+                    updated += len(normal)
+                continue
+            # 归档 / 垃圾邮件 / 非垃圾邮件 / 移动到指定文件夹
+            if action == "notjunk":
+                dest: tuple[str, str] | None = ("INBOX", "inbox")
+            elif action == "move":
+                role_row = self.db.query_one(
+                    "SELECT role FROM account_folders WHERE account_id=? AND name=?", (account_id, target_name)
+                )
+                dest = (target_name, str(role_row["role"]) if role_row else "custom") if role_row else None
+                if remote and dest is None:
+                    # 服务器上存在但尚未入册的文件夹：允许尝试移动
+                    dest = (target_name, "custom")
+            else:
+                dest = None
+            imap = None
+            if remote:
+                try:
+                    imap = self._open_action_imap(acc)
+                    imap_client.select_folder(imap, folder)
+                    if dest is None:
+                        dest = self.rules.resolve_move_target(acc, action, imap=imap)
+                    if dest is None:
+                        skipped += len(msgs)
+                        continue
+                    dest_name, dest_role = dest
+                    for m in msgs:
+                        located = None
+                        if m["folder"].lower() != dest_name.lower():
+                            located = imap_client.move_selected(imap, int(m["uid"]), dest_name)
+                        self._move_local_row(m, dest_name, dest_role, located)
+                    updated += len(msgs)
+                except (MailError, OAuthError, ValueError) as exc:
+                    raise ApiError(str(exc), 502) from exc
+                finally:
+                    self._close_imap(imap)
+                continue
+            if dest is None:
+                dest = self.rules.resolve_move_target(acc, action, imap=None)
+            if dest is None:
+                skipped += len(msgs)
+                continue
+            dest_name, dest_role = dest
+            for m in msgs:
+                self._move_local_row(m, dest_name, dest_role)
+            updated += len(msgs)
+        return updated, skipped
+
+    def _open_action_imap(self, acc: Any) -> Any:
+        secret, token = self._action_auth(acc)
+        return imap_client.connect(
+            acc["imap_host"], int(acc["imap_port"]), acc["imap_security"],
+            acc["username"] or acc["email"], secret, auth_type=acc["auth_type"], oauth_token=token,
+        )
+
+    @staticmethod
+    def _close_imap(imap: Any) -> None:
+        if imap is not None:
+            try:
+                imap.logout()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _trash_target(self, acc: Any) -> tuple[str, str] | None:
+        return self.rules.resolve_move_target(acc, "trash", imap=None)
 
     def _apply_local_action(self, m: Any, action: str) -> None:
         now = self.db.now()
@@ -808,6 +1006,162 @@ class MailService:
         if found is None:
             raise ApiError("附件不存在", 404)
         return found
+
+    def _message_row(self, message_id: int) -> Any:
+        row = self.db.query_one("SELECT * FROM messages WHERE id=?", (int(message_id),))
+        if row is None:
+            raise ApiError("邮件不存在", 404)
+        return row
+
+    def _raw_bytes(self, row: Any) -> bytes:
+        path = raw_abs(self.data_dir, row["raw_path"] or "")
+        if not path.is_file():
+            raise ApiError("原始邮件文件已丢失", 404)
+        return path.read_bytes()
+
+    @staticmethod
+    def _safe_download_stem(name: str, fallback: str, limit: int = 80) -> str:
+        clean = re.sub(r'[\x00-\x1f\x7f"\\/:*?<>|]+', "_", (name or "").strip())
+        clean = re.sub(r"\s+", " ", clean).strip(" .")[:limit].strip()
+        return clean or fallback
+
+    def get_attachments_zip(self, message_id: int) -> tuple[str, bytes]:
+        row = self._message_row(message_id)
+        raw = self._raw_bytes(row)
+        files = [(a["filename"], a["data"]) for a in extract_attachments(raw) if not a["inline"]]
+        if not files:
+            raise ApiError("该邮件没有可下载的附件", 404)
+        if sum(len(d) for _, d in files) > 100 * 1024 * 1024:
+            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
+        buf = io.BytesIO()
+        used: dict[str, int] = {}
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, data in files:
+                base = os.path.basename((name or "").replace("\\", "/")).strip() or "附件"
+                base = re.sub(r"[\x00-\x1f\x7f]", "", base)[:150] or "附件"
+                stem, ext = os.path.splitext(base)
+                count = used.get(base.lower(), 0)
+                used[base.lower()] = count + 1
+                zf.writestr(base if count == 0 else f"{stem} ({count + 1}){ext}", data)
+        stem = self._safe_download_stem(row["subject"] or "", "附件", 60)
+        return f"{stem}.zip", buf.getvalue()
+
+    def get_raw_message(self, message_id: int) -> tuple[str, bytes]:
+        row = self._message_row(message_id)
+        raw = self._raw_bytes(row)
+        stem = self._safe_download_stem(row["subject"] or "", f"message-{int(row['id'])}")
+        return f"{stem}.eml", raw
+
+    def print_document(self, message_id: int, images: bool, theme: str, nonce: str) -> str:
+        if theme not in ("light", "dark"):
+            raise ApiError("无效的主题")
+        row = self._message_row(message_id)
+        if images and row["body_html_images"]:
+            fragment = row["body_html_images"]
+        else:
+            fragment = row["body_html"] or text_to_html(row["body_text"])
+
+        def addrs(raw_json: str) -> str:
+            try:
+                items = json.loads(raw_json or "[]")
+            except Exception:  # noqa: BLE001
+                items = []
+            out = []
+            for item in items:
+                if not isinstance(item, dict) or not item.get("email"):
+                    continue
+                name = str(item.get("name") or "").strip()
+                email_addr = str(item.get("email") or "").strip()
+                out.append(f"{name} <{email_addr}>" if name else email_addr)
+            return "、".join(out)
+
+        subject = row["subject"] or "（无主题）"
+        sender = f"{row['sender_name']} <{row['sender_email']}>" if row["sender_email"] else row["sender_name"]
+        when = row["date_raw"] or time.strftime("%Y-%m-%d %H:%M", time.localtime(int(row["date_ts"] or 0)))
+        meta = [f"发件人：{html_lib.escape(sender or '未知发件人')}", f"收件人：{html_lib.escape(addrs(row['recipients_to']) or '（无）')}"]
+        cc = addrs(row["recipients_cc"])
+        if cc:
+            meta.append(f"抄送：{html_lib.escape(cc)}")
+        meta.append(f"时间：{html_lib.escape(when)}")
+        img_src = "data: https: http:" if images else "data:"
+        csp = (
+            f"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; "
+            f"script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        )
+        theme_attr = ' data-xmail-theme="dark"' if theme == "dark" else ""
+        title = html_lib.escape(subject)
+        return (
+            f'<!doctype html><html lang="zh-CN"{theme_attr}><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
+            f"<title>{title}</title><style>"
+            "body{margin:0;background:#f6f4ef;color:#1f241f;font:14px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}"
+            ".xmail-print-bar{position:sticky;top:0;z-index:2;display:flex;gap:8px;justify-content:flex-end;padding:10px 16px;background:#fff;border-bottom:1px solid #e5e0d5}"
+            ".xmail-print-bar button{font:inherit;padding:6px 16px;border-radius:8px;border:1px solid #cfc8b8;background:#fff;color:#1f241f;cursor:pointer}"
+            ".xmail-print-doc{max-width:840px;margin:0 auto;padding:24px 16px 48px}"
+            ".xmail-print-head{background:#fff;border:1px solid #e5e0d5;border-radius:12px;padding:18px 22px;margin-bottom:16px}"
+            ".xmail-print-head h1{font-size:20px;margin:0 0 10px;line-height:1.4;overflow-wrap:anywhere}"
+            ".xmail-print-meta{font-size:13px;color:#5b625a;line-height:1.8;overflow-wrap:anywhere}"
+            ".xmail-print-body{background:#fff;border:1px solid #e5e0d5;border-radius:12px;padding:22px;overflow-wrap:anywhere}"
+            ".xmail-print-body img{max-width:100%;height:auto}"
+            'html[data-xmail-theme="dark"] body{background:#141715;color:#e8ebe4}'
+            'html[data-xmail-theme="dark"] .xmail-print-bar,html[data-xmail-theme="dark"] .xmail-print-head,html[data-xmail-theme="dark"] .xmail-print-body{background:#1d211e;border-color:#333a34;color:#e8ebe4}'
+            'html[data-xmail-theme="dark"] .xmail-print-bar button{background:#252b26;border-color:#3b433c;color:#e8ebe4}'
+            'html[data-xmail-theme="dark"] .xmail-print-meta{color:#aeb6ab}'
+            "@media print{body{background:#fff!important;color:#000!important}.xmail-print-bar{display:none!important}"
+            ".xmail-print-doc{max-width:none;padding:0}.xmail-print-head,.xmail-print-body{border:0;padding:0;background:#fff!important;color:#000!important}"
+            "html[data-xmail-theme=dark] .xmail-print-head,html[data-xmail-theme=dark] .xmail-print-body{background:#fff!important;color:#000!important}"
+            "html[data-xmail-theme=dark] .xmail-print-meta{color:#444!important}}"
+            "</style></head><body>"
+            '<div class="xmail-print-bar"><button id="xmail-print-btn" type="button">打印</button>'
+            '<button id="xmail-close-btn" type="button">关闭</button></div>'
+            f'<div class="xmail-print-doc"><div class="xmail-print-head"><h1>{title}</h1>'
+            f'<div class="xmail-print-meta">{"<br>".join(meta)}</div></div>'
+            f'<div class="xmail-print-body">{fragment}</div></div>'
+            f"<script nonce=\"{nonce}\">"
+            "document.getElementById('xmail-print-btn').addEventListener('click',function(){window.print();});"
+            "document.getElementById('xmail-close-btn').addEventListener('click',function(){window.close();});"
+            "window.addEventListener('load',function(){setTimeout(function(){window.print();},250);});"
+            "</script></body></html>"
+        )
+
+    # ---------- 过滤规则 ----------
+    def list_rules(self) -> dict[str, Any]:
+        return {"rules": self.rules.list_rules()}
+
+    def create_rule(self, data: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rule = self.rules.create_rule(data)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+        self.events.publish("change", {"scope": "rules"})
+        return rule
+
+    def update_rule(self, rule_id: int, data: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rule = self.rules.update_rule(rule_id, data)
+        except RuleNotFound as exc:
+            raise ApiError(str(exc), 404) from None
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+        self.events.publish("change", {"scope": "rules"})
+        return rule
+
+    def delete_rule(self, rule_id: int) -> None:
+        try:
+            self.rules.delete_rule(rule_id)
+        except RuleNotFound as exc:
+            raise ApiError(str(exc), 404) from None
+        self.events.publish("change", {"scope": "rules"})
+
+    def apply_rule(self, rule_id: int) -> dict[str, Any]:
+        try:
+            res = self.rules.apply_to_existing(rule_id)
+        except RuleNotFound as exc:
+            raise ApiError(str(exc), 404) from None
+        if res.get("updated"):
+            self.events.publish("change", {"scope": "messages", "action": "rule"})
+        return res
 
     # ---------- 附件上传 ----------
     def cleanup_uploads(self) -> None:

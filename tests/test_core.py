@@ -371,6 +371,8 @@ def test_db_migrates_old_messages_table(tmp_path):
     path = tmp_path / "old.db"
     conn = sqlite3.connect(str(path))
     conn.executescript(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, "
+        "sent_folder TEXT, trash_folder TEXT, imap_delimiter TEXT);"
         "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, "
         "folder TEXT NOT NULL DEFAULT 'INBOX', uid INTEGER, uidvalidity INTEGER, "
         "message_id TEXT NOT NULL DEFAULT '', in_reply_to TEXT NOT NULL DEFAULT '', refs TEXT NOT NULL DEFAULT '', "
@@ -382,21 +384,41 @@ def test_db_migrates_old_messages_table(tmp_path):
         "code_value TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'important', "
         "seen INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, "
         "raw_path TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+        "INSERT INTO accounts(id, email, sent_folder, trash_folder, imap_delimiter) VALUES(1,'u@x.com','Sent','Trash','/');"
     )
     conn.execute(
         "INSERT INTO messages(account_id, folder, subject, message_id, date_ts, sender_email, created_at, updated_at) "
         "VALUES(1,'INBOX','Re: Hello','<a@b>',100,'a@x.com',1,1)"
     )
+    conn.execute(
+        "INSERT INTO messages(account_id, folder, category, created_at, updated_at) VALUES(1,'Sent','sent',1,1)"
+    )
+    conn.execute(
+        "INSERT INTO messages(account_id, folder, created_at, updated_at) VALUES(1,'Trash',1,1)"
+    )
+    conn.execute(
+        "INSERT INTO messages(account_id, folder, created_at, updated_at) VALUES(1,'自定义',1,1)"
+    )
     conn.commit()
     conn.close()
 
     db = Database(path)
-    row = db.query_one("SELECT thread_key FROM messages")
+    row = db.query_one("SELECT thread_key FROM messages WHERE folder='INBOX'")
     assert row["thread_key"] == parser.thread_key_for(1, "Re: Hello", "<a@b>", 100, "a@x.com")
+    roles = {r["folder"]: r["folder_role"] for r in db.query("SELECT folder, folder_role FROM messages")}
+    assert roles == {"INBOX": "inbox", "Sent": "sent", "Trash": "trash", "自定义": "custom"}
+    folders = {(r["name"], r["role"]) for r in db.query("SELECT name, role FROM account_folders")}
+    assert {("INBOX", "inbox"), ("Sent", "sent"), ("Trash", "trash")} <= folders
+    assert db.scalar("SELECT COUNT(*) FROM rules") == 0
     idx = {r["name"] for r in db.query("PRAGMA index_list(messages)")}
-    assert {"idx_messages_folder_thread", "idx_messages_acct_folder_thread", "idx_messages_folder_seen"} <= idx
-    assert db.scalar("PRAGMA user_version") == 2
+    assert {
+        "idx_messages_folder_thread", "idx_messages_acct_folder_thread", "idx_messages_folder_seen",
+        "idx_messages_role_date", "idx_messages_role_seen", "idx_messages_role_cat", "idx_messages_acct_role",
+    } <= idx
+    assert db.scalar("PRAGMA user_version") == 3
     db.close()
     db2 = Database(path)
-    assert db2.query_one("SELECT thread_key FROM messages")["thread_key"] == row["thread_key"]
+    assert db2.query_one("SELECT thread_key FROM messages WHERE folder='INBOX'")["thread_key"] == row["thread_key"]
+    assert db2.scalar("SELECT COUNT(*) FROM account_folders") == 3
+    assert db2.scalar("PRAGMA user_version") == 3
     db2.close()

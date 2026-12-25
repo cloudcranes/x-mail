@@ -47,6 +47,30 @@ def delete_folder_messages(db: Database, data_dir: Path, account_id: int, folder
     db.execute("DELETE FROM messages WHERE account_id=? AND folder=?", (account_id, folder))
 
 
+def delete_message_rows(db: Database, data_dir: Path, rows: list[Any]) -> int:
+    for row in rows:
+        _remove_raw(data_dir, row["raw_path"] or "")
+    if rows:
+        db.executemany("DELETE FROM messages WHERE id=?", [(int(r["id"]),) for r in rows])
+    return len(rows)
+
+
+def resolve_folder_role(db: Database, account_id: int, folder: str) -> str:
+    row = db.query_one("SELECT role FROM account_folders WHERE account_id=? AND name=?", (int(account_id), folder))
+    if row and row["role"]:
+        return str(row["role"])
+    if (folder or "").strip().upper() == "INBOX":
+        return "inbox"
+    acc = db.query_one("SELECT sent_folder, trash_folder FROM accounts WHERE id=?", (int(account_id),))
+    if acc is not None:
+        low = (folder or "").lower()
+        if acc["sent_folder"] and str(acc["sent_folder"]).lower() == low:
+            return "sent"
+        if acc["trash_folder"] and str(acc["trash_folder"]).lower() == low:
+            return "trash"
+    return "custom"
+
+
 def ingest_message(
     db: Database,
     data_dir: Path,
@@ -59,6 +83,7 @@ def ingest_message(
     flags: set[str] | None = None,
     seen_override: int | None = None,
     category_override: str | None = None,
+    folder_role: str | None = None,
 ) -> int:
     parsed = parse_raw_message(raw)
     now = int(time.time())
@@ -66,8 +91,11 @@ def ingest_message(
     seen = (1 if "\\seen" in norm_flags else 0) if norm_flags is not None else (int(seen_override) if seen_override is not None else 0)
     flagged = (1 if "\\flagged" in norm_flags else 0) if norm_flags is not None else 0
     category = category_override or parsed["category"]
+    if not folder_role:
+        folder_role = resolve_folder_role(db, account_id, folder)
     values = {
         "folder": folder,
+        "folder_role": folder_role,
         "uid": uid,
         "uidvalidity": uidvalidity,
         "message_id": parsed["message_id"],
@@ -102,14 +130,18 @@ def ingest_message(
     existing = None
     if uid is not None:
         existing = db.query_one(
-            "SELECT id, raw_path FROM messages WHERE account_id=? AND folder=? AND uid=?",
+            "SELECT id, raw_path, uid, category FROM messages WHERE account_id=? AND folder=? AND uid=?",
             (account_id, folder, uid),
         )
         if existing is None and parsed["message_id"]:
             existing = db.query_one(
-                "SELECT id, raw_path FROM messages WHERE account_id=? AND folder=? AND uid IS NULL AND message_id=?",
+                "SELECT id, raw_path, uid, category FROM messages WHERE account_id=? AND folder=? AND uid IS NULL AND message_id=?",
                 (account_id, folder, parsed["message_id"]),
             )
+    if existing is not None and category_override is None and existing["category"]:
+        # 移动/规则留下的记录被远端同步接管或刷新时，保留已应用的分类
+        category = str(existing["category"])
+        values["category"] = category
     try:
         if existing is not None:
             old_paths.append(existing["raw_path"])

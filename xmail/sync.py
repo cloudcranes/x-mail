@@ -12,7 +12,7 @@ from .crypto import Crypto
 from .db import Database
 from .imap_client import MailError, describe_error
 from .oauth import OAuthError, OAuthManager
-from .store import delete_folder_messages, ingest_message
+from .store import delete_folder_messages, delete_message_rows, ingest_message
 
 log = logging.getLogger("xmail.sync")
 
@@ -24,6 +24,8 @@ class SyncManager:
         self.oauth = oauth
         self.data_dir = data_dir
         self.config = config
+        self.rules: Any = None
+        self.events: Any = None
         self._lock = threading.Lock()
         self._syncing: set[int] = set()
         self._pending: set[int] = set()
@@ -207,6 +209,14 @@ class SyncManager:
                 )
             raise
 
+    def _publish(self, kind: str, **data: Any) -> None:
+        events = self.events
+        if events is not None:
+            try:
+                events.publish(kind, data)
+            except Exception:  # noqa: BLE001
+                pass
+
     def sync_account(self, account_id: int, force: bool = False) -> dict[str, Any]:
         account_id = int(account_id)
         with self._lock:
@@ -226,15 +236,34 @@ class SyncManager:
             try:
                 imap = self._connect(account)
                 folders = imap_client.list_folders(imap)
+                classed = imap_client.classify_folders(folders)
                 special = imap_client.pick_special_folders(folders)
                 self.db.execute(
                     "UPDATE accounts SET sent_folder=?, trash_folder=?, imap_delimiter=? WHERE id=?",
                     (special["sent"], special["trash"], special["delimiter"], account_id),
                 )
-                fetched_total += self._sync_folder(imap, account_id, "INBOX", self.config.initial_sync, None)
-                sent = special["sent"]
-                if sent and sent.upper() != "INBOX":
-                    fetched_total += self._sync_folder(imap, account_id, sent, self.config.initial_sync, "sent")
+                self._save_folders(account_id, classed, special["delimiter"] or account["imap_delimiter"] or "")
+                fetched_total += self._sync_folder(
+                    imap, account_id, "INBOX", self.config.initial_sync, None, role="inbox",
+                )
+                rank = {"sent": 1, "archive": 2, "junk": 4, "trash": 5, "custom": 6}
+                rest = [f for f in classed if f["synced"] and f["name"] != "INBOX"]
+                rest.sort(key=lambda f: (rank.get(f["role"], 9), f["name"]))
+                custom_count = 0
+                for f in rest:
+                    if f["role"] == "custom":
+                        custom_count += 1
+                        if custom_count > 30:
+                            continue
+                    try:
+                        fetched_total += self._sync_folder(
+                            imap, account_id, f["name"], self.config.initial_sync,
+                            "sent" if f["role"] == "sent" else None, role=f["role"],
+                        )
+                    except MailError as exc:
+                        log.warning("sync folder %s of account %s failed: %s", f["name"], account_id, exc)
+                    except Exception:  # noqa: BLE001
+                        log.exception("sync folder %s of account %s failed", f["name"], account_id)
                 now = self.db.now()
                 self.db.execute(
                     "UPDATE accounts SET last_sync_at=?, last_error=NULL WHERE id=?",
@@ -242,6 +271,7 @@ class SyncManager:
                 )
                 with self._lock:
                     self._errors.pop(account_id, None)
+                self._publish("sync", account_id=account_id, ok=True, fetched=fetched_total)
                 return {"ok": True, "fetched": fetched_total}
             except OAuthError as exc:
                 msg = str(exc)
@@ -255,6 +285,7 @@ class SyncManager:
             self.db.execute("UPDATE accounts SET last_error=? WHERE id=?", (msg, account_id))
             with self._lock:
                 self._errors[account_id] = msg
+            self._publish("sync", account_id=account_id, ok=False)
             return {"ok": False, "error": msg}
         finally:
             if imap is not None:
@@ -274,7 +305,28 @@ class SyncManager:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _sync_folder(self, imap: Any, account_id: int, folder: str, initial_limit: int, category_override: str | None) -> int:
+    def _save_folders(self, account_id: int, classed: list[dict[str, Any]], delimiter: str) -> None:
+        """把本次发现的文件夹与用途写入 account_folders，并清理服务器上已消失的文件夹。"""
+        now = self.db.now()
+        known = {f["name"] for f in classed}
+        old = {r["name"] for r in self.db.query("SELECT name FROM account_folders WHERE account_id=?", (account_id,))}
+        for f in classed:
+            self.db.execute(
+                "INSERT INTO account_folders(account_id, name, role, delimiter, synced, updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(account_id, name) DO UPDATE SET role=excluded.role, delimiter=excluded.delimiter, "
+                "synced=excluded.synced, updated_at=excluded.updated_at",
+                (account_id, f["name"], f["role"], f["delimiter"] or delimiter, 1 if f["synced"] else 0, now),
+            )
+        for name in old - known:
+            if name == "INBOX":
+                continue
+            delete_folder_messages(self.db, self.data_dir, account_id, name)
+            self.db.execute("DELETE FROM account_folders WHERE account_id=? AND name=?", (account_id, name))
+
+    def _sync_folder(
+        self, imap: Any, account_id: int, folder: str, initial_limit: int,
+        category_override: str | None, *, role: str = "inbox",
+    ) -> int:
         uidvalidity = imap_client.select_folder(imap, folder, readonly=False)
         row = self.db.query_one("SELECT * FROM folders WHERE account_id=? AND name=?", (account_id, folder))
         last_uid = int(row["last_uid"]) if row else 0
@@ -298,50 +350,60 @@ class SyncManager:
                 (uidvalidity, account_id, folder),
             )
 
+        all_uids = imap_client.search_all_uids(imap, strict=True)
+        remote_set = set(all_uids)
         fetched = 0
         if last_uid <= 0:
-            all_uids = imap_client.search_all_uids(imap)
-            if not all_uids:
-                self.db.execute(
-                    "UPDATE folders SET synced_at=? WHERE account_id=? AND name=?",
-                    (self.db.now(), account_id, folder),
-                )
-                return 0
-            to_fetch = all_uids[-initial_limit:]
-            new_last = max(all_uids)
+            to_fetch = all_uids[-initial_limit:] if all_uids else []
+            new_last = max(all_uids) if all_uids else 0
         else:
-            new_uids = imap_client.search_uids_since(imap, last_uid)
-            if not new_uids:
-                self._sync_flags(imap, account_id, folder)
-                self.db.execute(
-                    "UPDATE folders SET synced_at=? WHERE account_id=? AND name=?",
-                    (self.db.now(), account_id, folder),
-                )
-                return 0
+            new_uids = [u for u in all_uids if u > last_uid]
             if len(new_uids) > 500:
                 # 极端积压时只取最新 500 封，避免一次同步占用过久
                 to_fetch = new_uids[-500:]
             else:
                 to_fetch = new_uids
-            new_last = max(to_fetch)
+            new_last = max(to_fetch) if to_fetch else 0
 
-        items = imap_client.fetch_messages(imap, to_fetch)
-        for item in items:
-            try:
-                ingest_message(
-                    self.db, self.data_dir, account_id, folder, item["raw"],
-                    uid=int(item["uid"]), uidvalidity=uidvalidity, flags=item["flags"],
-                    category_override=category_override,
-                )
-                fetched += 1
-            except Exception:  # noqa: BLE001
-                log.exception("ingest failed for uid %s", item.get("uid"))
+        if to_fetch:
+            items = imap_client.fetch_messages(imap, to_fetch)
+            account = self.db.query_one("SELECT * FROM accounts WHERE id=?", (account_id,))
+            for item in items:
+                try:
+                    uid = int(item["uid"])
+                    msg_id = ingest_message(
+                        self.db, self.data_dir, account_id, folder, item["raw"],
+                        uid=uid, uidvalidity=uidvalidity, flags=item["flags"],
+                        category_override=category_override, folder_role=role,
+                    )
+                    fetched += 1
+                    if role == "inbox" and self.rules is not None and account is not None:
+                        try:
+                            self.rules.apply_on_ingest(imap, account, msg_id, folder)
+                        except Exception:  # noqa: BLE001
+                            log.exception("rule apply failed for message %s", msg_id)
+                except Exception:  # noqa: BLE001
+                    log.exception("ingest failed for uid %s", item.get("uid"))
         self.db.execute(
             "UPDATE folders SET last_uid=?, uidvalidity=?, synced_at=? WHERE account_id=? AND name=?",
             (max(last_uid, new_last), uidvalidity, self.db.now(), account_id, folder),
         )
+        self._reconcile_deletions(account_id, folder, remote_set)
         self._sync_flags(imap, account_id, folder)
         return fetched
+
+    def _reconcile_deletions(self, account_id: int, folder: str, remote_uids: set[int]) -> int:
+        """服务器上已不存在（被其他客户端移动/删除）的本地邮件同步移除。"""
+        rows = self.db.query(
+            "SELECT id, uid, raw_path FROM messages WHERE account_id=? AND folder=? AND uid IS NOT NULL",
+            (account_id, folder),
+        )
+        gone = [r for r in rows if int(r["uid"]) not in remote_uids]
+        if not gone:
+            return 0
+        removed = delete_message_rows(self.db, self.data_dir, gone)
+        log.info("removed %s locally stale message(s) from %s of account %s", removed, folder, account_id)
+        return removed
 
     def _sync_flags(self, imap: Any, account_id: int, folder: str) -> None:
         """把服务器上最近的已读/星标变化同步回本地。"""

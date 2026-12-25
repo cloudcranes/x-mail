@@ -50,10 +50,37 @@ CREATE TABLE IF NOT EXISTS folders (
     synced_at INTEGER,
     PRIMARY KEY (account_id, name)
 );
+CREATE TABLE IF NOT EXISTS account_folders (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'custom',
+    delimiter TEXT NOT NULL DEFAULT '',
+    synced INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, name)
+);
+CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    account_id INTEGER NOT NULL DEFAULT 0,
+    match_from TEXT NOT NULL DEFAULT '',
+    match_subject TEXT NOT NULL DEFAULT '',
+    match_to TEXT NOT NULL DEFAULT '',
+    match_has_attachment INTEGER NOT NULL DEFAULT 0,
+    match_category TEXT NOT NULL DEFAULT '',
+    action_category TEXT NOT NULL DEFAULT '',
+    action_star INTEGER NOT NULL DEFAULT 0,
+    action_seen INTEGER NOT NULL DEFAULT 0,
+    action_move TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     folder TEXT NOT NULL DEFAULT 'INBOX',
+    folder_role TEXT NOT NULL DEFAULT 'inbox',
     uid INTEGER,
     uidvalidity INTEGER,
     message_id TEXT NOT NULL DEFAULT '',
@@ -128,12 +155,50 @@ class Database:
             self._initialized = True
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
-        """兼容旧库的轻量迁移：补列、回填 thread_key、创建依赖新列的索引。幂等。"""
+        """兼容旧库的轻量迁移：补列、回填 thread_key / folder_role、创建依赖新列的索引。幂等。"""
         from .parser import thread_key_for
 
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         if "thread_key" not in cols:
             conn.execute("ALTER TABLE messages ADD COLUMN thread_key TEXT NOT NULL DEFAULT ''")
+        if "folder_role" not in cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN folder_role TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE messages SET folder_role='inbox' WHERE upper(folder)='INBOX'")
+            conn.execute(
+                "UPDATE messages SET folder_role='sent' WHERE folder_role='' AND (category='sent' OR EXISTS ("
+                "SELECT 1 FROM accounts a WHERE a.id=messages.account_id AND a.sent_folder IS NOT NULL "
+                "AND a.sent_folder<>'' AND lower(a.sent_folder)=lower(messages.folder)))"
+            )
+            conn.execute(
+                "UPDATE messages SET folder_role='trash' WHERE folder_role='' AND EXISTS ("
+                "SELECT 1 FROM accounts a WHERE a.id=messages.account_id AND a.trash_folder IS NOT NULL "
+                "AND a.trash_folder<>'' AND lower(a.trash_folder)=lower(messages.folder))"
+            )
+            conn.execute("UPDATE messages SET folder_role='custom' WHERE folder_role=''")
+        now = int(time.time())
+        conn.execute(
+            "INSERT OR IGNORE INTO account_folders(account_id, name, role, delimiter, synced, updated_at) "
+            "SELECT id, 'INBOX', 'inbox', COALESCE(imap_delimiter, ''), 1, ? FROM accounts",
+            (now,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO account_folders(account_id, name, role, delimiter, synced, updated_at) "
+            "SELECT id, sent_folder, 'sent', COALESCE(imap_delimiter, ''), 1, ? FROM accounts "
+            "WHERE sent_folder IS NOT NULL AND sent_folder<>'' AND upper(sent_folder)<>'INBOX'",
+            (now,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO account_folders(account_id, name, role, delimiter, synced, updated_at) "
+            "SELECT id, trash_folder, 'trash', COALESCE(imap_delimiter, ''), 1, ? FROM accounts "
+            "WHERE trash_folder IS NOT NULL AND trash_folder<>''",
+            (now,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO account_folders(account_id, name, role, delimiter, synced, updated_at) "
+            "SELECT f.account_id, f.name, 'custom', COALESCE(a.imap_delimiter, ''), 1, ? FROM folders f "
+            "JOIN accounts a ON a.id=f.account_id",
+            (now,),
+        )
         while True:
             rows = conn.execute(
                 "SELECT id, account_id, subject, message_id, date_ts, sender_email "
@@ -158,7 +223,19 @@ class Database:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_acct_folder_thread ON messages(account_id, folder, thread_key)"
         )
-        conn.execute("PRAGMA user_version=2")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_role_date ON messages(folder_role, date_ts DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_role_seen ON messages(folder_role, seen, date_ts DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_role_cat ON messages(folder_role, category, date_ts DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_acct_role ON messages(account_id, folder_role, date_ts DESC)"
+        )
+        conn.execute("PRAGMA user_version=3")
 
     def conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)

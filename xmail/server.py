@@ -5,7 +5,9 @@ import gzip
 import json
 import logging
 import mimetypes
+import queue
 import re
+import secrets
 import threading
 import traceback
 import urllib.parse
@@ -17,6 +19,7 @@ from typing import Any
 from . import __version__
 from .auth import SESSION_COOKIE, SESSION_DAYS, AuthManager
 from .config import Config
+from .events import CLOSE
 from .imap_client import MailError
 from .oauth import PROVIDERS as OAUTH_PROVIDERS, OAuthError
 from .service import MAX_UPLOAD, ApiError, MailService
@@ -103,6 +106,7 @@ class XMailApp:
 
     def stop(self) -> None:
         self.service.sync.stop()
+        self.service.events.close()
 
 
 class XMailHTTPServer(ThreadingHTTPServer):
@@ -187,6 +191,50 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    @staticmethod
+    def _content_disposition(filename: str, fallback: str = "download") -> str:
+        safe = filename.replace("\r", "").replace("\n", "").replace('"', "").replace("\\", "")
+        ascii_name = safe.encode("ascii", "ignore").decode("ascii").strip() or fallback
+        return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(safe, safe='')}"
+
+    def _sse(self) -> None:
+        events = self.app.service.events
+        q = events.subscribe()
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._security_headers()
+            self.end_headers()
+            try:
+                self.wfile.write(b"retry: 3000\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
+            while True:
+                try:
+                    item = q.get(timeout=15)
+                except queue.Empty:
+                    try:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    continue
+                if item is CLOSE:
+                    break
+                payload = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                try:
+                    self.wfile.write(f"event: update\ndata: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    break
+        finally:
+            events.unsubscribe(q)
 
     def _redirect(self, location: str) -> None:
         self.send_response(302)
@@ -423,6 +471,35 @@ class Handler(BaseHTTPRequestHandler):
         if method in ("POST", "PATCH", "PUT", "DELETE"):
             self._check_origin()
 
+        # ---- 实时事件（SSE） ----
+        if method == "GET" and path == "/api/events":
+            self._sse()
+            return
+
+        # ---- 过滤规则 ----
+        if path == "/api/rules":
+            if method == "GET":
+                self._send_json(200, svc.list_rules())
+                return
+            if method == "POST":
+                self._send_json(201, svc.create_rule(self._read_json()))
+                return
+        m = re.fullmatch(r"/api/rules/(\d+)", path)
+        if m:
+            rule_id = int(m.group(1))
+            if method in ("PATCH", "PUT"):
+                self._send_json(200, svc.update_rule(rule_id, self._read_json()))
+                return
+            if method == "DELETE":
+                svc.delete_rule(rule_id)
+                self._send_json(200, {"ok": True})
+                return
+        m = re.fullmatch(r"/api/rules/(\d+)/apply", path)
+        if m and method == "POST":
+            self._read_json()
+            self._send_json(200, svc.apply_rule(int(m.group(1))))
+            return
+
         # ---- 登出 ----
         if method == "POST" and path == "/api/auth/logout":
             auth.logout(token)
@@ -489,7 +566,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if method == "POST" and path == "/api/messages/action":
             body = self._read_json()
-            self._send_json(200, svc.bulk_action(body.get("ids"), str(body.get("action") or ""), scope=body.get("scope")))
+            self._send_json(200, svc.bulk_action(
+                body.get("ids"), str(body.get("action") or ""), scope=body.get("scope"), folder=body.get("folder"),
+            ))
             return
         m = re.fullmatch(r"/api/messages/(\d+)", path)
         if m and method == "GET":
@@ -507,6 +586,37 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": disp,
                 "Cache-Control": "private, no-store",
             })
+            return
+        m = re.fullmatch(r"/api/messages/(\d+)/attachments\.zip", path)
+        if m and method == "GET":
+            name, data = svc.get_attachments_zip(int(m.group(1)))
+            self._send_bytes(200, data, "application/zip", {
+                "Content-Disposition": self._content_disposition(name, "attachments.zip"),
+                "Cache-Control": "private, no-store",
+            })
+            return
+        m = re.fullmatch(r"/api/messages/(\d+)/raw", path)
+        if m and method == "GET":
+            name, data = svc.get_raw_message(int(m.group(1)))
+            self._send_bytes(200, data, "message/rfc822", {
+                "Content-Disposition": self._content_disposition(name, "message.eml"),
+                "Cache-Control": "private, no-store",
+            })
+            return
+        m = re.fullmatch(r"/api/messages/(\d+)/print", path)
+        if m and method == "GET":
+            images = (qs.get("images") or ["0"])[0].lower() not in ("0", "false", "no")
+            theme = (qs.get("theme") or ["light"])[0]
+            nonce = secrets.token_urlsafe(16)
+            doc = svc.print_document(int(m.group(1)), images, theme, nonce)
+            img_src = "data: https: http:" if images else "data:"
+            csp = (
+                f"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; "
+                f"script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            )
+            self._send_bytes(200, doc.encode("utf-8"), "text/html; charset=utf-8", {
+                "Cache-Control": "private, no-store",
+            }, csp=csp)
             return
 
         # ---- 上传与发信 ----

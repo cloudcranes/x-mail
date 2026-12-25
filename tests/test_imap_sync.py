@@ -52,18 +52,22 @@ def test_initial_sync_folders_limit_and_id_command(service, fake_imap):
     svc.config.initial_sync = 3
 
     res = svc.sync.sync_account(acc["id"])
-    assert res == {"ok": True, "fetched": 5}
+    assert res == {"ok": True, "fetched": 6}
 
     inbox = svc.db.query("SELECT * FROM messages WHERE folder='INBOX' ORDER BY date_ts")
     assert [r["subject"] for r in inbox] == ["邮件2", "邮件3", "邮件4"]
-    assert all(r["uid"] is not None and r["uidvalidity"] == 100 for r in inbox)
+    assert all(r["uid"] is not None and r["uidvalidity"] == 100 and r["folder_role"] == "inbox" for r in inbox)
     sent = svc.db.query("SELECT * FROM messages WHERE folder='已发送' ORDER BY date_ts")
     assert [r["subject"] for r in sent] == ["已发1", "已发2"]
-    assert all(r["category"] == "sent" for r in sent)
-    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='垃圾箱'") == 0
+    assert all(r["category"] == "sent" and r["folder_role"] == "sent" for r in sent)
+    trash = svc.db.query("SELECT * FROM messages WHERE folder='垃圾箱'")
+    assert [r["subject"] for r in trash] == ["垃圾"] and trash[0]["folder_role"] == "trash"
 
     row = svc.db.query_one("SELECT * FROM accounts WHERE id=?", (acc["id"],))
     assert row["sent_folder"] == "已发送" and row["trash_folder"] == "垃圾箱" and row["imap_delimiter"] == "/"
+    af = {(r["name"], r["role"], r["synced"]) for r in svc.db.query(
+        "SELECT name, role, synced FROM account_folders WHERE account_id=?", (acc["id"],))}
+    assert af == {("INBOX", "inbox", 1), ("已发送", "sent", 1), ("垃圾箱", "trash", 1)}
     assert row["last_sync_at"] and row["last_error"] is None
     folder = svc.db.query_one("SELECT * FROM folders WHERE account_id=? AND name='INBOX'", (acc["id"],))
     assert folder["last_uid"] == 5 and folder["uidvalidity"] == 100
@@ -159,12 +163,18 @@ def test_bulk_action_remote_and_local(service, fake_imap):
     assert svc.bulk_action([m1], "unstar") == {"ok": True, "updated": 1}
     assert "\\Flagged" not in state.folders["INBOX"]["messages"][1]["flags"]
 
-    # 删除：MOVE 到垃圾箱并删除本地记录
+    # 删除：MOVE 到垃圾箱，本地记录随邮件进入废纸篓（优先使用 COPYUID 的新 UID）
     assert svc.bulk_action([m1], "delete") == {"ok": True, "updated": 1}
     assert state.count("INBOX") == 1 and state.count("垃圾箱") == 1
-    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (m1,)) is None
+    moved = svc.db.query_one("SELECT * FROM messages WHERE id=?", (m1,))
+    assert moved is not None and moved["folder"] == "垃圾箱" and moved["folder_role"] == "trash"
+    assert moved["uid"] is not None
     assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (m2,)) is not None
     assert any("MOVE" in c.upper() for c in state.commands)
+    # 在废纸篓里再次删除 → 永久删除
+    assert svc.bulk_action([m1], "delete") == {"ok": True, "updated": 1}
+    assert state.count("垃圾箱") == 0
+    assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (m1,)) is None
 
     # 本地邮件（uid 为空）只改本地，不连网
     cmd_count = len(state.commands)
@@ -173,6 +183,10 @@ def test_bulk_action_remote_and_local(service, fake_imap):
     assert svc.bulk_action([local_id], "star")["updated"] == 1
     assert svc.db.scalar("SELECT flagged FROM messages WHERE id=?", (local_id,)) == 1
     assert len(state.commands) == cmd_count
+    assert svc.bulk_action([local_id], "delete")["updated"] == 1
+    assert len(state.commands) == cmd_count
+    trashed = svc.db.query_one("SELECT folder, folder_role FROM messages WHERE id=?", (local_id,))
+    assert trashed["folder"] == "垃圾箱" and trashed["folder_role"] == "trash"
     assert svc.bulk_action([local_id], "delete")["updated"] == 1
     assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (local_id,)) is None
 
@@ -201,6 +215,9 @@ def test_demo_account_is_skipped_and_actions_local(service, fake_imap):
     # 即使有 uid，演示账户的操作也仅作用于本地
     assert svc.bulk_action([mid], "star") == {"ok": True, "updated": 1}
     assert svc.db.scalar("SELECT flagged FROM messages WHERE id=?", (mid,)) == 1
+    assert svc.bulk_action([mid], "delete") == {"ok": True, "updated": 1}
+    moved = svc.db.query_one("SELECT folder, folder_role FROM messages WHERE id=?", (mid,))
+    assert moved["folder_role"] == "trash"
     assert svc.bulk_action([mid], "delete") == {"ok": True, "updated": 1}
     assert svc.db.query_one("SELECT id FROM messages WHERE id=?", (mid,)) is None
     assert fake_imap.state.commands == []

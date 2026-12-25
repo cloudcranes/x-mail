@@ -48,7 +48,7 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
         state: FakeIMAPState = self.server.state  # type: ignore[attr-defined]
         selected = "INBOX"
         authed = False
-        self.wfile.write(b"* OK [CAPABILITY IMAP4rev1 ID MOVE] Fake IMAP ready\r\n")
+        self.wfile.write(b"* OK [CAPABILITY IMAP4rev1 ID MOVE UIDPLUS] Fake IMAP ready\r\n")
         while True:
             line = self.rfile.readline()
             if not line:
@@ -65,7 +65,7 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
             rest = parts[2] if len(parts) > 2 else ""
             try:
                 if cmd == "CAPABILITY":
-                    self._send("* CAPABILITY IMAP4rev1 ID MOVE")
+                    self._send("* CAPABILITY IMAP4rev1 ID MOVE UIDPLUS")
                     self._ok(tag, "CAPABILITY completed")
                 elif cmd == "ID":
                     self._send("* ID NIL")
@@ -83,6 +83,13 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
                     self._send(f"{tag} NO Not authenticated")
                 elif cmd == "LIST":
                     self._list(tag, state)
+                elif cmd == "CREATE":
+                    name = self._mailbox(rest.strip())
+                    if not name or name in state.folders:
+                        self._send(f"{tag} NO Mailbox already exists")
+                    else:
+                        state.add_folder(name)
+                        self._ok(tag, "CREATE completed")
                 elif cmd in ("SELECT", "EXAMINE"):
                     name = self._mailbox(rest.strip())
                     if name not in state.folders:
@@ -216,6 +223,10 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
             if op == "MOVE":
                 for uid, _ in moved:
                     msgs.pop(uid, None)
+            if moved:
+                src = ",".join(str(u) for u, _ in moved)
+                dst = ",".join(str(n) for _, n in moved)
+                self._send(f"* OK [COPYUID {state.folders[target]['uidvalidity']} {src} {dst}] Moved")
             self._ok(tag, f"{op} completed")
             return
         if op == "EXPUNGE":
