@@ -645,3 +645,17 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
     ov = s.get(web.base + "/api/overview").json()
     assert ov["latest_inbox"]["id"] == n2 and ov["latest_inbox"]["subject"] == "（无主题）"
     assert ov["counts"] == {"inbox": 7, "unread": 6, "starred": 0, "attachments": 0}
+
+
+def test_dark_theme_detail_keeps_styled_html(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    styled = ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", make_raw("配色邮件", "纯文本", html='<p style="color:#222">正文</p>', date_ts=1700000400), uid=None)
+    bare = ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", make_raw("无配色邮件", "纯文本", html="<p>正文</p>", date_ts=1700000401), uid=None)
+    d1 = s.get(web.base + f"/api/messages/{styled}", params={"images": "0", "theme": "dark"}).json()
+    assert "data-xmail-theme" not in d1["html"] and "color-scheme:dark" not in d1["html"]
+    d2 = s.get(web.base + f"/api/messages/{bare}", params={"images": "0", "theme": "dark"}).json()
+    assert 'data-xmail-theme="dark"' in d2["html"] and "color-scheme:dark" in d2["html"]
+    d3 = s.get(web.base + f"/api/messages/{bare}", params={"images": "0", "theme": "light"}).json()
+    assert "data-xmail-theme" not in d3["html"]

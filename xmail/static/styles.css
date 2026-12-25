@@ -432,7 +432,7 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
 .att-size { font-size: 10.5px; color: var(--muted); margin-top: 1px; }
 .att-dl { color: var(--faint); margin-left: 2px; flex-shrink: 0; }
 .reader-body { flex: 1; min-height: 0; border-top: 1px solid var(--line-2); background: #fff; position: relative; }
-.email-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+.email-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; color-scheme: light; }
 .reader-loading { padding: 28px 30px; }
 .reader-loading .skel-line { height: 14px; margin-bottom: 12px; }
 .reader-loading .skel-title { height: 28px; width: 62%; margin-bottom: 20px; }

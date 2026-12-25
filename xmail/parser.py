@@ -413,6 +413,26 @@ blockquote{border-left-color:#3a4640;color:#b6bdb3}
 pre{background:#1e2622;color:#e6e2d6}
 """
 
+_TAG_ATTR_RE = re.compile(r"(?is)<[a-z][a-z0-9]*\b([^>]*)>")
+_ATTR_PAIR_RE = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*"([^"]*)"')
+_STYLE_COLOR_RE = re.compile(r"(?i)(?:^|[;\s])(?:color|background(?:-color|-image)?)\s*:")
+
+
+def html_uses_colors(fragment: str) -> bool:
+    """正文自带颜色或背景（常见于 HTML 邮件）：深色主题下保持原设计，避免深底深字。"""
+    if not fragment:
+        return False
+    if "<style" in fragment.lower():
+        return True
+    for tag in _TAG_ATTR_RE.finditer(fragment):
+        for name, value in _ATTR_PAIR_RE.findall(tag.group(1)):
+            low = name.lower()
+            if low in ("bgcolor", "color"):
+                return True
+            if low == "style" and _STYLE_COLOR_RE.search(value):
+                return True
+    return False
+
 
 def render_email_document(fragment: str, allow_remote: bool = False, theme: str = "light") -> str:
     img_src = "data: https: http:" if allow_remote else "data:"
@@ -422,7 +442,7 @@ def render_email_document(fragment: str, allow_remote: bool = False, theme: str 
         "style-src 'unsafe-inline'; font-src data:; media-src 'none'; "
         "form-action 'none'; base-uri 'none'"
     )
-    dark = theme == "dark"
+    dark = theme == "dark" and not html_uses_colors(fragment)
     css = EMAIL_DOC_CSS + (EMAIL_DOC_DARK_CSS if dark else "")
     theme_attr = ' data-xmail-theme="dark"' if dark else ""
     return (

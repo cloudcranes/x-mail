@@ -171,6 +171,28 @@ def test_render_email_document_csp():
     assert "<script" not in doc
 
 
+def test_dark_email_document_only_for_unstyled_bodies():
+    plain = parser.render_email_document(parser.text_to_html("hello https://example.com/?color=red"), theme="dark")
+    assert 'data-xmail-theme="dark"' in plain and "color-scheme:dark" in plain
+    bare = parser.render_email_document('<p style="font-weight:bold">hi</p>', theme="dark")
+    assert 'data-xmail-theme="dark"' in bare
+    link = parser.render_email_document('<a href="https://example.com/?color=red">x</a>', theme="dark")
+    assert 'data-xmail-theme="dark"' in link
+    # 自带颜色/背景的 HTML 邮件保持原设计，避免深底深字或浅字浅底
+    styled = [
+        "<style>body{background:#fff}</style><p>hi</p>",
+        '<p style="color:#333">hi</p>',
+        '<div style="background-color:#f4f1e9">hi</div>',
+        '<table bgcolor="#ffffff"><tr><td>hi</td></tr></table>',
+        '<font color="#000000">hi</font>',
+    ]
+    for frag in styled:
+        doc = parser.render_email_document(frag, theme="dark")
+        assert "data-xmail-theme" not in doc and "color-scheme:dark" not in doc
+        assert "background:#ffffff" in doc
+    assert "data-xmail-theme" not in parser.render_email_document("<p>hi</p>", theme="light")
+
+
 def test_strip_html_and_text_to_html():
     text = parser.strip_html("<style>x{}</style><p>Hello <b>world</b></p><script>bad()</script><p>line2</p>")
     assert "Hello world" in text and "line2" in text
