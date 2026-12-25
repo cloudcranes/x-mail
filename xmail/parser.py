@@ -401,11 +401,12 @@ def text_to_html(text: str) -> str:
 EMAIL_DOC_CSS = """
 html,body{margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
-font-size:15px;line-height:1.72;color:#20241f;background:#ffffff;padding:22px 26px 34px;word-break:break-word;overflow-wrap:anywhere;}
+font-size:15px;line-height:1.72;color:#20241f;background:#ffffff;padding:22px 26px 34px;overflow-wrap:break-word;}
 body *{max-width:100%;box-sizing:border-box}
 img{max-width:100%;height:auto}
 img[data-xmail-blocked]{outline:1px dashed #d8d4c8;outline-offset:-1px;min-width:8px;min-height:8px;background:#f6f4ee}
 table{border-collapse:collapse}
+th,td{word-break:normal;overflow-wrap:break-word}
 a{color:#1f6b58}
 blockquote{margin:10px 0;padding:2px 0 2px 14px;border-left:3px solid #d9d4c7;color:#5a625c}
 pre{white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}

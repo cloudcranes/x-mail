@@ -238,6 +238,30 @@ def test_render_email_document_csp():
     assert "unsafe-url" not in legacy and 'referrerpolicy="no-referrer"' in legacy
 
 
+def test_email_document_keeps_table_columns_from_collapsing():
+    # GitHub 通知等邮件用 width:24px + padding 的表格头；全局 anywhere/break-word
+    # 会把单元格最小内容宽度压成一个字符，导致 Status 竖排、图标被缩成一点。
+    table = (
+        '<table width="100%" style="border-collapse:collapse;width:100% !important">'
+        '<thead><tr>'
+        '<th scope="col" style="width:24px;box-sizing:border-box;padding:16px 0 16px 16px;">Status</th>'
+        '<th scope="col" style="width:100%;box-sizing:border-box;padding:16px;">Job</th>'
+        '<th scope="col" style="white-space:nowrap;box-sizing:border-box;padding:16px 16px 16px 0;">Annotations</th>'
+        '</tr></thead>'
+        '<tbody><tr><td style="padding:16px 0 16px 16px">'
+        '<img alt="test" width="24" height="24" src="https://example.com/status.png">'
+        '</td><td style="padding:16px">docker / test</td><td style="white-space:nowrap">2</td></tr></tbody></table>'
+    )
+    _, allowed = parser.sanitize_email_html(table)
+    doc = parser.render_email_document(allowed, allow_remote=True)
+    assert "overflow-wrap:anywhere" not in doc
+    assert "word-break:break-word" not in doc
+    assert "th,td{word-break:normal;overflow-wrap:break-word}" in doc
+    assert "width:24px" in doc and "white-space:nowrap" in doc
+    assert 'padding:16px 0 16px 16px' in doc
+    assert 'width="24"' in doc and 'height="24"' in doc
+
+
 def test_dark_email_document_only_for_unstyled_bodies():
     plain = parser.render_email_document(parser.text_to_html("hello https://example.com/?color=red"), theme="dark")
     assert 'data-xmail-theme="dark"' in plain and "color-scheme:dark" in plain
