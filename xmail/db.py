@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT NOT NULL DEFAULT '',
     in_reply_to TEXT NOT NULL DEFAULT '',
     refs TEXT NOT NULL DEFAULT '',
+    thread_key TEXT NOT NULL DEFAULT '',
     subject TEXT NOT NULL DEFAULT '',
     sender_name TEXT NOT NULL DEFAULT '',
     sender_email TEXT NOT NULL DEFAULT '',
@@ -89,6 +90,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_folder_date
     ON messages(folder, date_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_mid
     ON messages(account_id, folder, message_id);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_seen
+    ON messages(folder, seen, date_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_flagged
+    ON messages(folder, flagged, date_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_attach
+    ON messages(folder, has_attachments, date_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_cat
+    ON messages(folder, category, date_ts DESC);
 CREATE TABLE IF NOT EXISTS uploads (
     id TEXT PRIMARY KEY,
     filename TEXT NOT NULL,
@@ -115,7 +124,41 @@ class Database:
                 return
             conn = self.conn()
             conn.executescript(SCHEMA)
+            self._migrate(conn)
             self._initialized = True
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """兼容旧库的轻量迁移：补列、回填 thread_key、创建依赖新列的索引。幂等。"""
+        from .parser import thread_key_for
+
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "thread_key" not in cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN thread_key TEXT NOT NULL DEFAULT ''")
+        while True:
+            rows = conn.execute(
+                "SELECT id, account_id, subject, message_id, date_ts, sender_email "
+                "FROM messages WHERE thread_key='' LIMIT 500"
+            ).fetchall()
+            if not rows:
+                break
+            updates = [
+                (thread_key_for(r["account_id"], r["subject"], r["message_id"], r["date_ts"], r["sender_email"]), r["id"])
+                for r in rows
+            ]
+            conn.execute("BEGIN")
+            try:
+                conn.executemany("UPDATE messages SET thread_key=? WHERE id=?", updates)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_folder_thread ON messages(folder, thread_key, date_ts DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_acct_folder_thread ON messages(account_id, folder, thread_key)"
+        )
+        conn.execute("PRAGMA user_version=2")
 
     def conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)

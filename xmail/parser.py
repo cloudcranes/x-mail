@@ -5,9 +5,11 @@ import base64
 import email
 import email.policy
 import email.utils
+import hashlib
 import html as html_lib
 import re
 import time
+import unicodedata
 from datetime import timezone
 from html.parser import HTMLParser
 from typing import Any
@@ -67,6 +69,41 @@ def normalize_mid(value: str) -> str:
     if value.startswith("<") and value.endswith(">"):
         value = value[1:-1].strip()
     return value[:500]
+
+
+_SUBJECT_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:re|fw|fwd)\s*(?:\[\d+\])?|(?:回复|答复|转发)\s*(?:\[\d+\])?)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_EMPTY_SUBJECTS = {"", "无主题", "(no subject)", "no subject", "(无主题)"}
+
+
+def normalize_subject(subject: str) -> str:
+    """规范化主题用于会话聚合：剥离开头的 Re:/Fwd:/回复：等前缀并统一大小写空白。"""
+    text = unicodedata.normalize("NFKC", subject or "")
+    while True:
+        stripped = _SUBJECT_PREFIX_RE.sub("", text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    return collapse(text).casefold()
+
+
+def thread_key_for(
+    account_id: int,
+    subject: str,
+    message_id: str = "",
+    date_ts: int = 0,
+    sender_email: str = "",
+) -> str:
+    norm = normalize_subject(subject)
+    if norm and norm not in _EMPTY_SUBJECTS:
+        basis = "subj:" + norm
+    elif message_id:
+        basis = "mid:" + message_id.strip().lower()
+    else:
+        basis = f"meta:{(sender_email or '').strip().lower()}|{int(date_ts or 0)}|{(subject or '').strip()}"
+    return hashlib.sha1(f"{int(account_id)}\0{basis}".encode("utf-8")).hexdigest()[:24]
 
 
 def parse_msg_ids(value: str) -> str:

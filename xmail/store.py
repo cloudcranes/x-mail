@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database
-from .parser import parse_raw_message
+from .parser import parse_raw_message, thread_key_for
 
 
 def _folder_key(folder: str) -> str:
@@ -73,6 +73,9 @@ def ingest_message(
         "message_id": parsed["message_id"],
         "in_reply_to": parsed["in_reply_to"],
         "refs": parsed["refs"],
+        "thread_key": thread_key_for(
+            account_id, parsed["subject"], parsed["message_id"], parsed["date_ts"], parsed["sender_email"]
+        ),
         "subject": parsed["subject"],
         "sender_name": parsed["sender_name"],
         "sender_email": parsed["sender_email"],

@@ -326,3 +326,55 @@ def test_store_no_message_id_dedupe_ignored(service):
     b = store.ingest_message(svc.db, svc.data_dir, acc["id"], "INBOX", raw, uid=None)
     assert a != b
     assert svc.db.scalar("SELECT COUNT(*) FROM messages") == 2
+
+
+def test_normalize_subject_and_thread_key():
+    assert parser.normalize_subject("  Re: Fwd: 季度  报告 ") == "季度 报告"
+    assert parser.normalize_subject("回复[2]：Hello") == "hello"
+    assert parser.normalize_subject("转发: RE: Hi") == "hi"
+    assert parser.normalize_subject("Re:") == ""
+    k1 = parser.thread_key_for(1, "Re: 项目进度", "<a@b>", 100, "a@x.com")
+    k2 = parser.thread_key_for(1, "项目进度", "<c@d>", 200, "b@y.com")
+    assert k1 == k2 and len(k1) == 24
+    assert parser.thread_key_for(2, "项目进度", "<c@d>", 200, "b@y.com") != k1
+    assert parser.thread_key_for(1, "", "<m1@x>", 1, "a@x.com") != parser.thread_key_for(1, "（无主题）", "<m2@x>", 1, "a@x.com")
+    assert parser.thread_key_for(1, "", "<m1@x>", 1, "a@x.com") == parser.thread_key_for(1, "", "<m1@x>", 2, "a@x.com")
+
+
+def test_db_migrates_old_messages_table(tmp_path):
+    import sqlite3
+
+    from xmail.db import Database
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, "
+        "folder TEXT NOT NULL DEFAULT 'INBOX', uid INTEGER, uidvalidity INTEGER, "
+        "message_id TEXT NOT NULL DEFAULT '', in_reply_to TEXT NOT NULL DEFAULT '', refs TEXT NOT NULL DEFAULT '', "
+        "subject TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL DEFAULT '', sender_email TEXT NOT NULL DEFAULT '', "
+        "recipients_to TEXT NOT NULL DEFAULT '[]', recipients_cc TEXT NOT NULL DEFAULT '[]', "
+        "date_ts INTEGER NOT NULL DEFAULT 0, date_raw TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', "
+        "body_text TEXT NOT NULL DEFAULT '', body_html TEXT NOT NULL DEFAULT '', body_html_images TEXT NOT NULL DEFAULT '', "
+        "has_attachments INTEGER NOT NULL DEFAULT 0, attachments_json TEXT NOT NULL DEFAULT '[]', "
+        "code_value TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'important', "
+        "seen INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, "
+        "raw_path TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+    )
+    conn.execute(
+        "INSERT INTO messages(account_id, folder, subject, message_id, date_ts, sender_email, created_at, updated_at) "
+        "VALUES(1,'INBOX','Re: Hello','<a@b>',100,'a@x.com',1,1)"
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    row = db.query_one("SELECT thread_key FROM messages")
+    assert row["thread_key"] == parser.thread_key_for(1, "Re: Hello", "<a@b>", 100, "a@x.com")
+    idx = {r["name"] for r in db.query("PRAGMA index_list(messages)")}
+    assert {"idx_messages_folder_thread", "idx_messages_acct_folder_thread", "idx_messages_folder_seen"} <= idx
+    assert db.scalar("PRAGMA user_version") == 2
+    db.close()
+    db2 = Database(path)
+    assert db2.query_one("SELECT thread_key FROM messages")["thread_key"] == row["thread_key"]
+    db2.close()
