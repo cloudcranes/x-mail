@@ -8,12 +8,12 @@
   const PW_TYPE = 'password';
 
   const CATS = [
-    { key: 'important', label: '重要', color: '#1f5d4d' },
-    { key: 'code', label: '验证码', color: '#b0771b' },
-    { key: 'bill', label: '账单', color: '#376a9e' },
-    { key: 'notice', label: '通知', color: '#647067' },
-    { key: 'promo', label: '推广', color: '#c8553d' },
-    { key: 'social', label: '社交', color: '#76509a' },
+    { key: 'important', label: '重要' },
+    { key: 'code', label: '验证码' },
+    { key: 'bill', label: '账单' },
+    { key: 'notice', label: '通知' },
+    { key: 'promo', label: '推广' },
+    { key: 'social', label: '社交' },
   ];
   const CAT_MAP = {};
   CATS.forEach((c) => { CAT_MAP[c.key] = c; });

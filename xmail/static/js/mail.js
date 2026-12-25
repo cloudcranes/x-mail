@@ -145,7 +145,7 @@
       const n = cats[c.key] || 0;
       const active = S.view === 'inbox' && S.category === c.key;
       html += '<button type="button" class="cat-item' + (active ? ' active' : '') + '" data-side-action="category" data-cat="' + c.key + '">' +
-        '<span class="cat-dot" style="background:' + c.color + '"></span><span>' + c.label + '</span><span class="count">' + n + '</span></button>';
+        '<span class="cat-dot cat-' + c.key + '"></span><span>' + c.label + '</span><span class="count">' + n + '</span></button>';
     });
     html += '</div>';
 
@@ -366,7 +366,7 @@
     CATS.forEach((c) => {
       const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
       html += '<button type="button" class="cat-tab' + (S.category === c.key ? ' active' : '') + '" data-cat="' + c.key + '">' +
-        '<span class="cat-dot" style="background:' + c.color + '"></span>' + c.label + '<span class="n">' + n + '</span></button>';
+        '<span class="cat-dot cat-' + c.key + '"></span>' + c.label + '<span class="n">' + n + '</span></button>';
     });
     tabsEl.innerHTML = html;
   }

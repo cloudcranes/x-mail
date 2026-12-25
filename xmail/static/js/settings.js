@@ -136,7 +136,7 @@
         '</div></div>';
     });
     if (!rows) {
-      rows = '<div class="empty-state" style="padding:26px 10px"><div class="empty-title">还没有添加邮箱</div><div class="empty-sub">添加你的第一个邮箱账户，开始统一收发。</div></div>';
+      rows = '<div class="empty-state" style="padding:26px 10px"><h3>还没有添加邮箱</h3><p>添加你的第一个邮箱账户，开始统一收发。</p></div>';
     }
     return rows;
   }
@@ -285,7 +285,7 @@
     }
     if (!d.oauth) {
       return '<div class="settings-pane"><h4>授权登录</h4><p class="lead">正在加载 OAuth 配置…</p>' +
-        '<div class="reader-loading" style="padding:6px 0"><div class="skel-line"></div><div class="skel-line" style="width:70%"></div></div></div>';
+        '<div class="reader-loading" style="padding:6px 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:70%"></div></div></div>';
     }
     const o = d.oauth;
     let provHtml = '';

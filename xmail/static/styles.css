@@ -250,6 +250,18 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; }
 .cat-item:hover { background: rgba(242, 237, 223, .07); color: #f1ecdf; }
 .cat-item.active { background: rgba(242, 237, 223, .12); color: #fffdf6; font-weight: 620; }
 .cat-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 0 3px rgba(255, 255, 255, .04); }
+.cat-dot.cat-important { background: #1f5d4d; }
+.cat-dot.cat-code { background: #b0771b; }
+.cat-dot.cat-bill { background: #376a9e; }
+.cat-dot.cat-notice { background: #647067; }
+.cat-dot.cat-promo { background: #c8553d; }
+.cat-dot.cat-social { background: #76509a; }
+.sidebar .cat-dot.cat-important { background: #6cc4a6; }
+.sidebar .cat-dot.cat-code { background: #e0b25f; }
+.sidebar .cat-dot.cat-bill { background: #86b3e2; }
+.sidebar .cat-dot.cat-notice { background: #a3b0a5; }
+.sidebar .cat-dot.cat-promo { background: #e88a72; }
+.sidebar .cat-dot.cat-social { background: #b99adf; }
 .cat-item .count { margin-left: auto; font-size: 11.5px; font-variant-numeric: tabular-nums; color: #81958a; }
 .cat-item.active .count { color: #e9e2d2; }
 .acct-list { display: flex; flex-direction: column; gap: 2px; }
@@ -759,8 +771,8 @@ html[data-theme="dark"] {
   --ink: #e8e4d7;
   --ink-2: #c6c4b7;
   --ink-3: #9ea397;
-  --muted: #879084;
-  --faint: #687168;
+  --muted: #939d90;
+  --faint: #868f83;
   --line: #2a3831;
   --line-2: #202b26;
   --accent: #5cb598;
@@ -799,7 +811,7 @@ html[data-theme="dark"] .settings-oauth-section { background: #1b2520; }
 html[data-theme="dark"] .btn-secondary { background: var(--paper-2); border-color: var(--line); color: var(--ink); }
 html[data-theme="dark"] .btn-secondary:hover:not(:disabled) { background: var(--paper-3); border-color: #3a4c43; }
 html[data-theme="dark"] .btn-primary { background: #2f7f68; color: #f5f9f6; box-shadow: 0 8px 18px -10px rgba(0, 0, 0, .7); }
-html[data-theme="dark"] .btn-primary:hover:not(:disabled) { background: #399178; }
+html[data-theme="dark"] .btn-primary:hover:not(:disabled) { background: #2d7560; }
 html[data-theme="dark"] .btn-danger { background: #a83b29; color: #fff8f4; }
 html[data-theme="dark"] .btn-danger:hover:not(:disabled) { background: #b84a36; }
 html[data-theme="dark"] .btn-danger-ghost,
@@ -808,9 +820,21 @@ html[data-theme="dark"] .btn-danger-ghost:hover:not(:disabled) { background: var
 html[data-theme="dark"] .icon-btn.danger:hover { background: var(--terra-soft); color: var(--danger-ink); }
 html[data-theme="dark"] .icon-btn.active { color: #e2b355; }
 html[data-theme="dark"] .search-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(92, 181, 152, .14); }
-html[data-theme="dark"] .search-clear:hover { background: var(--paper-3); }
+html[data-theme="dark"] .search-clear:hover { background: #2f4038; color: var(--ink); }
 html[data-theme="dark"] .cat-tab.active { background: var(--accent); border-color: var(--accent); color: #0f1a16; }
-html[data-theme="dark"] .cat-tab.active .n { color: rgba(15, 26, 22, .7); }
+html[data-theme="dark"] .cat-tab.active .n { color: rgba(15, 26, 22, .82); }
+html[data-theme="dark"] .cat-dot.cat-important { background: #6cc4a6; }
+html[data-theme="dark"] .cat-dot.cat-code { background: #e0b25f; }
+html[data-theme="dark"] .cat-dot.cat-bill { background: #86b3e2; }
+html[data-theme="dark"] .cat-dot.cat-notice { background: #a3b0a5; }
+html[data-theme="dark"] .cat-dot.cat-promo { background: #e88a72; }
+html[data-theme="dark"] .cat-dot.cat-social { background: #b99adf; }
+html[data-theme="dark"] .cat-tab.active .cat-dot.cat-important { background: #0f3d32; }
+html[data-theme="dark"] .cat-tab.active .cat-dot.cat-code { background: #6e4a0e; }
+html[data-theme="dark"] .cat-tab.active .cat-dot.cat-bill { background: #1c3f63; }
+html[data-theme="dark"] .cat-tab.active .cat-dot.cat-notice { background: #35423b; }
+html[data-theme="dark"] .cat-tab.active .cat-dot.cat-promo { background: #7a2c1c; }
+html[data-theme="dark"] .cat-tab.active .cat-dot.cat-social { background: #43265e; }
 html[data-theme="dark"] .cat-tab.active .cat-dot { box-shadow: 0 0 0 2px rgba(0, 0, 0, .15); }
 html[data-theme="dark"] .filter-chip { color: #a9e3cd; }
 html[data-theme="dark"] .filter-chip button:hover { background: rgba(255, 255, 255, .1); }
@@ -821,7 +845,7 @@ html[data-theme="dark"] .msg-row.msg-child { background: #18221d; }
 html[data-theme="dark"] .msg-row.msg-child:hover { background: #1e2a24; }
 html[data-theme="dark"] .code-pill { background: var(--amber-soft); color: #f0c987; border-color: #4a3a1f; }
 html[data-theme="dark"] .code-pill:hover { background: #42331c; }
-html[data-theme="dark"] .star-btn { color: #4d5852; }
+html[data-theme="dark"] .star-btn { color: #7d8a82; }
 html[data-theme="dark"] .star-btn:hover { color: #e2b355; background: var(--paper-3); }
 html[data-theme="dark"] .star-btn.on { color: #e2b355; }
 html[data-theme="dark"] .star-btn.on:hover { color: #f0c66a; }
@@ -855,7 +879,20 @@ html[data-theme="dark"] .att-chip button:hover { background: var(--paper-3); }
 html[data-theme="dark"] .oauth-box { background: linear-gradient(160deg, #182a23, #14241d); border-color: #29463b; }
 html[data-theme="dark"] .oauth-box h4 { color: #a9e3cd; }
 html[data-theme="dark"] .oauth-box p { color: #9db3a8; }
+html[data-theme="dark"] .btn-oauth { border-color: #2f4a40; }
 html[data-theme="dark"] .btn-oauth:hover:not(:disabled) { background: var(--paper-3); border-color: #3d5a4e; }
+html[data-theme="dark"] .provider-card:hover { border-color: #35604f; background: #263c33; }
+html[data-theme="dark"] .input:focus,
+html[data-theme="dark"] .pw-wrap input:focus,
+html[data-theme="dark"] .editor-wrap:focus-within { box-shadow: 0 0 0 3px rgba(92, 181, 152, .18); }
+html[data-theme="dark"] .switch-track::after { background: var(--ink-3); }
+html[data-theme="dark"] .switch input:checked + .switch-track::after { background: #0f1a16; }
+html[data-theme="dark"] .compose-undo .undo-bar { background: rgba(92, 181, 152, .3); }
+html[data-theme="dark"] .about-hero .brand-mark svg rect { fill: #3a7562; }
+html[data-theme="dark"] .avatar {
+  background: color-mix(in srgb, var(--av-bg, #e7eee9) 22%, var(--paper));
+  color: color-mix(in srgb, var(--av-fg, #2f574b) 30%, var(--ink));
+}
 html[data-theme="dark"] .settings-tab:hover { background: var(--paper-3); }
 html[data-theme="dark"] .settings-tab.active { background: var(--paper); }
 html[data-theme="dark"] .form-error,
