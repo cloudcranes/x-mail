@@ -97,6 +97,63 @@ def test_classifier_and_code_extraction():
     assert classifier.classify("评论了你", "好友评论了你，限时优惠券领取")[0] == "promo"
 
 
+def test_classifier_promo_requires_marketing_signals():
+    # 群发头、退订文案、泛化的“活动”不再单独判为推广
+    assert classifier.classify(
+        "系统维护通知", "今晚维护，退订请访问 unsubscribe。",
+        headers={"list-unsubscribe": "<mailto:u@x>"},
+    )[0] == "notice"
+    assert classifier.classify(
+        "安全提醒", "请查看近期安全活动，管理账号活动记录。",
+        sender_email="no-reply@accounts.google.com",
+        headers={"list-unsubscribe": "<mailto:u@x>"},
+    )[0] == "notice"
+    assert classifier.classify(
+        "您与“GitHub”共享了一些 Google 账号数据", "查看账号数据共享情况。",
+        sender_email="noreply-accounts@google.com",
+        headers={"list-unsubscribe": "<mailto:u@x>", "list-id": "<x@google.com>"},
+    )[0] == "notice"
+    assert classifier.classify(
+        "[cloudcranes/x-drive] Run failed: docker - main", "workflow failed",
+        sender_email="notifications@github.com",
+        headers={"list-id": "<x-drive.cloudcranes.github.com>", "precedence": "list"},
+    )[0] != "promo"
+
+    # 明确营销文案仍然判为推广
+    assert classifier.classify("双十一大促，仅剩3天！", "立即抢购")[0] == "promo"
+    assert classifier.classify("$1 OFF Every Domain", "Limited time")[0] == "promo"
+    assert classifier.classify(
+        "Up to 50% OFF | Black Friday Starts Now", "Renew now",
+    )[0] == "promo"
+    assert classifier.classify("购买套餐，即享免费 Emby 会员", "优惠来袭")[0] == "promo"
+    # 避免中文子串误命中（马上新 / 无限时），弱主题词无群发信号不判推广
+    assert classifier.classify(
+        "服务更新", "马上新版本发布，请及时更新。",
+        headers={"list-unsubscribe": "<mailto:u@x>"},
+    )[0] == "notice"
+    assert classifier.classify(
+        "套餐说明", "无限时间使用",
+        headers={"list-unsubscribe": "<mailto:u@x>"},
+    )[0] != "promo"
+    assert classifier.classify(
+        "线上新闻", "以上新增内容",
+        headers={"list-unsubscribe": "<mailto:u@x>"},
+    )[0] != "promo"
+    assert classifier.classify("Weekend gift guide", "Ideas for birthday")[0] == "important"
+
+    # 群发营销发件人（产品通讯/欢迎邮件）识别为推广；纯 noreply 服务地址不误判
+    assert classifier.classify(
+        "Meet the new desktop app", "A faster way to work. Unsubscribe anytime.",
+        sender_email="no-reply@email.claude.com",
+        headers={"list-unsubscribe": "<https://example.com/unsub>"},
+    )[0] == "promo"
+    assert classifier.classify(
+        "存储空间提示", "查看详情",
+        sender_email="googleone-updates-noreply@google.com",
+        headers={"list-unsubscribe": "<https://example.com/unsub>"},
+    )[0] != "promo"
+
+
 # ---------------- sanitizer / render ----------------
 def test_sanitizer_blocks_dangerous_content():
     evil = (
@@ -285,6 +342,22 @@ def test_parse_code_and_promo_detection():
         headers={"List-Unsubscribe": "<mailto:unsub@example.com>", "Precedence": "bulk"},
     )
     assert parser.parse_raw_message(promo_raw)["category"] == "promo"
+
+    alert_raw = make_raw(
+        "安全提醒",
+        "请查看近期安全活动，管理活动记录。",
+        sender_email="no-reply@accounts.google.com",
+        headers={"List-Unsubscribe": "<mailto:unsub@example.com>"},
+    )
+    assert parser.parse_raw_message(alert_raw)["category"] == "notice"
+
+    ci_raw = make_raw(
+        "[cloudcranes/x-drive] Run failed: docker - main",
+        "workflow failed",
+        sender_email="notifications@github.com",
+        headers={"List-ID": "<x-drive.cloudcranes.github.com>", "Precedence": "list"},
+    )
+    assert parser.parse_raw_message(ci_raw)["category"] != "promo"
 
 
 def test_parse_gbk_encoded_body():

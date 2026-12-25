@@ -32,10 +32,21 @@ _BILL = re.compile(
     re.I,
 )
 _PROMO = re.compile(
-    r"优惠|促销|折扣|特惠|限时|上新|活动|领取|红包|代金券|优惠券|秒杀|抢购|会员日|满减|包邮|抽奖|邀请有礼|"
-    r"退订|unsubscribe|coupon|\bsale\b|discount|\boffer\b|\bdeal\b|newsletter|webinar|promotion|save\s+\d+%|free\s+trial|limited\s+time",
+    r"优惠|促销|折扣|特惠|(?<!无)限时(?!间)|(?<![马线加赶])上新(?!闻|增)|红包|代金券|优惠券|秒杀|抢购|会员日|满减|包邮|抽奖|邀请有礼|大促|"
+    r"免费试用|免费体验|立即试用|立即体验|免费[^，。！!\n]{0,12}(?:会员|试用|体验|领取)|"
+    r"\b(?:coupon|discount|promotion|promo|voucher)\b|"
+    r"save\s+\d+%|free\s+trial|limited\s+time|black\s+friday|cyber\s+monday|last\s+chance|"
+    r"(?:\$\s*\d+(?:\.\d+)?|\d+\s*%)\s*off\b",
     re.I,
 )
+# 仅主题出现的弱推广词，需要配合群发信号才算推广
+_PROMO_SUBJECT = re.compile(r"\b(?:offer|deal|sale|gift)\b", re.I)
+# 群发邮件中常见的营销发件人；纯 noreply 地址不按本地部分判断，避免误伤服务通知
+_MARKETING_LOCAL = re.compile(
+    r"(?:^|[._+-])(?:news|newsletters?\d*|marketing|promo|promotions?|offers?|updates?|announcements?|events?|hello|products?|community)(?:[._+-]|$)",
+    re.I,
+)
+_MARKETING_DOMAIN_LABELS = {"news", "newsletter", "newsletters", "marketing", "promo", "mkt", "email"}
 _SOCIAL = re.compile(
     r"评论|回复了你|关注了你|点赞|提到了你|好友|邀请你|私信|@你|"
     r"commented|replied to|followed you|mentioned you|liked your|connection request|new message from|sent you a message",
@@ -76,6 +87,17 @@ def extract_code(subject: str, body: str) -> str:
     return ""
 
 
+def _marketing_sender(sender_email: str) -> bool:
+    local, sep, domain = (sender_email or "").rpartition("@")
+    if not sep:
+        return False
+    low_local = local.lower()
+    if "noreply" not in low_local and "no-reply" not in low_local and _MARKETING_LOCAL.search(low_local):
+        return True
+    labels = domain.strip(".").lower().split(".")
+    return any(label in _MARKETING_DOMAIN_LABELS for label in labels[:-2])
+
+
 def classify(
     subject: str,
     body_text: str,
@@ -87,26 +109,32 @@ def classify(
     headers = headers or {}
     subject = subject or ""
     body = body_text or ""
-    # 只取正文前 3000 字判断，避免长邮件尾部退订文案干扰
+    # 只取正文前 4000 字判断，避免长邮件尾部退订文案干扰
     sample = (subject + "\n" + body)[:4000]
     code = extract_code(subject, body[:4000])
     if _CODE_WORDS.search(sample):
         return "code", code
     if _BILL.search(sample):
         return "bill", ""
-    if _SOCIAL.search(sample) and not _PROMO.search(sample):
-        return "social", ""
     has_bulk = bool(
         headers.get("list-unsubscribe")
         or headers.get("list-id")
         or headers.get("precedence", "").lower() in ("bulk", "list", "junk")
     )
     promo_hits = len(_PROMO.findall(sample))
-    if promo_hits >= 1 and (has_bulk or promo_hits >= 2 or _PROMO.search(subject)):
-        if not _TRANSACTIONAL.search(sample):
-            return "promo", ""
-    if has_bulk and not _TRANSACTIONAL.search(sample):
+    subject_promo = bool(_PROMO.search(subject) or _PROMO_SUBJECT.search(subject))
+    promo = (subject_promo and has_bulk) or (
+        promo_hits >= 1 and (has_bulk or promo_hits >= 2 or subject_promo)
+    )
+    transactional = bool(_TRANSACTIONAL.search(sample))
+    # 退订链接/群发头本身不是推广信号；账单、交易与验证码优先于推广
+    if promo and not transactional:
         return "promo", ""
+    if _SOCIAL.search(sample):
+        return "social", ""
     if _NOTICE.search(sample):
         return "notice", ""
+    # 群发营销发件人兜底识别（如产品更新、活动通讯），服务通知类发件人不受影响
+    if has_bulk and not transactional and _marketing_sender(sender_email):
+        return "promo", ""
     return "important", ""
