@@ -246,20 +246,24 @@ def test_messages_list_detail_attachment_and_actions(web):
     )
 
     data = s.get(web.base + "/api/messages").json()
-    assert data["total"] == 4 and data["unread_total"] == 1 and data["view"] == "inbox" and data["offset"] == 0
+    assert data["total"] == 3 and data["unread_total"] == 1 and data["view"] == "inbox" and data["offset"] == 0
     items = data["items"]
-    assert [i["id"] for i in items] == [m_attach, m_code, m_bill, m_promo]
-    assert [i["category"] for i in items] == ["important", "code", "bill", "promo"]
+    assert [i["id"] for i in items] == [m_attach, m_code, m_bill]
+    assert [i["category"] for i in items] == ["important", "code", "bill"]
     assert items[1]["code_value"] == "650321" and items[1]["seen"] is False
     assert items[0]["has_attachments"] is True and items[0]["seen"] is True
-    assert items[3]["flagged"] is True
     assert data["category_counts"] == {"important": 1, "code": 1, "bill": 1, "notice": 0, "promo": 1, "social": 0}
+    promo_cat = s.get(web.base + "/api/messages?category=promo").json()
+    assert promo_cat["total"] == 1 and [i["id"] for i in promo_cat["items"]] == [m_promo]
+    assert promo_cat["items"][0]["flagged"] is True
 
     un = s.get(web.base + "/api/messages?view=unread").json()
     assert [i["id"] for i in un["items"]] == [m_code] and un["unread_total"] == 1
-    assert s.get(web.base + "/api/messages?view=starred").json()["unread_total"] == 0
+    starred = s.get(web.base + "/api/messages?view=starred").json()
+    assert starred["total"] == 0 and starred["unread_total"] == 0 and starred["items"] == []
+    starred_promo = s.get(web.base + "/api/messages?view=starred&category=promo").json()
+    assert starred_promo["total"] == 1 and [i["id"] for i in starred_promo["items"]] == [m_promo]
     assert s.get(web.base + "/api/messages?view=attachments").json()["unread_total"] == 0
-    assert [i["id"] for i in s.get(web.base + "/api/messages?view=starred").json()["items"]] == [m_promo]
     assert [i["id"] for i in s.get(web.base + "/api/messages?view=attachments").json()["items"]] == [m_attach]
     cat = s.get(web.base + "/api/messages?category=code").json()
     assert cat["total"] == 1 and cat["unread_total"] == 1 and [i["id"] for i in cat["items"]] == [m_code]
@@ -269,14 +273,15 @@ def test_messages_list_detail_attachment_and_actions(web):
     assert [i["id"] for i in s.get(web.base + "/api/messages?q=发票").json()["items"]] == [m_bill]
     assert s.get(web.base + "/api/messages?q=发票").json()["unread_total"] == 0
     assert [i["id"] for i in s.get(web.base + "/api/messages?q=发票+已开具").json()["items"]] == [m_bill]
-    assert s.get(web.base + "/api/messages?q=example.com").json()["total"] == 4
+    assert s.get(web.base + "/api/messages?q=example.com").json()["total"] == 3
+    assert s.get(web.base + "/api/messages?q=example.com&category=promo").json()["total"] == 1
     assert s.get(web.base + "/api/messages?q=%25").json()["total"] == 0
     assert s.get(web.base + "/api/messages?q=不存在的词").json()["total"] == 0
-    assert s.get(web.base + f"/api/messages?account_id={aid}").json()["total"] == 4
+    assert s.get(web.base + f"/api/messages?account_id={aid}").json()["total"] == 3
     assert s.get(web.base + "/api/messages?account_id=999").json()["total"] == 0
 
     page = s.get(web.base + "/api/messages?limit=2&offset=1").json()
-    assert [i["id"] for i in page["items"]] == [m_code, m_bill] and page["total"] == 4 and page["limit"] == 2 and page["offset"] == 1
+    assert [i["id"] for i in page["items"]] == [m_code, m_bill] and page["total"] == 3 and page["limit"] == 2 and page["offset"] == 1
     assert s.get(web.base + "/api/messages?limit=1000").json()["limit"] == 100
 
     assert s.get(web.base + "/api/messages?view=bogus").status_code == 400
@@ -318,7 +323,7 @@ def test_messages_list_detail_attachment_and_actions(web):
     assert act([m_code], "unstar").json()["updated"] == 1
     assert s.get(web.base + f"/api/messages/{m_code}").json()["flagged"] is False
     assert act([m_code, m_bill], "star").json()["updated"] == 2
-    assert s.get(web.base + "/api/overview").json()["counts"]["starred"] == 3
+    assert s.get(web.base + "/api/overview").json()["counts"]["starred"] == 2
 
     assert act([], "read").status_code == 400
     assert act(["abc"], "read").status_code == 400
@@ -336,10 +341,189 @@ def test_messages_list_detail_attachment_and_actions(web):
         "sent": 0, "archive": 0, "junk": 0, "trash": 1,
     }
     assert ov["accounts"][0]["total"] == 3 and ov["accounts"][0]["unread"] == 1
+    assert ov["categories"]["promo"] == 0
     # 在废纸篓中再删一次 → 永久删除
     assert act([m_promo], "delete").json() == {"ok": True, "updated": 1}
     assert s.get(web.base + f"/api/messages/{m_promo}").status_code == 404
     assert s.get(web.base + "/api/messages", params={"view": "trash"}).json()["total"] == 0
+
+
+def test_promo_hidden_from_main_views_and_scope_actions(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    aid = acc["id"]
+    acc2 = add_account(svc, email="other@example.com", username="other@example.com")
+    aid2 = acc2["id"]
+
+    m_keep = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "项目进度", "正常正文", sender_name="A", sender_email="a@example.com", date_ts=1700000700,
+    ), uid=None, category_override="important")
+    m_promo_unread = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "Re: 项目进度", "项目促销 折扣", sender_name="推广", sender_email="promo@example.com", date_ts=1700000750,
+        attachments=[("promo.txt", "text/plain", b"x")],
+    ), uid=None, category_override="promo", flags={"\\Flagged"})
+    m_promo_seen = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "周末优惠", "优惠券", sender_name="推广", sender_email="promo@example.com", date_ts=1700000500,
+    ), uid=None, category_override="promo", flags={"\\Seen"})
+    m_keep2 = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "另一封", "正常正文二", sender_name="B", sender_email="b@example.com", date_ts=1700000800,
+    ), uid=None, category_override="important")
+    m_archive_promo = ingest_message(svc.db, svc.data_dir, aid, "Archive", make_raw(
+        "归档促销", "折扣", sender_name="推广", sender_email="promo@example.com", date_ts=1700000400,
+    ), uid=None, category_override="promo", flags={"\\Seen", "\\Flagged"}, folder_role="archive")
+    m_folder_promo = ingest_message(svc.db, svc.data_dir, aid, "项目", make_raw(
+        "项目推广", "折扣", sender_name="推广", sender_email="promo@example.com", date_ts=1700000300,
+    ), uid=None, category_override="promo", folder_role="custom")
+    # 其他账户的新推广邮件时间最晚、ID 最大，但不应影响主视图计数与最新来信
+    m_other_promo = ingest_message(svc.db, svc.data_dir, aid2, "INBOX", make_raw(
+        "限时优惠", "折扣", sender_name="其他推广", sender_email="otherpromo@example.com", date_ts=1700000850,
+    ), uid=None, category_override="promo", flags={"\\Seen"})
+    tk = svc.db.query_one("SELECT thread_key FROM messages WHERE id=?", (m_keep,))["thread_key"]
+    assert tk and tk == svc.db.query_one("SELECT thread_key FROM messages WHERE id=?", (m_promo_unread,))["thread_key"]
+
+    # 主收件箱视图不显示推广，但分类计数保留推广入口
+    main = s.get(web.base + "/api/messages").json()
+    assert main["total"] == 2 and main["unread_total"] == 2
+    assert [i["id"] for i in main["items"]] == [m_keep2, m_keep]
+    assert main["category_counts"] == {
+        "important": 2, "code": 0, "bill": 0, "notice": 0, "promo": 3, "social": 0,
+    }
+    promo = s.get(web.base + "/api/messages", params={"category": "promo"}).json()
+    assert promo["total"] == 3 and promo["unread_total"] == 1
+    assert [i["id"] for i in promo["items"]] == [m_other_promo, m_promo_unread, m_promo_seen]
+
+    unread = s.get(web.base + "/api/messages", params={"view": "unread"}).json()
+    assert [i["id"] for i in unread["items"]] == [m_keep2, m_keep] and unread["unread_total"] == 2
+    unread_promo = s.get(web.base + "/api/messages", params={"view": "unread", "category": "promo"}).json()
+    assert [i["id"] for i in unread_promo["items"]] == [m_promo_unread] and unread_promo["unread_total"] == 1
+    starred = s.get(web.base + "/api/messages", params={"view": "starred"}).json()
+    assert starred["total"] == 0 and starred["items"] == [] and starred["unread_total"] == 0
+    starred_promo = s.get(web.base + "/api/messages", params={"view": "starred", "category": "promo"}).json()
+    assert [i["id"] for i in starred_promo["items"]] == [m_promo_unread] and starred_promo["unread_total"] == 1
+    attachments = s.get(web.base + "/api/messages", params={"view": "attachments"}).json()
+    assert attachments["total"] == 0 and attachments["items"] == []
+    attachments_promo = s.get(web.base + "/api/messages", params={"view": "attachments", "category": "promo"}).json()
+    assert [i["id"] for i in attachments_promo["items"]] == [m_promo_unread]
+
+    # 会话聚合、展开与分类筛选使用同一推广过滤规则
+    threaded = s.get(web.base + "/api/messages", params={"threads": "1"}).json()
+    assert threaded["threaded"] is True and threaded["total"] == 2 and threaded["message_total"] == 2
+    assert threaded["unread_total"] == 2
+    assert [i["id"] for i in threaded["items"]] == [m_keep2, m_keep]
+    keep_thread = threaded["items"][1]
+    assert keep_thread["thread_key"] == tk and keep_thread["thread_count"] == 1
+    assert keep_thread["thread_ids"] == [m_keep] and keep_thread["thread_unread"] == 1
+    assert keep_thread["thread_flagged"] is False
+    exp = s.get(web.base + "/api/messages", params={"thread": tk}).json()
+    assert [i["id"] for i in exp["items"]] == [m_keep] and exp["total"] == 1 and exp["unread_total"] == 1
+    assert exp["category_counts"]["promo"] == 0
+    exp_promo = s.get(web.base + "/api/messages", params={"thread": tk, "category": "promo"}).json()
+    assert [i["id"] for i in exp_promo["items"]] == [m_promo_unread]
+    assert exp_promo["total"] == 1 and exp_promo["unread_total"] == 1
+    promo_threaded = s.get(web.base + "/api/messages", params={"threads": "1", "category": "promo"}).json()
+    assert promo_threaded["total"] == 3 and promo_threaded["message_total"] == 3
+    assert promo_threaded["unread_total"] == 1
+    assert [i["id"] for i in promo_threaded["items"]] == [m_other_promo, m_promo_unread, m_promo_seen]
+    tp = promo_threaded["items"][1]
+    assert tp["thread_count"] == 1 and tp["thread_ids"] == [m_promo_unread]
+    assert tp["thread_flagged"] is True and tp["thread_unread"] == 1
+    unread_threaded = s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread"}).json()
+    assert unread_threaded["total"] == 2 and unread_threaded["message_total"] == 2
+    assert unread_threaded["unread_total"] == 2
+    assert s.get(web.base + "/api/messages", params={"threads": "1", "view": "starred"}).json()["total"] == 0
+    assert s.get(web.base + "/api/messages", params={"threads": "1", "view": "attachments"}).json()["total"] == 0
+
+    # 搜索、账户过滤与分类范围同样先排除主视图中的推广
+    q = s.get(web.base + "/api/messages", params={"q": "项目"}).json()
+    assert [i["id"] for i in q["items"]] == [m_keep] and q["total"] == 1 and q["unread_total"] == 1
+    assert q["category_counts"]["important"] == 1 and q["category_counts"]["promo"] == 1
+    q_promo = s.get(web.base + "/api/messages", params={"q": "项目", "category": "promo"}).json()
+    assert [i["id"] for i in q_promo["items"]] == [m_promo_unread] and q_promo["total"] == 1
+    assert s.get(web.base + "/api/messages", params={"q": "优惠"}).json()["total"] == 0
+    assert s.get(web.base + "/api/messages", params={"q": "优惠", "category": "promo"}).json()["total"] == 2
+    assert s.get(web.base + "/api/messages", params={"q": "is:starred"}).json()["total"] == 0
+    assert [i["id"] for i in s.get(web.base + "/api/messages", params={
+        "q": "is:starred", "category": "promo",
+    }).json()["items"]] == [m_promo_unread]
+    assert s.get(web.base + "/api/messages", params={"q": "example.com"}).json()["total"] == 2
+    assert s.get(web.base + "/api/messages", params={
+        "q": "example.com", "category": "promo",
+    }).json()["total"] == 3
+
+    acc_main = s.get(web.base + "/api/messages", params={"account_id": aid}).json()
+    assert [i["id"] for i in acc_main["items"]] == [m_keep2, m_keep]
+    assert acc_main["category_counts"]["promo"] == 2
+    acc_promo = s.get(web.base + "/api/messages", params={
+        "account_id": aid, "category": "promo",
+    }).json()
+    assert [i["id"] for i in acc_promo["items"]] == [m_promo_unread, m_promo_seen]
+    assert s.get(web.base + "/api/messages", params={"account_id": aid2}).json()["total"] == 0
+    assert [i["id"] for i in s.get(web.base + "/api/messages", params={
+        "account_id": aid2, "category": "promo",
+    }).json()["items"]] == [m_other_promo]
+
+    # 仅收件箱类主视图隐藏推广；归档与自定义文件夹仍可见
+    archive = s.get(web.base + "/api/messages", params={"view": "archive"}).json()
+    assert [i["id"] for i in archive["items"]] == [m_archive_promo] and archive["total"] == 1
+    folder = s.get(web.base + "/api/messages", params={
+        "view": "folder", "account_id": aid, "folder": "项目",
+    }).json()
+    assert [i["id"] for i in folder["items"]] == [m_folder_promo]
+    assert folder["total"] == 1 and folder["unread_total"] == 1
+
+    # 概览、账户与最新来信计数排除推广；分类总数保留
+    ov = s.get(web.base + "/api/overview").json()
+    assert ov["counts"] == {
+        "inbox": 2, "unread": 2, "starred": 0, "attachments": 0,
+        "sent": 0, "archive": 1, "junk": 0, "trash": 0,
+    }
+    assert ov["categories"] == {
+        "important": 2, "code": 0, "bill": 0, "notice": 0, "promo": 3, "social": 0,
+    }
+    assert ov["latest_inbox"]["id"] == m_keep2 and ov["latest_inbox"]["subject"] == "另一封"
+    by_id = {a["id"]: a for a in ov["accounts"]}
+    assert (by_id[aid]["total"], by_id[aid]["unread"]) == (2, 2)
+    assert (by_id[aid2]["total"], by_id[aid2]["unread"]) == (0, 0)
+    accounts_api = {a["id"]: (a["total"], a["unread"]) for a in s.get(web.base + "/api/accounts").json()["accounts"]}
+    assert accounts_api == {aid: (2, 2), aid2: (0, 0)}
+
+    def scope_action(action, scope):
+        r = s.post(web.base + "/api/messages/action", json={"action": action, "scope": scope})
+        assert r.status_code == 200
+        return r.json()
+
+    def row_state(mid):
+        r = svc.db.query_one("SELECT seen, flagged FROM messages WHERE id=?", (mid,))
+        return bool(r["seen"]), bool(r["flagged"])
+
+    # 主范围批量操作跳过隐藏的推广邮件，推广分类范围仍可单独处理
+    assert scope_action("unstar", {"view": "inbox"}) == {"ok": True, "updated": 0, "remaining": 0}
+    assert row_state(m_promo_unread) == (False, True)
+    assert scope_action("unstar", {"view": "inbox", "category": "promo"}) == {
+        "ok": True, "updated": 1, "remaining": 0,
+    }
+    assert row_state(m_promo_unread) == (False, False)
+    assert row_state(m_archive_promo) == (True, True)
+
+    assert scope_action("read", {"view": "inbox", "q": "项目"}) == {
+        "ok": True, "updated": 1, "remaining": 0,
+    }
+    assert row_state(m_keep)[0] is True and row_state(m_keep2)[0] is False and row_state(m_promo_unread)[0] is False
+    svc.db.execute("UPDATE messages SET seen=0 WHERE id=?", (m_keep,))
+    assert scope_action("read", {"view": "unread"}) == {"ok": True, "updated": 2, "remaining": 0}
+    assert row_state(m_keep)[0] is True and row_state(m_keep2)[0] is True and row_state(m_promo_unread)[0] is False
+    assert s.get(web.base + "/api/messages").json()["unread_total"] == 0
+    assert s.get(web.base + "/api/messages", params={"category": "promo"}).json()["unread_total"] == 1
+    ov_after = s.get(web.base + "/api/overview").json()
+    assert ov_after["counts"]["unread"] == 0
+    assert {a["id"]: a["unread"] for a in ov_after["accounts"]}[aid] == 0
+
+    assert scope_action("read", {"view": "inbox", "category": "promo"}) == {
+        "ok": True, "updated": 1, "remaining": 0,
+    }
+    assert row_state(m_promo_unread)[0] is True
+    assert s.get(web.base + "/api/messages", params={"category": "promo"}).json()["unread_total"] == 0
 
 
 def test_uploads_send_and_demo_block(web):

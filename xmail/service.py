@@ -113,7 +113,7 @@ class MailService:
             int(r["account_id"]): (int(r["total"]), int(r["unread"]))
             for r in self.db.query(
                 "SELECT account_id, COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread "
-                "FROM messages WHERE folder_role='inbox' GROUP BY account_id"
+                "FROM messages WHERE folder_role='inbox' AND category<>'promo' GROUP BY account_id"
             )
         }
         out = []
@@ -128,7 +128,7 @@ class MailService:
             "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread, "
             "COALESCE(SUM(CASE WHEN flagged=1 THEN 1 ELSE 0 END),0) AS starred, "
             "COALESCE(SUM(CASE WHEN has_attachments=1 THEN 1 ELSE 0 END),0) AS attachments "
-            "FROM messages WHERE folder_role='inbox'"
+            "FROM messages WHERE folder_role='inbox' AND category<>'promo'"
         )
         cat_rows = self.db.query("SELECT category, COUNT(*) AS c FROM messages WHERE folder_role='inbox' GROUP BY category")
         categories = {c: 0 for c in CATEGORIES}
@@ -144,7 +144,7 @@ class MailService:
         )
         latest = self.db.query_one(
             "SELECT id, subject, sender_name, sender_email, date_ts, seen FROM messages "
-            "WHERE folder_role='inbox' ORDER BY id DESC LIMIT 1"
+            "WHERE folder_role='inbox' AND category<>'promo' ORDER BY id DESC LIMIT 1"
         )
         latest_inbox = None if latest is None else {
             "id": int(latest["id"]),
@@ -458,6 +458,9 @@ class MailService:
         "sent": "sent", "archive": "archive", "junk": "junk", "trash": "trash",
     }
 
+    def _promo_hidden(self, view: str, category: str) -> bool:
+        return not category and self.VIEW_ROLES.get(view) == "inbox"
+
     def _message_filter(self, params: dict[str, Any]) -> tuple[list[str], list[Any], str, str, str]:
         view = str(params.get("view") or "inbox")
         if view not in (*self.VIEW_ROLES, "folder"):
@@ -567,6 +570,10 @@ class MailService:
             query_params.append(category)
             total = category_counts[category]
             unread_total = unread_by_category.get(category, 0)
+        elif self._promo_hidden(view, category):
+            query_where += " AND m.category<>'promo'"
+            total = sum(v for k, v in category_counts.items() if k != "promo")
+            unread_total = sum(v for k, v in unread_by_category.items() if k != "promo")
         else:
             unread_total = sum(unread_by_category.values())
         limit, offset = self._page_args(params)
@@ -599,6 +606,8 @@ class MailService:
         if category:
             where.append("m.category=?")
             base_params.append(category)
+        elif self._promo_hidden(view, category):
+            where.append("m.category<>'promo'")
         where.append("m.thread_key=?")
         base_params.append(thread_key)
         base_sql = " AND ".join(where)
@@ -754,10 +763,12 @@ class MailService:
             if not isinstance(scope, dict):
                 raise ApiError("无效的操作范围")
             scope_params = {k: scope.get(k) for k in ("view", "category", "account_id", "q", "folder")}
-            where, where_args, _, scope_category, _ = self._message_filter(scope_params)
+            where, where_args, scope_view, scope_category, _ = self._message_filter(scope_params)
             if scope_category:
                 where.append("m.category=?")
                 where_args.append(scope_category)
+            elif self._promo_hidden(scope_view, scope_category):
+                where.append("m.category<>'promo'")
             need = {
                 "read": "m.seen=0",
                 "unread": "m.seen=1",

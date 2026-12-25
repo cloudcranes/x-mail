@@ -429,7 +429,8 @@
         bits.push(grouped ? ('共 ' + S.total + ' 个会话 · ' + S.messageTotal + ' 封') : ('共 ' + S.total + ' 封'));
         if (S.view === 'unread') bits.push(grouped ? ('未读 ' + S.messageTotal + ' 封') : ('未读 ' + S.total));
         else if (INBOX_VIEWS.has(S.view)) {
-          if (acc) bits.push(acc.unread ? (acc.unread + ' 封未读') : '全部已读');
+          if (S.category) bits.push(S.unreadTotal ? (S.unreadTotal + ' 封未读') : '全部已读');
+          else if (acc) bits.push(acc.unread ? (acc.unread + ' 封未读') : '全部已读');
           else bits.push(counts.unread ? (counts.unread + ' 封未读') : '全部已读');
         }
       }
@@ -448,7 +449,7 @@
       return;
     }
     tabsEl.hidden = false;
-    const total = Object.values(S.categoryCounts || {}).reduce((a, b) => a + (b || 0), 0);
+    const total = CATS.reduce((a, c) => a + (c.key === 'promo' ? 0 : ((S.categoryCounts && S.categoryCounts[c.key]) || 0)), 0);
     let html = '<button type="button" role="tab" aria-selected="' + (!S.category ? 'true' : 'false') + '" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
     CATS.forEach((c) => {
       const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
@@ -885,16 +886,33 @@
       '</div>';
   }
 
+  function hiddenPromoCount() {
+    if (!INBOX_VIEWS.has(S.view) || S.category) return 0;
+    return Math.max(0, Number(S.categoryCounts && S.categoryCounts.promo) || 0);
+  }
+
+  function showPromoButton(n) {
+    return '<button type="button" class="btn btn-secondary" data-list-action="show-promo">查看推广（' + n + '）</button>';
+  }
+
   function listEmptyHtml() {
+    const hiddenPromo = hiddenPromoCount();
     if (S.q) {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
-        '<h3>没有找到相关邮件</h3><p>没有与「' + esc(S.q) + '」匹配的邮件，换个关键词或清除搜索条件试试。</p>' +
-        '<div class="empty-actions"><button type="button" class="btn btn-secondary" data-list-action="clear-search">清除搜索</button></div></div>';
+        '<h3>没有找到相关邮件</h3><p>' +
+        (hiddenPromo
+          ? '主视图里没有与「' + esc(S.q) + '」匹配的邮件；「推广」分类中另有 ' + hiddenPromo + ' 封匹配邮件。'
+          : '没有与「' + esc(S.q) + '」匹配的邮件，换个关键词或清除搜索条件试试。') +
+        '</p><div class="empty-actions">' + (hiddenPromo ? showPromoButton(hiddenPromo) : '') +
+        '<button type="button" class="btn btn-secondary" data-list-action="clear-search">清除搜索</button></div></div>';
     }
     if (S.view === 'unread') {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('done') + '</div>' +
-        '<h3>未读邮件清零了</h3><p>所有邮件都已读。给自己泡杯茶，或者写一封新的邮件。</p>' +
-        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="compose">' + I('compose') + '写邮件</button></div></div>';
+        '<h3>未读邮件清零了</h3><p>' +
+        (hiddenPromo ? ('主视图的未读邮件都已处理；「推广」分类中另有 ' + hiddenPromo + ' 封未读邮件。') : '所有邮件都已读。给自己泡杯茶，或者写一封新的邮件。') +
+        '</p>' +
+        '<div class="empty-actions">' + (hiddenPromo ? showPromoButton(hiddenPromo) : '') +
+        '<button type="button" class="btn btn-primary" data-list-action="compose">' + I('compose') + '写邮件</button></div></div>';
     }
     if (S.view === 'folder') {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
@@ -921,9 +939,12 @@
     }
     const filtered = S.accountId != null;
     return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
-      '<h3>' + (filtered ? '这个邮箱还没有邮件' : '收件箱空空的') + '</h3>' +
-      '<p>' + (filtered ? '试试同步这个账户，或切换到「所有邮箱」查看其他邮件。' : '同步完成后，新邮件会出现在这里。也可以先写一封邮件。') + '</p>' +
+      '<h3>' + (filtered ? (hiddenPromo ? '这个邮箱没有其他邮件' : '这个邮箱还没有邮件') : (hiddenPromo ? '收件箱里没有其他邮件' : '收件箱空空的')) + '</h3>' +
+      '<p>' + (hiddenPromo
+        ? '带有「推广」标签的邮件已收进「推广」分类，不再显示在收件箱、未读、星标等主视图。'
+        : (filtered ? '试试同步这个账户，或切换到「所有邮箱」查看其他邮件。' : '同步完成后，新邮件会出现在这里。也可以先写一封邮件。')) + '</p>' +
       '<div class="empty-actions">' +
+      (hiddenPromo ? showPromoButton(hiddenPromo) : '') +
       (filtered ? '<button type="button" class="btn btn-secondary" data-list-action="clear-filters">查看所有邮箱</button>' : '') +
       '<button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button>' +
       '<button type="button" class="btn btn-secondary" data-list-action="compose">' + I('compose') + '写邮件</button>' +
@@ -1029,6 +1050,11 @@
     if (action === 'open-wizard') XM.openWizard();
     else if (action === 'compose') XM.openCompose('new');
     else if (action === 'clear-search') clearSearch();
+    else if (action === 'show-promo') {
+      S.category = 'promo';
+      resetSelection();
+      loadMessages();
+    }
     else if (action === 'clear-filters') clearFilters();
     else if (action === 'back-inbox') {
       S.view = 'inbox';
@@ -1342,7 +1368,7 @@
   }
 
   function applyOptimistic(ids, action) {
-    const eff = { unread: 0, starred: 0, changed: 0, acc: {} };
+    const eff = { unread: 0, scopeUnread: 0, starred: 0, changed: 0, acc: {} };
     const counts = S.overview.counts || (S.overview.counts = {});
     const touched = new Set();
     ids.forEach((raw) => {
@@ -1351,6 +1377,7 @@
       if (!loc) return;
       const item = loc.item;
       const thread = loc.child ? threadOfChild(id) : (isThreadItem(item) ? item : null);
+      const affectsOverview = INBOX_VIEWS.has(S.view) && item.category !== 'promo';
       let changed = false;
       if (action === 'read' || action === 'unread') {
         const next = action === 'read';
@@ -1358,8 +1385,11 @@
           item.seen = next;
           changed = true;
           const d = next ? -1 : 1;
-          eff.unread += d;
-          eff.acc[item.account_id] = (eff.acc[item.account_id] || 0) + d;
+          eff.scopeUnread += d;
+          if (affectsOverview) {
+            eff.unread += d;
+            eff.acc[item.account_id] = (eff.acc[item.account_id] || 0) + d;
+          }
           if (thread) {
             thread.thread_unread = Math.max(0, Math.min(Number(thread.thread_count) || 0, (Number(thread.thread_unread) || 0) + d));
           }
@@ -1369,7 +1399,7 @@
         if (!!item.flagged !== next) {
           item.flagged = next;
           changed = true;
-          eff.starred += next ? 1 : -1;
+          if (affectsOverview) eff.starred += next ? 1 : -1;
           if (thread) {
             if (next) {
               thread.thread_flagged = true;
@@ -1393,10 +1423,8 @@
         }
       }
     });
-    if (eff.unread) {
-      counts.unread = Math.max(0, (counts.unread || 0) + eff.unread);
-      S.unreadTotal = Math.max(0, (S.unreadTotal || 0) + eff.unread);
-    }
+    if (eff.scopeUnread) S.unreadTotal = Math.max(0, (S.unreadTotal || 0) + eff.scopeUnread);
+    if (eff.unread) counts.unread = Math.max(0, (counts.unread || 0) + eff.unread);
     if (eff.starred) counts.starred = Math.max(0, (counts.starred || 0) + eff.starred);
     Object.keys(eff.acc).forEach((aid) => {
       const a = accountById(Number(aid));
@@ -1804,14 +1832,22 @@
     const eff = applyOptimistic([id], action);
     if (!eff.changed && dMatch && !loc) {
       const counts = S.overview.counts || (S.overview.counts = {});
+      const d = S.detail;
+      const inInbox = (d.folder_role || 'inbox') === 'inbox';
+      const affectsOverview = inInbox && d.category !== 'promo';
+      const affectsScope = INBOX_VIEWS.has(S.view)
+        ? (inInbox && (S.category ? d.category === S.category : d.category !== 'promo'))
+        : true;
       if (kind === 'star') {
-        counts.starred = Math.max(0, (counts.starred || 0) + (action === 'star' ? 1 : -1));
+        if (affectsOverview) counts.starred = Math.max(0, (counts.starred || 0) + (action === 'star' ? 1 : -1));
       } else {
-        const d = action === 'read' ? -1 : 1;
-        counts.unread = Math.max(0, (counts.unread || 0) + d);
-        S.unreadTotal = Math.max(0, (S.unreadTotal || 0) + d);
-        const acc = accountById(S.detail.account_id);
-        if (acc) acc.unread = Math.max(0, (acc.unread || 0) + d);
+        const delta = action === 'read' ? -1 : 1;
+        if (affectsOverview) {
+          counts.unread = Math.max(0, (counts.unread || 0) + delta);
+          const acc = accountById(d.account_id);
+          if (acc) acc.unread = Math.max(0, (acc.unread || 0) + delta);
+        }
+        if (affectsScope) S.unreadTotal = Math.max(0, (S.unreadTotal || 0) + delta);
       }
     }
     if (eff.changed || dMatch) {
@@ -1931,6 +1967,7 @@
       if (view === 'attachments' && !d.has_attachments) return false;
     }
     if (scope.category && d.category !== scope.category) return false;
+    if (!scope.category && INBOX_VIEWS.has(view) && d.category === 'promo') return false;
     return true;
   }
 
