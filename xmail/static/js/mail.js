@@ -9,6 +9,8 @@
     shortAccount, formatAddr, senderAddr, ensurePrefix, refreshOverviewOnly,
   } = XM;
 
+  const THREADS_KEY = 'xmail.threads.v1';
+
   /* ---------- 插画 ---------- */
   function readerArt() {
     return '<svg viewBox="0 0 260 200" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
@@ -55,10 +57,57 @@
       '</svg>';
   }
 
+  /* ---------- 会话偏好 ---------- */
+  function threadsEnabled() {
+    try { return localStorage.getItem(THREADS_KEY) !== '0'; } catch (e) { return true; }
+  }
+  function setThreadsEnabled(on) {
+    try { localStorage.setItem(THREADS_KEY, on ? '1' : '0'); } catch (e) { /* ignore */ }
+  }
+  function isThreadItem(item) {
+    return !!(S.threaded && item && item.thread_key);
+  }
+  function summaryIds(item) {
+    if (item && Array.isArray(item.thread_ids) && item.thread_ids.length) return item.thread_ids.map(Number);
+    return item ? [Number(item.id)] : [];
+  }
+  function itemUnread(item) {
+    if (isThreadItem(item)) return (Number(item.thread_unread) || 0) > 0;
+    return !item.seen;
+  }
+  function itemFlagged(item) {
+    if (isThreadItem(item)) return !!item.thread_flagged;
+    return !!item.flagged;
+  }
+
   /* ---------- 侧栏 ---------- */
+  const mqMobile = window.matchMedia ? window.matchMedia('(max-width: 960px)') : null;
+
+  function sidebarSig() {
+    const ov = S.overview || {};
+    return JSON.stringify([
+      (ov.accounts || []).map((a) => [a.id, a.display_name, a.email, a.color, a.unread, a.syncing, a.last_error, a.last_sync_at, a.enabled]),
+      ov.counts || {}, ov.categories || {}, (ov.sync && ov.sync.syncing) || [],
+      S.view, S.category, S.accountId, ov.demo ? 1 : 0,
+      (S.auth && S.auth.required) ? 1 : 0,
+      XM.effectiveTheme(), XM.getThemePref(),
+    ]);
+  }
+
   function renderSidebar() {
     const root = $id('sidebar');
     if (!root) return;
+    const sig = sidebarSig();
+    if (sig === S.sidebarSig && root.children.length) return;
+    S.sidebarSig = sig;
+    const activeEl = document.activeElement;
+    let focusSel = null;
+    if (activeEl && root.contains(activeEl) && activeEl.dataset && activeEl.dataset.sideAction) {
+      focusSel = '[data-side-action="' + activeEl.dataset.sideAction + '"]' +
+        (activeEl.dataset.view ? '[data-view="' + activeEl.dataset.view + '"]' : '') +
+        (activeEl.dataset.cat != null ? '[data-cat="' + activeEl.dataset.cat + '"]' : '') +
+        (activeEl.dataset.id ? '[data-id="' + activeEl.dataset.id + '"]' : '');
+    }
     const ov = S.overview;
     const accounts = ov.accounts || [];
     const counts = ov.counts || {};
@@ -67,6 +116,7 @@
     const syncingIds = sync.syncing || [];
     const totalUnread = accounts.reduce((n, a) => n + (a.unread || 0), 0);
     const totalAll = Object.values(cats).reduce((a, b) => a + (b || 0), 0);
+    const eff = XM.effectiveTheme();
 
     let html = '<div class="sidebar-head">' +
       '<div class="brand">' +
@@ -83,7 +133,7 @@
       const v = VIEWS[key];
       const n = counts[key] || 0;
       const active = S.view === key;
-      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '">' +
+      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + '>' +
         I(v.icon) + '<span>' + v.label + '</span><span class="count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
     });
     html += '</nav>';
@@ -143,11 +193,29 @@
     }
     html += '<div class="side-foot">' +
       '<div class="sync-status ' + statusCls + '" title="' + esc(statusText) + '"><span class="dot"></span><span>' + esc(statusText) + '</span></div>' +
+      '<button type="button" class="side-settings-btn" data-side-action="theme" aria-label="切换主题" title="' + (eff === 'dark' ? '切换到浅色主题' : '切换到深色主题') + '">' + I(eff === 'dark' ? 'sun' : 'moon') + '</button>' +
+      '<button type="button" class="side-settings-btn" data-side-action="help" aria-label="快捷键与搜索语法" title="快捷键与搜索语法 (?)">' + I('help') + '</button>' +
       (S.auth && S.auth.required ? '<button type="button" class="side-settings-btn" data-side-action="logout" aria-label="退出登录" title="退出登录">' + I('logout') + '</button>' : '') +
       '<button type="button" class="side-settings-btn" data-side-action="settings" aria-label="设置" title="设置">' + I('sliders') + '</button>' +
       '</div>';
 
     root.innerHTML = html;
+    if (focusSel) {
+      const el = root.querySelector(focusSel);
+      if (el) { try { el.focus(); } catch (e) { /* ignore */ } }
+    }
+  }
+
+  function syncSidebarA11y() {
+    const sb = $id('sidebar');
+    if (!sb) return;
+    const mobile = mqMobile ? mqMobile.matches : false;
+    const hidden = mobile && !S.sidebarOpen;
+    if ('inert' in sb) sb.inert = hidden;
+    if (hidden) sb.setAttribute('inert', ''); else sb.removeAttribute('inert');
+    if (hidden) sb.setAttribute('aria-hidden', 'true'); else sb.removeAttribute('aria-hidden');
+    const menuBtn = $id('menu-btn');
+    if (menuBtn) menuBtn.setAttribute('aria-expanded', S.sidebarOpen ? 'true' : 'false');
   }
 
   function openSidebar() {
@@ -156,24 +224,46 @@
     const ov = $id('sidebar-overlay');
     if (sb) sb.classList.add('open');
     if (ov) ov.classList.add('show');
+    syncSidebarA11y();
+    if (sb) {
+      const target = sb.querySelector('.sidebar-close, .side-item.active, button');
+      if (target) setTimeout(() => { try { target.focus(); } catch (e) { /* ignore */ } }, 30);
+    }
   }
   function closeSidebar() {
-    S.sidebarOpen = false;
     const sb = $id('sidebar');
+    const hadFocus = !!(sb && document.activeElement && sb.contains(document.activeElement));
+    S.sidebarOpen = false;
     const ov = $id('sidebar-overlay');
     if (sb) sb.classList.remove('open');
     if (ov) ov.classList.remove('show');
+    syncSidebarA11y();
+    if (hadFocus) {
+      const menuBtn = $id('menu-btn');
+      if (menuBtn && mqMobile && mqMobile.matches) { try { menuBtn.focus(); } catch (e) { /* ignore */ } }
+    }
   }
   XM.closeSidebar = closeSidebar;
+
+  function resetSelection() {
+    S.selectedIds.clear();
+    S.excludedIds.clear();
+    S.scopeAll = false;
+  }
 
   function handleSideAction(action, el) {
     if (action === 'close-sidebar') { closeSidebar(); return; }
     if (action === 'compose') { closeSidebar(); XM.openCompose('new'); return; }
+    if (action === 'theme') {
+      XM.applyTheme(XM.effectiveTheme() === 'dark' ? 'light' : 'dark');
+      return;
+    }
+    if (action === 'help') { closeSidebar(); if (XM.openHelp) XM.openHelp(); return; }
     if (action === 'view') {
       closeSidebar();
       S.view = el.dataset.view || 'inbox';
       S.category = '';
-      S.selectedIds.clear();
+      resetSelection();
       clearSearchSilent();
       loadMessages();
       return;
@@ -183,7 +273,7 @@
       const cat = el.dataset.cat || '';
       S.view = 'inbox';
       S.category = cat;
-      S.selectedIds.clear();
+      resetSelection();
       clearSearchSilent();
       loadMessages();
       return;
@@ -191,7 +281,7 @@
     if (action === 'all-accounts') {
       closeSidebar();
       S.accountId = null;
-      S.selectedIds.clear();
+      resetSelection();
       clearSearchSilent();
       loadMessages();
       return;
@@ -200,7 +290,7 @@
       closeSidebar();
       const id = Number(el.dataset.id);
       S.accountId = (Number(S.accountId) === id) ? null : id;
-      S.selectedIds.clear();
+      resetSelection();
       clearSearchSilent();
       loadMessages();
       return;
@@ -211,8 +301,8 @@
       closeSidebar();
       (async () => {
         try { await api('/api/auth/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
+        XM.resetUiForAuthLoss();
         S.auth = Object.assign({}, S.auth || {}, { authenticated: false });
-        S.sidebarOpen = false;
         XM.showLogin();
       })();
     }
@@ -228,12 +318,9 @@
     btn.setAttribute('aria-label', syncing ? '正在同步' : '同步全部邮箱');
   }
 
-  function renderListHeader() {
+  function renderListMeta() {
     const titleEl = $id('list-title');
     const subEl = $id('list-subtitle');
-    const tabsEl = $id('category-tabs');
-    const filtersEl = $id('active-filters');
-    const bulkEl = $id('bulk-bar');
     const searchClear = $id('search-clear');
     if (!titleEl) return;
     const accounts = S.overview.accounts || [];
@@ -249,63 +336,186 @@
     } else {
       if (acc) bits.push(VIEWS[S.view].label);
       if (S.category && CAT_MAP[S.category]) bits.push(CAT_MAP[S.category].label);
+      const grouped = S.threaded && S.messageTotal > S.total;
       if (S.q) {
         bits.push('搜索「' + S.q + '」');
-        bits.push('找到 ' + S.total + ' 封');
+        bits.push(grouped ? ('找到 ' + S.total + ' 个会话 · ' + S.messageTotal + ' 封') : ('找到 ' + S.total + ' 封'));
       } else {
-        bits.push('共 ' + S.total + ' 封');
-        if (S.view === 'unread') bits.push('未读 ' + S.total);
+        bits.push(grouped ? ('共 ' + S.total + ' 个会话 · ' + S.messageTotal + ' 封') : ('共 ' + S.total + ' 封'));
+        if (S.view === 'unread') bits.push(grouped ? ('未读 ' + S.messageTotal + ' 封') : ('未读 ' + S.total));
         else if (acc) bits.push(acc.unread ? (acc.unread + ' 封未读') : '全部已读');
         else bits.push(counts.unread ? (counts.unread + ' 封未读') : '全部已读');
       }
     }
     subEl.textContent = bits.join(' · ');
     if (searchClear) searchClear.hidden = !S.q;
+  }
 
-    // 分类标签
+  function renderCategoryTabs() {
+    const tabsEl = $id('category-tabs');
+    if (!tabsEl) return;
+    const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
       tabsEl.innerHTML = '';
       tabsEl.hidden = true;
-    } else {
-      tabsEl.hidden = false;
-      const total = Object.values(S.categoryCounts || {}).reduce((a, b) => a + (b || 0), 0);
-      let html = '<button type="button" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
-      CATS.forEach((c) => {
-        const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
-        html += '<button type="button" class="cat-tab' + (S.category === c.key ? ' active' : '') + '" data-cat="' + c.key + '">' +
-          '<span class="cat-dot" style="background:' + c.color + '"></span>' + c.label + '<span class="n">' + n + '</span></button>';
-      });
-      tabsEl.innerHTML = html;
+      return;
     }
+    tabsEl.hidden = false;
+    const total = Object.values(S.categoryCounts || {}).reduce((a, b) => a + (b || 0), 0);
+    let html = '<button type="button" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
+    CATS.forEach((c) => {
+      const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
+      html += '<button type="button" class="cat-tab' + (S.category === c.key ? ' active' : '') + '" data-cat="' + c.key + '">' +
+        '<span class="cat-dot" style="background:' + c.color + '"></span>' + c.label + '<span class="n">' + n + '</span></button>';
+    });
+    tabsEl.innerHTML = html;
+  }
 
-    // 筛选条件
+  function renderActiveFilters() {
+    const filtersEl = $id('active-filters');
+    if (!filtersEl) return;
+    const acc = accountById(S.accountId);
     const chips = [];
     if (acc) chips.push('<span class="filter-chip">' + I('user', 'ic-sm') + esc(shortAccount(acc)) + '<button type="button" data-clear-account aria-label="清除账户筛选">' + I('x', 'ic-sm') + '</button></span>');
     if (S.q) chips.push('<span class="filter-chip">搜索：' + esc(S.q) + '<button type="button" data-clear-search aria-label="清除搜索">' + I('x', 'ic-sm') + '</button></span>');
     filtersEl.innerHTML = chips.join('');
     filtersEl.hidden = chips.length === 0;
+  }
 
-    // 批量操作条
-    const nSel = S.selectedIds.size;
-    if (nSel > 0) {
+  function isSelected(id) {
+    id = Number(id);
+    return S.scopeAll ? !S.excludedIds.has(id) : S.selectedIds.has(id);
+  }
+
+  function loadedSelectableIds() {
+    const ids = [];
+    const seen = new Set();
+    S.items.forEach((it) => {
+      const list = isThreadItem(it) ? summaryIds(it) : [Number(it.id)];
+      list.forEach((id) => { if (!seen.has(id)) { seen.add(id); ids.push(id); } });
+    });
+    return ids;
+  }
+
+  function selectedCount() {
+    if (S.scopeAll) return Math.max(0, (S.messageTotal || 0) - S.excludedIds.size);
+    return S.selectedIds.size;
+  }
+
+  function renderListTools() {
+    const el = $id('list-tools');
+    if (!el) return;
+    const accounts = S.overview.accounts || [];
+    if (accounts.length === 0 || S.items.length === 0) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    const ids = loadedSelectableIds();
+    let all = ids.length > 0;
+    let some = false;
+    ids.forEach((id) => {
+      if (isSelected(id)) some = true; else all = false;
+    });
+    const on = threadsEnabled();
+    el.innerHTML =
+      '<label class="tool-check-label"><input type="checkbox" id="select-all" class="tool-check"' + (all ? ' checked' : '') + ' aria-label="全选已加载的邮件"><span>全选</span></label>' +
+      '<span class="tool-spacer"></span>' +
+      '<button type="button" class="tool-btn' + (on ? ' on' : '') + '" data-tool="toggle-threads" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + (on ? '当前按会话聚合，点击切换为单封显示' : '当前为单封显示，点击切换为会话聚合') + '">' + I('layers', 'ic-sm') + '<span>' + (on ? '会话聚合' : '单封显示') + '</span></button>';
+    const cb = el.querySelector('#select-all');
+    if (cb && some && !all) cb.indeterminate = true;
+  }
+
+  function renderBulkBar() {
+    const bulkEl = $id('bulk-bar');
+    if (!bulkEl) return;
+    if (S.bulkBusy && S.bulkProgress) {
+      const p = S.bulkProgress;
       bulkEl.hidden = false;
-      bulkEl.innerHTML = '<span class="bulk-count">已选 ' + nSel + ' 封</span>' +
-        '<button type="button" class="bulk-btn" data-bulk="read">' + I('check', 'ic-sm') + '标为已读</button>' +
-        '<button type="button" class="bulk-btn" data-bulk="unread">' + I('mail', 'ic-sm') + '标为未读</button>' +
-        '<button type="button" class="bulk-btn" data-bulk="star">' + I('star', 'ic-sm') + '加星标</button>' +
-        '<span class="bulk-spacer"></span>' +
-        '<button type="button" class="bulk-btn danger" data-bulk="delete">' + I('trash', 'ic-sm') + '删除</button>' +
-        '<button type="button" class="bulk-btn bulk-close" data-bulk="clear" aria-label="取消选择">' + I('x', 'ic-sm') + '</button>';
-    } else {
+      bulkEl.innerHTML = '<span class="bulk-count"><span class="bulk-spin">' + I('loader', 'ic-sm spin') + '</span>正在处理… 已处理 ' + p.done + ' 封</span><span class="bulk-spacer"></span>';
+      return;
+    }
+    const nSel = selectedCount();
+    if (nSel <= 0) {
+      if (S.scopeAll) { S.scopeAll = false; S.excludedIds.clear(); }
       bulkEl.hidden = true;
       bulkEl.innerHTML = '';
+      return;
     }
+    bulkEl.hidden = false;
+    const loaded = loadedSelectableIds();
+    const loadedAllSelected = loaded.length > 0 && loaded.every((id) => isSelected(id));
+    const canSelectAll = !S.scopeAll && loadedAllSelected && S.messageTotal > loaded.length;
+    let html = '<span class="bulk-count">' + (S.scopeAll ? ('已选全部 ' + nSel + ' 封') : ('已选 ' + nSel + ' 封')) + '</span>' +
+      '<button type="button" class="bulk-btn" data-bulk="read">' + I('check', 'ic-sm') + '标为已读</button>' +
+      '<button type="button" class="bulk-btn" data-bulk="unread">' + I('mail', 'ic-sm') + '标为未读</button>' +
+      '<button type="button" class="bulk-btn" data-bulk="star">' + I('star', 'ic-sm') + '加星标</button>';
+    if (canSelectAll) html += '<button type="button" class="bulk-btn bulk-scope" data-bulk="select-all-scope">选择全部 ' + S.messageTotal + ' 封</button>';
+    html += '<span class="bulk-spacer"></span>' +
+      '<button type="button" class="bulk-btn danger" data-bulk="delete">' + I('trash', 'ic-sm') + '删除</button>' +
+      '<button type="button" class="bulk-btn bulk-close" data-bulk="clear" aria-label="取消选择" title="取消选择">' + I('x', 'ic-sm') + '</button>';
+    bulkEl.innerHTML = html;
+  }
+
+  function renderListHeader() {
+    if (!$id('list-title')) return;
+    renderListMeta();
+    renderCategoryTabs();
+    renderActiveFilters();
+    renderListTools();
+    renderBulkBar();
     updateSyncBtn();
   }
   XM.renderListHeader = renderListHeader;
 
+  /* ---------- 选择 ---------- */
+  function setIdsSelected(ids, checked) {
+    ids.forEach((raw) => {
+      const id = Number(raw);
+      if (S.scopeAll) {
+        if (checked) S.excludedIds.delete(id); else S.excludedIds.add(id);
+      } else if (checked) {
+        S.selectedIds.add(id);
+      } else {
+        S.selectedIds.delete(id);
+      }
+    });
+  }
+
+  function syncSelectionDom() {
+    const listEl = $id('message-list');
+    if (!listEl) return;
+    listEl.querySelectorAll('.msg-row').forEach((row) => {
+      const loc = findRow(Number(row.dataset.id));
+      if (loc) updateRowEl(row, loc.item, loc.child);
+    });
+  }
+
+  function clearSelection() {
+    resetSelection();
+    syncSelectionDom();
+    renderListHeader();
+  }
+
+  function setAllLoadedSelected(checked) {
+    const ids = loadedSelectableIds();
+    if (S.scopeAll) {
+      if (checked) ids.forEach((id) => S.excludedIds.delete(id));
+      else resetSelection();
+    } else if (checked) {
+      ids.forEach((id) => S.selectedIds.add(id));
+    } else {
+      S.selectedIds.clear();
+    }
+    syncSelectionDom();
+    renderListHeader();
+  }
+
   /* ---------- 加载与渲染列表 ---------- */
   function clearSearchSilent() {
+    clearTimeout(S.searchTimer);
+    S.searchTimer = null;
     S.q = '';
     const inp = $id('search-input');
     if (inp) inp.value = '';
@@ -314,6 +524,7 @@
   function renderListSkeleton() {
     const listEl = $id('message-list');
     if (!listEl) return;
+    listEl.removeAttribute('role');
     let html = '<div class="list-skeleton">';
     for (let i = 0; i < 6; i++) {
       html += '<div class="skel-row"><div class="skel skel-avatar"></div><div><div class="skel skel-line w40"></div><div class="skel skel-line w90"></div><div class="skel skel-line w70"></div></div></div>';
@@ -322,45 +533,147 @@
     listEl.innerHTML = html;
   }
 
+  function captureAnchor(listEl) {
+    if (!listEl) return null;
+    const top = listEl.getBoundingClientRect().top;
+    const rows = listEl.querySelectorAll('.msg-row');
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i].getBoundingClientRect();
+      if (r.bottom > top + 1) return { id: rows[i].dataset.id, top: r.top - top };
+    }
+    return null;
+  }
+
+  function restoreAnchor(listEl, anchor) {
+    if (!listEl || !anchor) return;
+    const row = listEl.querySelector('.msg-row[data-id="' + anchor.id + '"]');
+    if (!row) return;
+    const top = listEl.getBoundingClientRect().top;
+    const delta = (row.getBoundingClientRect().top - top) - anchor.top;
+    if (Math.abs(delta) > 1) listEl.scrollTop += delta;
+  }
+
+  function renderListKeepScroll() {
+    const listEl = $id('message-list');
+    const anchor = captureAnchor(listEl);
+    renderList();
+    restoreAnchor(listEl, anchor);
+  }
+
+  function listParams(offset, limit) {
+    const params = new URLSearchParams();
+    params.set('view', S.view);
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
+    if (S.category) params.set('category', S.category);
+    if (S.accountId != null) params.set('account_id', String(S.accountId));
+    if (S.q) params.set('q', S.q);
+    if (threadsEnabled()) params.set('threads', '1');
+    return params;
+  }
+
+  function pruneSelection() {
+    if (S.scopeAll) return;
+    const ids = new Set();
+    S.items.forEach((it) => {
+      if (isThreadItem(it)) summaryIds(it).forEach((id) => ids.add(id));
+      else ids.add(Number(it.id));
+    });
+    Object.keys(S.threadChildren).forEach((k) => {
+      const arr = S.threadChildren[k];
+      if (Array.isArray(arr)) arr.forEach((c) => ids.add(Number(c.id)));
+    });
+    S.selectedIds.forEach((id) => { if (!ids.has(id)) S.selectedIds.delete(id); });
+    S.excludedIds.forEach((id) => { if (!ids.has(id)) S.excludedIds.delete(id); });
+  }
+
   async function loadMessages(opts) {
     opts = opts || {};
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
       S.items = [];
       S.total = 0;
+      S.messageTotal = 0;
+      S.threaded = false;
       S.categoryCounts = {};
-      S.selectedIds.clear();
+      S.listLoading = false;
+      S.appending = false;
+      resetSelection();
       renderListHeader();
       renderList();
       return;
     }
-    const seq = ++S.listSeq;
     if (opts.append) {
-      if (S.appending) return;
+      if (S.appending || S.listLoading) return;
+      const seq = S.listSeq;
+      const appendSeq = ++S.appendSeq;
       S.appending = true;
-    } else if (!opts.silent) {
+      const params = listParams(S.items.length, S.limit);
+      try {
+        const res = await api('/api/messages?' + params.toString());
+        if (seq !== S.listSeq) return;
+        const existing = new Set(S.items.map((i) => Number(i.id)));
+        const fresh = (res.items || []).filter((i) => !existing.has(Number(i.id)));
+        S.items = S.items.concat(fresh);
+        S.total = res.total;
+        S.messageTotal = res.message_total != null ? res.message_total : res.total;
+        S.threaded = !!res.threaded;
+        S.categoryCounts = res.category_counts || {};
+        S.appending = false;
+        pruneSelection();
+        renderListHeader();
+        renderListKeepScroll();
+        if (S.detail) updateReaderToolbar();
+      } catch (e) {
+        if (S.appendSeq === appendSeq) S.appending = false;
+        if (seq !== S.listSeq) return;
+        if (e.status === 401 || e.canceled) return;
+        toast(e.message || '加载更多失败', 'error', 3500);
+      }
+      return;
+    }
+
+    const seq = ++S.listSeq;
+    if (S.listAbort) { try { S.listAbort.abort(); } catch (e) { /* ignore */ } }
+    const ctrl = new AbortController();
+    S.listAbort = ctrl;
+    S.appending = false;
+    const keepCount = !!opts.keepCount;
+    const target = keepCount ? Math.min(300, Math.max(S.limit, S.items.length)) : S.limit;
+    if (!opts.silent && !keepCount) {
       S.listLoading = true;
       renderListSkeleton();
     }
-    const params = new URLSearchParams();
-    params.set('view', S.view);
-    params.set('limit', String(S.limit));
-    params.set('offset', String(opts.append ? S.items.length : 0));
-    if (S.category) params.set('category', S.category);
-    if (S.accountId != null) params.set('account_id', String(S.accountId));
-    if (S.q) params.set('q', S.q);
+    const listEl = $id('message-list');
+    const anchor = (opts.preserveScroll || keepCount) && listEl ? captureAnchor(listEl) : null;
     try {
-      const res = await api('/api/messages?' + params.toString());
+      let items = [];
+      let res = null;
+      let offset = 0;
+      while (offset < target) {
+        const chunk = Math.min(100, target - offset);
+        const params = listParams(offset, chunk);
+        res = await api('/api/messages?' + params.toString(), { signal: ctrl.signal });
+        if (seq !== S.listSeq) return;
+        const batch = res.items || [];
+        items = items.concat(batch);
+        offset += batch.length;
+        if (batch.length < chunk || offset >= (res.total || 0)) break;
+      }
       if (seq !== S.listSeq) return;
-      S.items = opts.append ? S.items.concat(res.items) : res.items;
-      S.total = res.total;
-      S.categoryCounts = res.category_counts || {};
+      S.items = items;
+      S.total = res ? res.total : 0;
+      S.messageTotal = res && res.message_total != null ? res.message_total : S.total;
+      S.threaded = !!(res && res.threaded);
+      S.categoryCounts = (res && res.category_counts) || {};
       S.listLoading = false;
-      S.appending = false;
-      // 清理已不存在的选中项
-      const ids = new Set(S.items.map((i) => i.id));
-      S.selectedIds.forEach((id) => { if (!ids.has(id)) S.selectedIds.delete(id); });
-      if (S.selectedId && !ids.has(S.selectedId) && !opts.keepDetail) {
+      pruneSelection();
+      const keys = new Set(S.items.map((i) => i.thread_key).filter(Boolean));
+      Array.from(S.expandedThreads).forEach((k) => { if (!keys.has(k)) S.expandedThreads.delete(k); });
+      Object.keys(S.threadChildren).forEach((k) => {
+        if (!keys.has(k)) { delete S.threadChildren[k]; delete S.threadErrors[k]; }
+      });
+      if (S.selectedId && !findRow(S.selectedId) && !opts.keepDetail) {
         S.selectedId = null;
         S.detail = null;
         S.showImages = false;
@@ -368,16 +681,15 @@
         renderReader();
       }
       renderListHeader();
-      const listEl = $id('message-list');
-      const prev = listEl ? listEl.scrollTop : 0;
       renderList();
-      if (listEl) listEl.scrollTop = opts.preserveScroll || opts.append ? prev : 0;
+      if (anchor) restoreAnchor(listEl, anchor);
+      else if (listEl && !opts.preserveScroll) listEl.scrollTop = 0;
       if (S.detail) updateReaderToolbar();
     } catch (e) {
       if (seq !== S.listSeq) return;
       S.listLoading = false;
-      S.appending = false;
-      if (e.status === 401) return;
+      if (e.canceled || e.status === 401) return;
+      if (opts.silent || keepCount) return;
       renderListError(e.message || '加载失败');
     }
   }
@@ -385,20 +697,19 @@
 
   async function loadMore() {
     if (S.appending || S.listLoading || S.items.length >= S.total) return;
-    await loadMessages({ append: true, silent: true });
+    await loadMessages({ append: true });
   }
   XM.loadMore = loadMore;
 
-  function renderListKeepScroll() {
-    const listEl = $id('message-list');
-    const prev = listEl ? listEl.scrollTop : 0;
-    renderList();
-    if (listEl) listEl.scrollTop = prev;
+  function refreshLoaded() {
+    return loadMessages({ silent: true, preserveScroll: true, keepDetail: true, keepCount: true });
   }
+  XM.refreshLoaded = refreshLoaded;
 
   function renderListError(msg) {
     const listEl = $id('message-list');
     if (!listEl) return;
+    listEl.removeAttribute('role');
     listEl.innerHTML = '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
       '<h3>邮件加载失败</h3><p>' + esc(msg || '请稍后重试') + '</p>' +
       '<div class="empty-actions"><button type="button" class="btn btn-secondary" data-list-action="retry-load">' + I('refresh') + '重试</button></div></div>';
@@ -446,22 +757,40 @@
       '</div></div>';
   }
 
-  function rowHtml(item) {
+  function rowSelection(item, child) {
+    if (child) return { checked: isSelected(item.id), indeterminate: false };
+    if (isThreadItem(item)) {
+      const ids = summaryIds(item);
+      let n = 0;
+      ids.forEach((id) => { if (isSelected(id)) n++; });
+      return { checked: n > 0 && n === ids.length, indeterminate: n > 0 && n < ids.length };
+    }
+    return { checked: isSelected(item.id), indeterminate: false };
+  }
+
+  function rowHtml(item, child) {
     const acc = accountById(item.account_id);
-    const active = item.id === S.selectedId;
-    const checked = S.selectedIds.has(item.id);
-    const unread = !item.seen;
+    const active = Number(item.id) === Number(S.selectedId);
+    const unread = child ? !item.seen : itemUnread(item);
+    const flagged = child ? !!item.flagged : itemFlagged(item);
+    const thread = !child && isThreadItem(item) && (Number(item.thread_count) || 0) > 1;
+    const sel = rowSelection(item, !!child);
     const cat = CAT_MAP[item.category] || { label: item.category || '邮件', color: '#7e8277' };
     const sender = item.sender_name || item.sender_email || '未知发件人';
     const av = avatarStyle(sender + item.sender_email);
-    let html = '<article class="msg-row' + (active ? ' active' : '') + (unread ? ' unread' : '') + (checked ? ' checked' : '') + '" data-id="' + item.id + '" tabindex="0" role="button" aria-label="' + esc(sender + '：' + (item.subject || '无主题')) + '">';
-    html += '<input type="checkbox" class="row-check" data-id="' + item.id + '"' + (checked ? ' checked' : '') + ' aria-label="选择邮件">';
-    html += '<span class="avatar" style="' + av + '" aria-hidden="true">' + esc(initialOf(item.sender_name, item.sender_email)) + '</span>';
+    const expanded = thread && item.thread_key && S.expandedThreads.has(item.thread_key);
+    const label = sender + '：' + (item.subject || '无主题') + (thread ? '（会话 ' + item.thread_count + ' 封）' : '');
+    let html = '<article class="msg-row' + (child ? ' msg-child' : '') + (thread ? ' thread-summary' : '') + (active ? ' active' : '') + (unread ? ' unread' : '') + (sel.checked ? ' checked' : '') + (sel.indeterminate ? ' partial' : '') + '" data-id="' + item.id + '"' + (active ? ' aria-current="true"' : '') + ' tabindex="0" role="listitem" aria-label="' + esc(label) + '">';
+    html += '<input type="checkbox" class="row-check" data-id="' + item.id + '"' + (sel.checked ? ' checked' : '') + (sel.indeterminate ? ' data-indeterminate="1" aria-checked="mixed"' : '') + ' aria-label="' + (thread ? '选择该会话' : '选择邮件') + '">';
+    if (!child) html += '<span class="avatar" style="' + av + '" aria-hidden="true">' + esc(initialOf(item.sender_name, item.sender_email)) + '</span>';
     html += '<div class="msg-main">';
     html += '<div class="msg-top">' + (unread ? '<span class="unread-dot"></span>' : '') +
       '<span class="msg-sender">' + esc(sender) + '</span>' +
+      (thread ? '<span class="thread-count" title="会话内 ' + item.thread_count + ' 封邮件">' + item.thread_count + '</span>' : '') +
       (acc ? '<span class="msg-acct" title="' + esc(acc.email) + '"><i style="background:' + esc(acc.color) + '"></i>' + esc(shortAccount(acc)) + '</span>' : '') +
-      '<span class="msg-time">' + esc(fmtTime(item.date_ts)) + '</span></div>';
+      '<span class="msg-time">' + esc(fmtTime(item.date_ts)) + '</span>' +
+      (thread ? '<button type="button" class="thread-toggle" data-thread-toggle="' + esc(item.thread_key) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '" aria-label="' + (expanded ? '收起会话' : '展开会话') + '" title="' + (expanded ? '收起会话' : '展开会话') + '">' + I(expanded ? 'chevron-up' : 'chevron-down', 'ic-sm') + '</button>' : '') +
+      '</div>';
     html += '<div class="msg-subject"><span class="subj-text">' + esc(item.subject || '（无主题）') + '</span>' +
       (item.code_value ? '<button type="button" class="code-pill" data-copy-code="' + esc(item.code_value) + '" title="点击复制验证码">' + esc(item.code_value) + '</button>' : '') +
       '</div>';
@@ -469,8 +798,23 @@
     html += '<div class="msg-foot"><span class="cat-badge cat-' + esc(item.category) + '"><span class="dot"></span>' + esc(cat.label) + '</span>' +
       '<span class="spacer"></span>' +
       (item.has_attachments ? '<span class="foot-ic" title="含附件">' + I('paperclip', 'ic-sm') + '</span>' : '') +
-      '<button type="button" class="star-btn' + (item.flagged ? ' on' : '') + '" data-row-star="' + item.id + '" aria-label="' + (item.flagged ? '取消星标' : '加星标') + '" title="' + (item.flagged ? '取消星标' : '加星标') + '">' + I(item.flagged ? 'star-filled' : 'star', 'ic-sm') + '</button>' +
+      '<button type="button" class="star-btn' + (flagged ? ' on' : '') + '" data-row-star="' + item.id + '" aria-label="' + (flagged ? '取消星标' : '加星标') + '" title="' + (flagged ? '取消星标' : '加星标') + '">' + I(flagged ? 'star-filled' : 'star', 'ic-sm') + '</button>' +
       '</div></div></article>';
+    return html;
+  }
+
+  function threadChildrenHtml(item) {
+    const key = item.thread_key;
+    if (S.threadLoading[key] || S.threadChildren[key] === undefined) {
+      return '<div class="thread-loading" role="status">' + I('loader', 'ic-sm spin') + '<span>正在加载会话…</span></div>';
+    }
+    if (S.threadChildren[key] === null) {
+      return '<div class="thread-error">' + I('alert-circle', 'ic-sm') + '<span>' + esc(S.threadErrors[key] || '会话加载失败') + '</span><button type="button" class="btn-link" data-thread-retry="' + esc(key) + '">重试</button></div>';
+    }
+    const kids = (S.threadChildren[key] || []).filter((c) => Number(c.id) !== Number(item.id));
+    if (!kids.length) return '';
+    let html = '';
+    kids.forEach((c) => { html += rowHtml(c, true); });
     return html;
   }
 
@@ -479,21 +823,33 @@
     if (!listEl) return;
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
+      listEl.removeAttribute('role');
       listEl.innerHTML = onboardingHtml();
       return;
     }
     if (S.items.length === 0) {
+      listEl.removeAttribute('role');
       listEl.innerHTML = listEmptyHtml();
       return;
     }
+    listEl.setAttribute('role', 'list');
     let html = '';
-    S.items.forEach((item) => { html += rowHtml(item); });
+    S.items.forEach((item) => {
+      html += rowHtml(item, false);
+      if (isThreadItem(item) && (Number(item.thread_count) || 0) > 1 && item.thread_key && S.expandedThreads.has(item.thread_key)) {
+        html += threadChildrenHtml(item);
+      }
+    });
+    const grouped = S.threaded && S.messageTotal > S.total;
     if (S.items.length < S.total) {
-      html += '<div class="load-more"><button type="button" class="btn btn-secondary btn-sm" data-list-action="load-more">加载更多（还有 ' + (S.total - S.items.length) + ' 封）</button></div>';
+      const rest = S.total - S.items.length;
+      html += '<div class="load-more"><button type="button" class="btn btn-secondary btn-sm" data-list-action="load-more">' +
+        (grouped ? ('加载更多（还有 ' + rest + ' 个会话）') : ('加载更多（还有 ' + rest + ' 封）')) + '</button></div>';
     } else {
-      html += '<div class="list-end">— 已显示全部 ' + S.total + ' 封 —</div>';
+      html += '<div class="list-end">— ' + (grouped ? ('已显示全部 ' + S.total + ' 个会话') : ('已显示全部 ' + S.total + ' 封')) + ' —</div>';
     }
     listEl.innerHTML = html;
+    listEl.querySelectorAll('.row-check[data-indeterminate="1"]').forEach((cb) => { cb.indeterminate = true; });
   }
 
   function handleListAction(action) {
@@ -508,7 +864,7 @@
 
   function clearSearch() {
     clearSearchSilent();
-    S.selectedIds.clear();
+    resetSelection();
     loadMessages();
   }
   XM.clearSearch = clearSearch;
@@ -517,15 +873,18 @@
     S.accountId = null;
     S.category = '';
     clearSearchSilent();
-    S.selectedIds.clear();
+    resetSelection();
     loadMessages();
   }
+  XM.clearFilters = clearFilters;
 
   function doSearch(q) {
+    clearTimeout(S.searchTimer);
+    S.searchTimer = null;
     const next = String(q || '').trim();
     if (next === S.q) return;
     S.q = next;
-    S.selectedIds.clear();
+    resetSelection();
     loadMessages();
   }
 
@@ -555,6 +914,339 @@
   }
   XM.manualSync = manualSync;
 
+  /* ---------- 会话展开 / 导航 ---------- */
+  function findRow(id) {
+    id = Number(id);
+    for (const it of S.items) if (Number(it.id) === id) return { item: it, child: false };
+    const keys = Object.keys(S.threadChildren);
+    for (const key of keys) {
+      const arr = S.threadChildren[key];
+      if (!Array.isArray(arr)) continue;
+      for (const c of arr) if (Number(c.id) === id) return { item: c, child: true, threadKey: key };
+    }
+    return null;
+  }
+
+  function threadOfChild(id) {
+    id = Number(id);
+    for (const it of S.items) {
+      if (!isThreadItem(it) || !it.thread_key) continue;
+      const arr = S.threadChildren[it.thread_key];
+      if (Array.isArray(arr) && arr.some((c) => Number(c.id) === id)) return it;
+    }
+    return null;
+  }
+
+  async function loadThreadChildren(key) {
+    if (!key || S.threadLoading[key]) return;
+    S.threadLoading[key] = true;
+    delete S.threadErrors[key];
+    try {
+      const res = await api('/api/messages?thread=' + encodeURIComponent(key) + '&limit=100');
+      S.threadChildren[key] = res.items || [];
+    } catch (e) {
+      S.threadChildren[key] = null;
+      if (e.status !== 401 && !e.canceled) S.threadErrors[key] = e.message || '会话加载失败';
+    } finally {
+      delete S.threadLoading[key];
+    }
+    renderListKeepScroll();
+    if (S.detail) updateReaderToolbar();
+  }
+
+  async function toggleThread(key, forceExpand) {
+    if (!key) return;
+    const wantOpen = forceExpand != null ? !!forceExpand : !S.expandedThreads.has(key);
+    if (wantOpen) {
+      S.expandedThreads.add(key);
+      if (!S.threadChildren[key]) {
+        renderListKeepScroll();
+        if (S.detail) updateReaderToolbar();
+        await loadThreadChildren(key);
+        return;
+      }
+    } else {
+      S.expandedThreads.delete(key);
+    }
+    renderListKeepScroll();
+    if (S.detail) updateReaderToolbar();
+  }
+
+  function navSequence() {
+    const seq = [];
+    S.items.forEach((it) => {
+      if (isThreadItem(it) && (Number(it.thread_count) || 0) > 1 && it.thread_key) {
+        seq.push(Number(it.id));
+        if (S.expandedThreads.has(it.thread_key)) {
+          const kids = S.threadChildren[it.thread_key];
+          if (Array.isArray(kids)) kids.forEach((c) => { if (Number(c.id) !== Number(it.id)) seq.push(Number(c.id)); });
+        }
+      } else {
+        seq.push(Number(it.id));
+      }
+    });
+    return seq;
+  }
+  XM.navSequence = navSequence;
+
+  function stepAvailability() {
+    const seq = navSequence();
+    const idx = seq.indexOf(Number(S.selectedId));
+    if (idx === -1) return { prev: seq.length > 0, next: seq.length > 0 };
+    return { prev: idx > 0, next: idx < seq.length - 1 };
+  }
+
+  function scrollRowIntoView(id) {
+    const listEl = $id('message-list');
+    if (!listEl) return;
+    const row = listEl.querySelector('.msg-row[data-id="' + Number(id) + '"]');
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  }
+
+  function stepMessage(delta) {
+    const seq = navSequence();
+    if (!seq.length) return false;
+    const cur = seq.indexOf(Number(S.selectedId));
+    let next;
+    if (cur === -1) next = delta > 0 ? 0 : seq.length - 1;
+    else next = cur + delta;
+    if (next < 0 || next >= seq.length) return false;
+    const id = seq[next];
+    if (id !== Number(S.selectedId)) selectMessage(id);
+    scrollRowIntoView(id);
+    return true;
+  }
+  XM.stepMessage = stepMessage;
+
+  async function openMessageById(id) {
+    id = Number(id);
+    if (!findRow(id)) {
+      for (const it of S.items) {
+        if (isThreadItem(it) && it.thread_key && summaryIds(it).includes(id)) {
+          await toggleThread(it.thread_key, true);
+          break;
+        }
+      }
+    }
+    if (!findRow(id)) {
+      // 不在当前列表：直接加载详情
+      if (window.innerWidth <= 760) document.body.classList.add('reading');
+      S.selectedId = id;
+      S.showImages = false;
+      S.readerError = '';
+      setActiveRow(id);
+      loadDetail(id);
+      return;
+    }
+    selectMessage(id);
+    scrollRowIntoView(id);
+  }
+  XM.openMessageById = openMessageById;
+
+  function applyThreadsPref(on) {
+    setThreadsEnabled(!!on);
+    resetSelection();
+    S.expandedThreads.clear();
+    S.threadChildren = {};
+    S.threadErrors = {};
+    S.threadLoading = {};
+    loadMessages();
+  }
+  XM.applyThreadsPref = applyThreadsPref;
+  XM.threadsEnabled = threadsEnabled;
+
+  function toggleThreadsPref() {
+    const next = !threadsEnabled();
+    applyThreadsPref(next);
+    toast(next ? '已开启会话聚合' : '已切换为单封显示', 'info', 1800);
+    if (XM.announce) XM.announce(next ? '已开启会话聚合' : '已切换为单封显示');
+  }
+
+  /* ---------- 行级更新（不重建列表） ---------- */
+  function updateRowEl(rowEl, item, child) {
+    if (!rowEl || !item) return;
+    const unread = child ? !item.seen : itemUnread(item);
+    const flagged = child ? !!item.flagged : itemFlagged(item);
+    const sel = rowSelection(item, !!child);
+    const active = Number(item.id) === Number(S.selectedId);
+    rowEl.classList.toggle('unread', unread);
+    rowEl.classList.toggle('active', active);
+    rowEl.classList.toggle('checked', sel.checked);
+    rowEl.classList.toggle('partial', sel.indeterminate);
+    if (active) rowEl.setAttribute('aria-current', 'true'); else rowEl.removeAttribute('aria-current');
+    const cb = rowEl.querySelector('.row-check');
+    if (cb) {
+      cb.checked = sel.checked;
+      cb.indeterminate = sel.indeterminate;
+      if (sel.indeterminate) cb.setAttribute('aria-checked', 'mixed'); else cb.removeAttribute('aria-checked');
+    }
+    const star = rowEl.querySelector('.star-btn');
+    if (star) {
+      star.classList.toggle('on', flagged);
+      star.setAttribute('aria-label', flagged ? '取消星标' : '加星标');
+      star.title = flagged ? '取消星标' : '加星标';
+      star.innerHTML = I(flagged ? 'star-filled' : 'star', 'ic-sm');
+    }
+    const top = rowEl.querySelector('.msg-top');
+    if (top) {
+      const dot = top.querySelector('.unread-dot');
+      if (unread && !dot) {
+        const s = document.createElement('span');
+        s.className = 'unread-dot';
+        top.insertBefore(s, top.firstChild);
+      } else if (!unread && dot) {
+        dot.remove();
+      }
+    }
+    const toggle = rowEl.querySelector('[data-thread-toggle]');
+    if (toggle && item.thread_key) {
+      const expanded = S.expandedThreads.has(item.thread_key);
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      toggle.setAttribute('aria-label', expanded ? '收起会话' : '展开会话');
+      toggle.title = expanded ? '收起会话' : '展开会话';
+      toggle.innerHTML = I(expanded ? 'chevron-up' : 'chevron-down', 'ic-sm');
+    }
+  }
+
+  function patchRowDom(id, child) {
+    const listEl = $id('message-list');
+    if (!listEl) return;
+    const row = listEl.querySelector('.msg-row[data-id="' + Number(id) + '"]');
+    if (!row) return;
+    const loc = findRow(id);
+    if (!loc) return;
+    updateRowEl(row, loc.item, !!child);
+  }
+
+  function setActiveRow(newId) {
+    const listEl = $id('message-list');
+    if (!listEl) return;
+    const prev = listEl.querySelector('.msg-row.active');
+    if (prev && Number(prev.dataset.id) !== Number(newId)) {
+      prev.classList.remove('active');
+      prev.removeAttribute('aria-current');
+    }
+    if (newId != null) {
+      const row = listEl.querySelector('.msg-row[data-id="' + Number(newId) + '"]');
+      if (row) { row.classList.add('active'); row.setAttribute('aria-current', 'true'); }
+    }
+  }
+
+  function applyOptimistic(ids, action) {
+    const eff = { unread: 0, starred: 0, changed: 0, acc: {} };
+    const counts = S.overview.counts || (S.overview.counts = {});
+    const touched = new Set();
+    ids.forEach((raw) => {
+      const id = Number(raw);
+      const loc = findRow(id);
+      if (!loc) return;
+      const item = loc.item;
+      const thread = loc.child ? threadOfChild(id) : (isThreadItem(item) ? item : null);
+      let changed = false;
+      if (action === 'read' || action === 'unread') {
+        const next = action === 'read';
+        if (!!item.seen !== next) {
+          item.seen = next;
+          changed = true;
+          const d = next ? -1 : 1;
+          eff.unread += d;
+          eff.acc[item.account_id] = (eff.acc[item.account_id] || 0) + d;
+          if (thread) {
+            thread.thread_unread = Math.max(0, Math.min(Number(thread.thread_count) || 0, (Number(thread.thread_unread) || 0) + d));
+          }
+        }
+      } else if (action === 'star' || action === 'unstar') {
+        const next = action === 'star';
+        if (!!item.flagged !== next) {
+          item.flagged = next;
+          changed = true;
+          eff.starred += next ? 1 : -1;
+          if (thread) {
+            if (next) {
+              thread.thread_flagged = true;
+            } else {
+              const kids = Array.isArray(S.threadChildren[thread.thread_key]) ? S.threadChildren[thread.thread_key] : [];
+              const any = (Number(thread.id) !== id && !!thread.flagged) || kids.some((k) => Number(k.id) !== id && !!k.flagged);
+              thread.thread_flagged = any;
+            }
+          }
+        }
+      } else if (action === 'delete') {
+        changed = true;
+      }
+      if (changed) {
+        eff.changed++;
+        if (loc.child) {
+          touched.add(id);
+          if (thread) touched.add(Number(thread.id));
+        } else {
+          touched.add(Number(item.id));
+        }
+      }
+    });
+    if (eff.unread) counts.unread = Math.max(0, (counts.unread || 0) + eff.unread);
+    if (eff.starred) counts.starred = Math.max(0, (counts.starred || 0) + eff.starred);
+    Object.keys(eff.acc).forEach((aid) => {
+      const a = accountById(Number(aid));
+      if (a) a.unread = Math.max(0, (a.unread || 0) + eff.acc[aid]);
+    });
+    if (S.detail && ids.some((x) => Number(x) === Number(S.detail.id))) {
+      if (action === 'read') S.detail.seen = true;
+      else if (action === 'unread') S.detail.seen = false;
+      else if (action === 'star') S.detail.flagged = true;
+      else if (action === 'unstar') S.detail.flagged = false;
+    }
+    touched.forEach((id) => {
+      const loc = findRow(id);
+      if (loc) patchRowDom(id, loc.child);
+    });
+    return eff;
+  }
+
+  function removeLocalRows(ids) {
+    const set = new Set(ids.map(Number));
+    const listEl = $id('message-list');
+    const anchor = listEl ? captureAnchor(listEl) : null;
+    const hadFocus = !!(listEl && document.activeElement && listEl.contains(document.activeElement));
+    const removedCats = {};
+    let removed = 0;
+    const keep = [];
+    S.items.forEach((it) => {
+      if (set.has(Number(it.id))) {
+        removed++;
+        removedCats[it.category] = (removedCats[it.category] || 0) + 1;
+        return;
+      }
+      keep.push(it);
+    });
+    Object.keys(S.threadChildren).forEach((k) => {
+      const arr = S.threadChildren[k];
+      if (!Array.isArray(arr)) return;
+      if (arr.some((c) => set.has(Number(c.id)))) S.threadChildren[k] = arr.filter((c) => !set.has(Number(c.id)));
+    });
+    if (removed > 0) {
+      S.items = keep;
+      S.total = Math.max(0, S.total - removed);
+      if (!S.threaded) S.messageTotal = Math.max(0, (S.messageTotal || 0) - removed);
+      Object.keys(removedCats).forEach((cat) => {
+        if (S.categoryCounts && S.categoryCounts[cat] != null) S.categoryCounts[cat] = Math.max(0, S.categoryCounts[cat] - removedCats[cat]);
+      });
+    }
+    ids.forEach((raw) => {
+      const id = Number(raw);
+      S.selectedIds.delete(id);
+      S.excludedIds.delete(id);
+    });
+    renderListHeader();
+    renderList();
+    if (anchor) restoreAnchor(listEl, anchor);
+    if (hadFocus && listEl) {
+      const row = listEl.querySelector('.msg-row') || listEl;
+      try { row.focus(); } catch (e) { /* ignore */ }
+    }
+    if (S.detail) updateReaderToolbar();
+  }
+
   /* ---------- 阅读窗 ---------- */
   function renderReaderEmpty() {
     const accounts = S.overview.accounts || [];
@@ -574,6 +1266,7 @@
       '<span class="shortcut-hint"><kbd class="key">R</kbd> 回复</span>' +
       '<span class="shortcut-hint"><kbd class="key">C</kbd> 写邮件</span>' +
       '<span class="shortcut-hint"><kbd class="key">/</kbd> 搜索</span>' +
+      '<span class="shortcut-hint"><kbd class="key">?</kbd> 全部快捷键</span>' +
       '</div></div>';
   }
 
@@ -616,6 +1309,7 @@
     const av = avatarStyle(sender + d.sender_email);
     const cat = CAT_MAP[d.category] || { label: d.category_label || '邮件', color: '#7e8277' };
     const attachments = (d.attachments || []).filter((a) => !a.inline);
+    const avPrev = stepAvailability();
 
     let html = '<div class="reader-view">';
     html += '<div class="reader-toolbar">' +
@@ -625,6 +1319,9 @@
       (acc ? '<span class="acct-chip" title="' + esc(acc.email) + '"><i style="background:' + esc(acc.color) + '"></i>' + esc(acc.display_name || acc.email) + '</span>' : '') +
       '</div>' +
       '<div class="tb-right">' +
+      '<button type="button" class="icon-btn" data-reader-action="prev-msg" aria-label="上一封" title="上一封 (K)"' + (avPrev.prev ? '' : ' disabled') + '>' + I('chevron-up') + '</button>' +
+      '<button type="button" class="icon-btn" data-reader-action="next-msg" aria-label="下一封" title="下一封 (J)"' + (avPrev.next ? '' : ' disabled') + '>' + I('chevron-down') + '</button>' +
+      '<span class="tb-sep"></span>' +
       '<button type="button" class="tb-btn primary" data-reader-action="reply" title="回复 (R)">' + I('reply') + '<span>回复</span></button>' +
       '<button type="button" class="icon-btn" data-reader-action="reply-all" aria-label="回复全部" title="回复全部">' + I('reply-all') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="forward" aria-label="转发" title="转发 (F)">' + I('forward') + '</button>' +
@@ -694,6 +1391,11 @@
       readBtn.title = d.seen ? '标为未读' : '标为已读';
       readBtn.innerHTML = I(d.seen ? 'mail-open' : 'mail');
     }
+    const av = stepAvailability();
+    const prevBtn = pane.querySelector('[data-reader-action="prev-msg"]');
+    if (prevBtn) prevBtn.disabled = !av.prev;
+    const nextBtn = pane.querySelector('[data-reader-action="next-msg"]');
+    if (nextBtn) nextBtn.disabled = !av.next;
   }
 
   function closeReader() {
@@ -702,28 +1404,31 @@
     S.showImages = false;
     S.readerLoading = false;
     S.readerError = '';
+    S.detailSeq++;
     document.body.classList.remove('reading');
-    renderListKeepScroll();
+    setActiveRow(null);
     renderReader();
   }
   XM.closeReader = closeReader;
 
   async function loadDetail(id) {
+    const seq = ++S.detailSeq;
     S.readerLoading = true;
     S.readerError = '';
     S.detail = null;
     renderReader();
     try {
-      const detail = await api('/api/messages/' + id);
-      if (S.selectedId !== id) return;
+      const theme = XM.effectiveTheme();
+      const detail = await api('/api/messages/' + id + '?images=0&theme=' + encodeURIComponent(theme));
+      if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
       S.detail = detail;
       S.readerLoading = false;
       renderReader();
       markReadOnOpen(id);
     } catch (e) {
-      if (S.selectedId !== id) return;
+      if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
       S.readerLoading = false;
-      if (e.status === 401) return;
+      if (e.status === 401 || e.canceled) return;
       S.readerError = e.message || '加载失败';
       renderReader();
     }
@@ -731,7 +1436,7 @@
 
   function selectMessage(id) {
     id = Number(id);
-    if (S.selectedId === id && (S.readerLoading || (S.detail && S.detail.id === id))) {
+    if (Number(S.selectedId) === id && (S.readerLoading || (S.detail && Number(S.detail.id) === id))) {
       if (window.innerWidth <= 760) document.body.classList.add('reading');
       return;
     }
@@ -740,24 +1445,21 @@
     S.readerError = '';
     document.body.classList.add('reading');
     closeSidebar();
-    renderListKeepScroll();
+    setActiveRow(id);
     loadDetail(id);
   }
   XM.selectMessage = selectMessage;
 
   async function markReadOnOpen(id) {
-    const item = S.items.find((i) => i.id === id);
-    if (!item || item.seen) return;
-    item.seen = true;
-    if (S.detail && S.detail.id === id) S.detail.seen = true;
-    const counts = S.overview.counts || {};
-    counts.unread = Math.max(0, (counts.unread || 0) - 1);
-    const acc = accountById(item.account_id);
-    if (acc) acc.unread = Math.max(0, (acc.unread || 0) - 1);
+    id = Number(id);
+    const loc = findRow(id);
+    if (!loc || loc.item.seen) return;
+    const eff = applyOptimistic([id], 'read');
+    if (!eff.changed) return;
     renderSidebar();
     renderListHeader();
-    renderListKeepScroll();
     updateReaderToolbar();
+    if (!S.threaded && S.view === 'unread') removeLocalRows([id]);
     try {
       await api('/api/messages/action', { method: 'POST', body: { ids: [id], action: 'read' } });
     } catch (e) {
@@ -765,40 +1467,49 @@
       await refreshAfterMutation();
       return;
     }
+    if (S.threaded) await refreshLoaded();
     await refreshOverviewOnly();
-    if (S.view === 'unread') await loadMessages({ silent: true, preserveScroll: true, keepDetail: true });
   }
 
   async function refreshAfterMutation() {
     await refreshOverviewOnly();
-    await loadMessages({ silent: true, preserveScroll: true, keepDetail: true });
+    await refreshLoaded();
     if (S.detail) updateReaderToolbar();
   }
   XM.refreshAfterMutation = refreshAfterMutation;
 
   async function toggleFlag(id, kind) {
-    const item = S.items.find((i) => i.id === id);
-    const dMatch = S.detail && S.detail.id === id;
-    if (!item && !dMatch) return;
-    const cur = kind === 'star'
-      ? (dMatch ? !!S.detail.flagged : !!item.flagged)
-      : (dMatch ? !!S.detail.seen : !!item.seen);
-    const action = kind === 'star' ? (cur ? 'unstar' : 'star') : (cur ? 'unread' : 'read');
-    const next = !cur;
-    if (item) item[kind === 'star' ? 'flagged' : 'seen'] = next;
-    if (dMatch) S.detail[kind === 'star' ? 'flagged' : 'seen'] = next;
-    const counts = S.overview.counts || {};
-    if (kind === 'star') {
-      counts.starred = Math.max(0, (counts.starred || 0) + (next ? 1 : -1));
+    id = Number(id);
+    const loc = findRow(id);
+    const dMatch = !!(S.detail && Number(S.detail.id) === id);
+    if (!loc && !dMatch) return;
+    let action;
+    if (loc) {
+      action = kind === 'star'
+        ? (loc.item.flagged ? 'unstar' : 'star')
+        : (loc.item.seen ? 'unread' : 'read');
     } else {
-      counts.unread = Math.max(0, (counts.unread || 0) + (next ? -1 : 1));
-      const acc = accountById(item ? item.account_id : S.detail.account_id);
-      if (acc) acc.unread = Math.max(0, (acc.unread || 0) + (next ? -1 : 1));
+      action = kind === 'star'
+        ? (S.detail.flagged ? 'unstar' : 'star')
+        : (S.detail.seen ? 'unread' : 'read');
     }
-    renderSidebar();
-    renderListHeader();
-    renderListKeepScroll();
-    updateReaderToolbar();
+    const eff = applyOptimistic([id], action);
+    if (!eff.changed && dMatch && !loc) {
+      const counts = S.overview.counts || (S.overview.counts = {});
+      if (kind === 'star') {
+        counts.starred = Math.max(0, (counts.starred || 0) + (action === 'star' ? 1 : -1));
+      } else {
+        const d = action === 'read' ? -1 : 1;
+        counts.unread = Math.max(0, (counts.unread || 0) + d);
+        const acc = accountById(S.detail.account_id);
+        if (acc) acc.unread = Math.max(0, (acc.unread || 0) + d);
+      }
+    }
+    if (eff.changed || dMatch) {
+      renderSidebar();
+      renderListHeader();
+      updateReaderToolbar();
+    }
     try {
       await api('/api/messages/action', { method: 'POST', body: { ids: [id], action } });
     } catch (e) {
@@ -806,14 +1517,31 @@
       await refreshAfterMutation();
       return;
     }
+    if (S.threaded) {
+      await refreshLoaded();
+    } else {
+      let remove = false;
+      if (loc) {
+        if (action === 'read' && S.view === 'unread') remove = true;
+        else if (action === 'unstar' && S.view === 'starred') remove = true;
+      }
+      if (remove) removeLocalRows([id]);
+      else renderListHeader();
+    }
     await refreshOverviewOnly();
-    await loadMessages({ silent: true, preserveScroll: true, keepDetail: true });
   }
   XM.toggleFlag = toggleFlag;
 
   async function doAction(ids, action, opts) {
     opts = opts || {};
-    if (!ids || !ids.length) return false;
+    ids = (ids || []).map(Number).filter((n) => !Number.isNaN(n));
+    if (!ids.length) return false;
+    if (action !== 'delete') {
+      applyOptimistic(ids, action);
+      renderSidebar();
+      renderListHeader();
+      updateReaderToolbar();
+    }
     try {
       await api('/api/messages/action', { method: 'POST', body: { ids, action } });
     } catch (e) {
@@ -826,38 +1554,161 @@
       const msg = action === 'delete' ? ('已删除 ' + n + ' 封邮件') :
         action === 'read' ? ('已标为已读 ' + n + ' 封') :
         action === 'unread' ? ('已标为未读 ' + n + ' 封') :
-        action === 'star' ? ('已加星标 ' + n + ' 封') : '操作完成';
+        action === 'star' ? ('已加星标 ' + n + ' 封') :
+        action === 'unstar' ? ('已取消星标 ' + n + ' 封') : '操作完成';
       toast(msg, 'success', 2200);
     }
     if (action === 'delete') {
-      if (ids.includes(S.selectedId)) closeReader();
-      ids.forEach((id) => S.selectedIds.delete(Number(id)));
+      if (ids.includes(Number(S.selectedId))) closeReader();
+      ids.forEach((id) => { S.selectedIds.delete(id); S.excludedIds.delete(id); });
     }
-    await refreshAfterMutation();
+    if (S.threaded) {
+      await refreshLoaded();
+    } else {
+      let remove = false;
+      if (action === 'delete') remove = true;
+      else if (action === 'read' && S.view === 'unread') remove = true;
+      else if (action === 'unstar' && S.view === 'starred') remove = true;
+      if (remove) removeLocalRows(ids);
+      else renderListHeader();
+    }
+    await refreshOverviewOnly();
     return true;
   }
   XM.doAction = doAction;
 
+  async function runScopeAction(action) {
+    const initial = selectedCount();
+    S.bulkBusy = true;
+    S.bulkProgress = { done: 0, total: initial, action };
+    renderListHeader();
+    const scope = {
+      view: S.view,
+      category: S.category || '',
+      account_id: S.accountId != null ? S.accountId : null,
+      q: S.q || '',
+      exclude_ids: Array.from(S.excludedIds),
+    };
+    let updated = 0;
+    let complete = false;
+    try {
+      for (let round = 0; round < 100; round++) {
+        const res = await api('/api/messages/action', { method: 'POST', body: { action, scope }, timeout: 120000 });
+        const n = Number(res.updated) || 0;
+        updated += n;
+        if (S.bulkProgress) S.bulkProgress.done = updated;
+        renderListHeader();
+        const remaining = Number(res.remaining) || 0;
+        if (remaining <= 0) { complete = true; break; }
+        if (n <= 0) break;
+      }
+    } catch (e) {
+      if (e.status !== 401) toast(e.message || '批量操作中断', 'error', 5000);
+    }
+    S.bulkBusy = false;
+    S.bulkProgress = null;
+    clearSelection();
+    if (updated) {
+      const msg = action === 'delete' ? ('已删除 ' + updated + ' 封邮件') :
+        action === 'read' ? ('已标为已读 ' + updated + ' 封') :
+        action === 'unread' ? ('已标为未读 ' + updated + ' 封') :
+        action === 'star' ? ('已加星标 ' + updated + ' 封') : '操作完成';
+      toast(msg + (complete ? '' : '（未全部完成）'), complete ? 'success' : 'info', 2800);
+    } else if (!complete) {
+      toast('没有可处理的邮件', 'info', 2200);
+    }
+    await refreshAfterMutation();
+  }
+
+  async function runBulk(action) {
+    if (S.bulkBusy) return;
+    const count = selectedCount();
+    if (!count) return;
+    if (S.scopeAll) {
+      if (action === 'delete') {
+        const ok = await confirmDialog({
+          title: '删除全部 ' + count + ' 封邮件？',
+          message: '将按当前筛选范围分批移至垃圾箱（每次最多 200 封），此操作不可撤销。',
+          confirmText: '全部移至垃圾箱',
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      await runScopeAction(action);
+      return;
+    }
+    const ids = Array.from(S.selectedIds);
+    if (!ids.length) return;
+    if (action === 'delete') {
+      await confirmDelete(ids);
+      renderListHeader();
+      return;
+    }
+    const ok = await doAction(ids, action);
+    if (ok) clearSelection();
+  }
+
   async function confirmDelete(ids) {
+    ids = (ids || []).map(Number).filter((n) => !Number.isNaN(n));
     const n = ids.length;
+    if (!n) return false;
     const ok = await confirmDialog({
       title: n > 1 ? ('删除选中的 ' + n + ' 封邮件？') : '删除这封邮件？',
       message: '邮件会被移至邮箱的垃圾箱文件夹。演示账户的邮件只从本地移除。',
       confirmText: '移至垃圾箱',
       danger: true,
     });
-    if (!ok) return;
-    S.selectedIds = new Set(ids.map(Number));
-    await doAction(ids, 'delete');
-    S.selectedIds.clear();
-    renderListHeader();
+    if (!ok) return false;
+    return await doAction(ids, 'delete');
   }
+
+  async function showImages() {
+    const d = S.detail;
+    if (!d || S.showImages || !d.has_remote_images) return;
+    const id = Number(d.id);
+    try {
+      const detail = await api('/api/messages/' + id + '?images=1&theme=' + encodeURIComponent(XM.effectiveTheme()));
+      if (!S.detail || Number(S.detail.id) !== id) return;
+      S.detail = detail;
+      S.showImages = true;
+      const frame = document.querySelector('#reader-pane iframe.email-frame');
+      if (frame) frame.srcdoc = detail.html_images || detail.html || '';
+      const banner = document.querySelector('#reader-pane .img-banner');
+      if (banner) banner.remove();
+      updateReaderToolbar();
+    } catch (e) {
+      if (e.status !== 401) toast(e.message || '加载图片失败', 'error', 3500);
+    }
+  }
+
+  let themeRefetchSeq = 0;
+  async function onThemeChanged() {
+    renderSidebar();
+    if (S.detail && Number(S.selectedId) === Number(S.detail.id)) {
+      const id = Number(S.detail.id);
+      const images = S.showImages ? 1 : 0;
+      const seq = ++themeRefetchSeq;
+      try {
+        const detail = await api('/api/messages/' + id + '?images=' + images + '&theme=' + encodeURIComponent(XM.effectiveTheme()));
+        if (seq !== themeRefetchSeq || !S.detail || Number(S.detail.id) !== id) return;
+        S.detail = detail;
+        const frame = document.querySelector('#reader-pane iframe.email-frame');
+        if (frame) frame.srcdoc = (images && detail.html_images) ? detail.html_images : (detail.html || '');
+      } catch (e) { /* ignore */ }
+    }
+    if (S.settingsOpen && XM.onSettingsThemeChanged) {
+      try { XM.onSettingsThemeChanged(XM.effectiveTheme()); } catch (e) { /* ignore */ }
+    }
+  }
+  XM.onThemeChanged = onThemeChanged;
 
   function handleReaderAction(action, el) {
     const d = S.detail;
     if (action === 'open-wizard') { XM.openWizard(); return; }
     if (action === 'close-reader') { closeReader(); return; }
     if (action === 'retry-open') { if (S.selectedId != null) loadDetail(S.selectedId); return; }
+    if (action === 'prev-msg') { stepMessage(-1); return; }
+    if (action === 'next-msg') { stepMessage(1); return; }
     if (!d) return;
     if (action === 'reply') { XM.openCompose('reply', d); return; }
     if (action === 'reply-all') { XM.openCompose('reply_all', d); return; }
@@ -866,7 +1717,7 @@
     if (action === 'toggle-read') { toggleFlag(d.id, 'read'); return; }
     if (action === 'delete') { confirmDelete([d.id]); return; }
     if (action === 'copy-code') { copyText(d.code_value, '验证码已复制'); return; }
-    if (action === 'show-images') { S.showImages = true; renderReader(); return; }
+    if (action === 'show-images') { showImages(); return; }
     if (action === 'toggle-recipients') {
       const box = el.closest('.sender-info').querySelector('.recipients-detail');
       if (!box) return;
@@ -892,8 +1743,16 @@
     const menuBtn = $id('menu-btn');
     if (menuBtn) {
       menuBtn.innerHTML = I('menu');
+      menuBtn.setAttribute('aria-controls', 'sidebar');
+      menuBtn.setAttribute('aria-expanded', 'false');
       menuBtn.addEventListener('click', openSidebar);
     }
+    if (mqMobile) {
+      const onMq = () => { if (!mqMobile.matches) S.sidebarOpen = false; syncSidebarA11y(); };
+      if (mqMobile.addEventListener) mqMobile.addEventListener('change', onMq);
+      else if (mqMobile.addListener) mqMobile.addListener(onMq);
+    }
+    syncSidebarA11y();
     const composeMini = $id('compose-mini-btn');
     if (composeMini) {
       composeMini.innerHTML = I('compose');
@@ -914,12 +1773,13 @@
       searchInput.addEventListener('input', () => {
         clearTimeout(S.searchTimer);
         const val = searchInput.value;
-        S.searchTimer = setTimeout(() => doSearch(val), 260);
+        S.searchTimer = setTimeout(() => { S.searchTimer = null; doSearch(val); }, 260);
       });
       searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
           clearTimeout(S.searchTimer);
+          S.searchTimer = null;
           doSearch(searchInput.value);
         } else if (e.key === 'Escape') {
           e.preventDefault();
@@ -935,33 +1795,37 @@
         if (tab) {
           const cat = tab.dataset.cat || '';
           S.category = (S.category === cat) ? '' : cat;
-          S.selectedIds.clear();
+          resetSelection();
           loadMessages();
           return;
         }
         if (e.target.closest('[data-clear-account]')) {
           S.accountId = null;
-          S.selectedIds.clear();
+          resetSelection();
           loadMessages();
           return;
         }
         if (e.target.closest('[data-clear-search]')) { clearSearch(); return; }
+        const tool = e.target.closest('[data-tool]');
+        if (tool && tool.dataset.tool === 'toggle-threads') { toggleThreadsPref(); return; }
         const bulkBtn = e.target.closest('[data-bulk]');
         if (bulkBtn) {
           const action = bulkBtn.dataset.bulk;
-          if (action === 'clear') {
+          if (action === 'clear') { clearSelection(); return; }
+          if (action === 'select-all-scope') {
+            S.scopeAll = true;
             S.selectedIds.clear();
-            renderListKeepScroll();
+            S.excludedIds.clear();
+            syncSelectionDom();
             renderListHeader();
+            if (XM.announce) XM.announce('已选择全部 ' + selectedCount() + ' 封邮件');
             return;
           }
-          const ids = Array.from(S.selectedIds);
-          if (!ids.length) return;
-          if (action === 'delete') { await confirmDelete(ids); return; }
-          S.selectedIds.clear();
-          await doAction(ids, action);
-          renderListHeader();
+          await runBulk(action);
         }
+      });
+      listHead.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'select-all') setAllLoadedSelected(e.target.checked);
       });
     }
 
@@ -969,6 +1833,18 @@
     if (listEl) {
       listEl.addEventListener('click', (e) => {
         if (e.target.closest('.row-check')) return;
+        const tgl = e.target.closest('[data-thread-toggle]');
+        if (tgl) {
+          e.stopPropagation();
+          toggleThread(tgl.dataset.threadToggle);
+          return;
+        }
+        const retry = e.target.closest('[data-thread-retry]');
+        if (retry) {
+          e.stopPropagation();
+          loadThreadChildren(retry.dataset.threadRetry);
+          return;
+        }
         const copyBtn = e.target.closest('[data-copy-code]');
         if (copyBtn) {
           e.stopPropagation();
@@ -992,10 +1868,16 @@
       listEl.addEventListener('change', (e) => {
         const cb = e.target.closest('.row-check');
         if (!cb) return;
-        const id = Number(cb.dataset.id);
-        if (cb.checked) S.selectedIds.add(id); else S.selectedIds.delete(id);
         const row = cb.closest('.msg-row');
-        if (row) row.classList.toggle('checked', cb.checked);
+        if (!row) return;
+        const id = Number(cb.dataset.id);
+        let ids = [id];
+        if (row.classList.contains('thread-summary')) {
+          const it = S.items.find((x) => Number(x.id) === id);
+          if (it && isThreadItem(it) && (Number(it.thread_count) || 0) > 1) ids = summaryIds(it);
+        }
+        setIdsSelected(ids, cb.checked);
+        syncSelectionDom();
         renderListHeader();
       });
       listEl.addEventListener('keydown', (e) => {
@@ -1030,6 +1912,7 @@
   XM.bindApp = bindApp;
 
   XM.onAppReady = async function () {
+    syncSidebarA11y();
     renderSidebar();
     renderListHeader();
     renderReader();
@@ -1039,7 +1922,7 @@
   XM.onOverviewUpdated = async function (info) {
     renderSidebar();
     if (info && info.listChanged) {
-      await loadMessages({ silent: true, preserveScroll: true, keepDetail: true });
+      await refreshLoaded();
     } else {
       renderListHeader();
     }

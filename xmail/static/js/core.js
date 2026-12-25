@@ -42,18 +42,33 @@
     q: '',
     items: [],
     total: 0,
+    messageTotal: 0,
     categoryCounts: {},
     limit: 40,
     selectedId: null,
     detail: null,
     showImages: false,
     selectedIds: new Set(),
+    excludedIds: new Set(),
+    scopeAll: false,
+    expandedThreads: new Set(),
+    threaded: false,
+    threadChildren: {},
+    threadLoading: {},
+    threadErrors: {},
+    detailSeq: 0,
+    bulkBusy: false,
+    bulkProgress: null,
+    sidebarSig: '',
     listLoading: false,
     appending: false,
+    appendSeq: 0,
     listSeq: 0,
+    listAbort: null,
     readerLoading: false,
     readerError: '',
     modalType: null,
+    modalReturnFocus: null,
     compose: null,
     wizard: null,
     settingsOpen: false,
@@ -64,6 +79,7 @@
     sidebarOpen: false,
     appEventsBound: false,
     pollTimer: null,
+    pollInFlight: false,
     searchTimer: null,
   });
 
@@ -183,10 +199,21 @@
         ov.counts, ov.categories,
         (ov.accounts || []).map((a) => [a.id, a.unread, a.total, a.last_sync_at, a.last_error, a.enabled, a.syncing]),
         (ov.sync && ov.sync.syncing) || [],
+        ov.latest_inbox ? ov.latest_inbox.id : null,
       ]);
     } catch (e) { return String(Date.now()); }
   }
   XM.overviewSig = overviewSig;
+
+  function listSignature(ov) {
+    ov = ov || {};
+    return JSON.stringify([
+      ov.counts, ov.categories,
+      (ov.accounts || []).map((a) => [a.id, a.unread, a.total]),
+      ov.latest_inbox ? ov.latest_inbox.id : null,
+    ]);
+  }
+  XM.listSignature = listSignature;
 
   /* ---------- API ---------- */
   async function api(path, opts) {
@@ -200,19 +227,56 @@
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(opts.body);
     }
+    const timeoutMs = opts.timeout != null ? opts.timeout : 20000;
+    let timer = null;
+    let controller = null;
+    let timedOut = false;
+    if (typeof AbortController !== 'undefined' && (opts.signal || timeoutMs > 0)) {
+      controller = new AbortController();
+      init.signal = controller.signal;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+      }
+      if (opts.signal) {
+        if (opts.signal.aborted) controller.abort();
+        else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
+      }
+    }
+    const abortError = () => {
+      const err = new Error('请求已取消');
+      err.status = 0;
+      if (opts.signal && opts.signal.aborted) {
+        err.canceled = true;
+      } else if (timedOut) {
+        err.message = '请求超时，请稍后重试';
+        err.timeout = true;
+      } else {
+        err.message = '网络连接失败，请检查 X-Mail 服务是否正在运行';
+      }
+      return err;
+    };
     let resp;
     try {
       resp = await fetch(path, init);
     } catch (e) {
-      const err = new Error('网络连接失败，请检查 X-Mail 服务是否正在运行');
-      err.status = 0;
+      if (timer) clearTimeout(timer);
+      throw abortError();
+    }
+    let text;
+    try {
+      text = await resp.text();
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      const err = abortError();
+      if (!err.canceled && !err.timeout) { err.message = '网络连接中断，请稍后重试'; }
       throw err;
     }
-    const text = await resp.text();
+    if (timer) clearTimeout(timer);
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
     if (resp.status === 401 && path !== '/api/auth/login') {
       if (S.auth && S.auth.required) {
+        resetUiForAuthLoss();
         S.auth.authenticated = false;
         showLogin();
       }
@@ -230,6 +294,12 @@
   }
   XM.api = api;
 
+  function announce(text) {
+    const el = $id('sr-status');
+    if (el) el.textContent = String(text || '');
+  }
+  XM.announce = announce;
+
   /* ---------- Toast / 复制 / 确认 ---------- */
   function toast(message, type, ms) {
     type = type || 'info';
@@ -237,16 +307,31 @@
     if (!root) return;
     const div = document.createElement('div');
     div.className = 'toast ' + type;
+    div.setAttribute('role', type === 'error' ? 'alert' : 'status');
     const iconName = type === 'error' ? 'alert-circle' : (type === 'success' ? 'check-circle' : 'info');
     div.innerHTML = I(iconName, 'ic-sm') + '<span></span>';
     div.querySelector('span').textContent = String(message || '');
-    root.appendChild(div);
-    setTimeout(() => {
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'toast-close';
+    close.setAttribute('aria-label', '关闭提示');
+    close.innerHTML = I('x', 'ic-sm');
+    div.appendChild(close);
+    let removed = false;
+    let timer = null;
+    const dismiss = () => {
+      if (removed) return;
+      removed = true;
+      clearTimeout(timer);
       div.style.opacity = '0';
       div.style.transform = 'translateY(6px)';
       div.style.transition = 'opacity .2s ease, transform .2s ease';
       setTimeout(() => div.remove(), 230);
-    }, ms || 3600);
+    };
+    close.addEventListener('click', dismiss);
+    root.appendChild(div);
+    while (root.children.length > 4) root.firstElementChild.remove();
+    timer = setTimeout(dismiss, ms || 3600);
   }
   XM.toast = toast;
 
@@ -273,6 +358,7 @@
   }
   XM.copyText = copyText;
 
+  let uidCounter = 0;
   function confirmDialog(opts) {
     opts = opts || {};
     const title = opts.title || '确认操作';
@@ -280,13 +366,15 @@
     const confirmText = opts.confirmText || '确认';
     const cancelText = opts.cancelText || '取消';
     const danger = !!opts.danger;
+    const prevFocus = document.activeElement;
+    const uid = ++uidCounter;
     return new Promise((resolve) => {
       const wrap = document.createElement('div');
       wrap.className = 'modal-backdrop';
       wrap.style.zIndex = '500';
       wrap.innerHTML =
-        '<div class="modal confirm-modal" role="alertdialog" aria-modal="true">' +
-        '<h3>' + esc(title) + '</h3><p>' + esc(message) + '</p>' +
+        '<div class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title-' + uid + '" aria-describedby="confirm-desc-' + uid + '">' +
+        '<h3 id="confirm-title-' + uid + '">' + esc(title) + '</h3><p id="confirm-desc-' + uid + '">' + esc(message) + '</p>' +
         '<div class="confirm-actions">' +
         '<button type="button" class="btn btn-secondary" data-c="0">' + esc(cancelText) + '</button>' +
         '<button type="button" class="btn ' + (danger ? 'btn-danger' : 'btn-primary') + '" data-c="1">' + esc(confirmText) + '</button>' +
@@ -294,6 +382,9 @@
       const done = (value) => {
         wrap.remove();
         document.removeEventListener('keydown', onKey, true);
+        if (prevFocus && document.contains(prevFocus) && prevFocus.focus) {
+          try { prevFocus.focus(); } catch (e) { /* ignore */ }
+        }
         resolve(value);
       };
       const onKey = (e) => {
@@ -301,6 +392,21 @@
           e.preventDefault();
           e.stopPropagation();
           done(false);
+          return;
+        }
+        if (e.key === 'Tab') {
+          const btns = Array.from(wrap.querySelectorAll('button'));
+          if (!btns.length) return;
+          const first = btns[0];
+          const last = btns[btns.length - 1];
+          const active = document.activeElement;
+          if (e.shiftKey) {
+            if (active === first || !wrap.contains(active)) { e.preventDefault(); last.focus(); }
+          } else if (active === last || !wrap.contains(active)) {
+            e.preventDefault();
+            first.focus();
+          }
+          e.stopPropagation();
         }
       };
       wrap.addEventListener('click', (e) => {
@@ -321,8 +427,17 @@
   /* ---------- 弹窗基础 ---------- */
   function openModal(html, type) {
     const root = $id('modal-root');
+    if (!S.modalType) S.modalReturnFocus = document.activeElement;
     root.innerHTML = html;
     S.modalType = type;
+    setTimeout(() => {
+      const modal = root.querySelector('.modal');
+      if (!modal || modal.contains(document.activeElement)) return;
+      const target = modal.querySelector('input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])');
+      if (target) {
+        try { target.focus(); } catch (e) { /* ignore */ }
+      }
+    }, 20);
   }
   XM.openModal = openModal;
 
@@ -330,8 +445,64 @@
     const root = $id('modal-root');
     if (root) root.innerHTML = '';
     S.modalType = null;
+    const back = S.modalReturnFocus;
+    S.modalReturnFocus = null;
+    if (back && document.contains(back) && back.focus) {
+      try { back.focus(); } catch (e) { /* ignore */ }
+    }
   }
   XM.closeModal = closeModal;
+
+  /* ---------- 会话过期 / 退出清理 ---------- */
+  function resetUiForAuthLoss() {
+    clearTimeout(S.pollTimer);
+    S.pollTimer = null;
+    clearTimeout(S.searchTimer);
+    S.searchTimer = null;
+    if (S.listAbort) {
+      try { S.listAbort.abort(); } catch (e) { /* ignore */ }
+      S.listAbort = null;
+    }
+    if (XM.saveComposeDraftNow) {
+      try { XM.saveComposeDraftNow(); } catch (e) { /* ignore */ }
+    }
+    const root = $id('modal-root');
+    if (root) root.innerHTML = '';
+    document.querySelectorAll('.modal-backdrop').forEach((el) => el.remove());
+    S.modalType = null;
+    S.modalReturnFocus = null;
+    S.compose = null;
+    S.wizard = null;
+    S.settingsOpen = false;
+    S.settingsData = { oauth: null, loading: false, error: '' };
+    S.detail = null;
+    S.selectedId = null;
+    S.showImages = false;
+    S.selectedIds = new Set();
+    S.excludedIds = new Set();
+    S.scopeAll = false;
+    S.expandedThreads = new Set();
+    S.threaded = false;
+    S.threadChildren = {};
+    S.threadLoading = {};
+    S.threadErrors = {};
+    S.bulkBusy = false;
+    S.bulkProgress = null;
+    S.sidebarSig = '';
+    S.detailSeq++;
+    S.listLoading = false;
+    S.appending = false;
+    S.readerLoading = false;
+    S.readerError = '';
+    S.manualSync = false;
+    S.sidebarOpen = false;
+    const sb = $id('sidebar');
+    const ov = $id('sidebar-overlay');
+    if (sb) sb.classList.remove('open');
+    if (ov) ov.classList.remove('show');
+    document.body.classList.remove('reading');
+  }
+  XM.resetUiForAuthLoss = resetUiForAuthLoss;
 
   /* ---------- 登录 ---------- */
   function showLogin() {
@@ -402,6 +573,148 @@
   }
   XM.bindLogin = bindLogin;
 
+  /* ---------- 主题 / 通知 / 角标 / 离线 ---------- */
+  const THEME_KEY = 'xmail.theme';
+  const THEME_COLORS = { light: '#ece8dd', dark: '#121815' };
+
+  function themePref() {
+    try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) { return 'auto'; }
+  }
+  function effectiveTheme() {
+    const pref = themePref();
+    if (pref === 'dark' || pref === 'light') return pref;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  }
+  function applyTheme(pref) {
+    if (pref) {
+      try { localStorage.setItem(THEME_KEY, pref); } catch (e) { /* ignore */ }
+    }
+    const eff = effectiveTheme();
+    document.documentElement.setAttribute('data-theme', eff);
+    document.documentElement.style.colorScheme = eff;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEME_COLORS[eff] || THEME_COLORS.light);
+    if (XM.onThemeChanged) {
+      try { XM.onThemeChanged(eff); } catch (e) { /* ignore */ }
+    }
+    return eff;
+  }
+  XM.getThemePref = themePref;
+  XM.effectiveTheme = effectiveTheme;
+  XM.applyTheme = applyTheme;
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onMq = () => { if (themePref() === 'auto') applyTheme(); };
+    if (mq.addEventListener) mq.addEventListener('change', onMq);
+    else if (mq.addListener) mq.addListener(onMq);
+  }
+
+  let faviconCurrent = '';
+  function updateFavicon(unread) {
+    const link = document.querySelector('link[rel="icon"]');
+    if (!link) return;
+    const n = Math.max(0, Number(unread) || 0);
+    let href = '/static/favicon.svg';
+    if (n > 0) {
+      const label = n > 99 ? '99+' : String(n);
+      const size = label.length > 2 ? 24 : 30;
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">' +
+        '<rect x="2" y="2" width="60" height="60" rx="16" fill="#1f5d4d"/>' +
+        '<text x="32" y="42" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-size="' + size + '" font-weight="700" fill="#fbf9f2">' + label + '</text></svg>';
+      href = 'data:image/svg+xml,' + encodeURIComponent(svg);
+    }
+    if (href === faviconCurrent) return;
+    faviconCurrent = href;
+    link.href = href;
+  }
+  XM.updateFavicon = updateFavicon;
+
+  function notifyPref() {
+    try { return localStorage.getItem('xmail.notify.v1') === '1'; } catch (e) { return false; }
+  }
+  function setNotifyPref(on) {
+    try { localStorage.setItem('xmail.notify.v1', on ? '1' : '0'); } catch (e) { /* ignore */ }
+  }
+  function notificationsActive() {
+    return notifyPref() && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+  }
+  XM.notifyPref = notifyPref;
+  XM.setNotifyPref = setNotifyPref;
+  XM.notificationsActive = notificationsActive;
+
+  const SIGNATURE_KEY = 'xmail.signature.v1';
+  function getSignature() {
+    try { return localStorage.getItem(SIGNATURE_KEY) || ''; } catch (e) { return ''; }
+  }
+  function setSignature(text) {
+    const value = String(text || '').slice(0, 2000);
+    try { localStorage.setItem(SIGNATURE_KEY, value); } catch (e) { /* ignore */ }
+    return value;
+  }
+  XM.getSignature = getSignature;
+  XM.setSignature = setSignature;
+
+  function openMessageFromNotification(id) {
+    if (XM.openMessageById) XM.openMessageById(id);
+  }
+
+  function notifyBaseline(ov) {
+    const latest = ov && ov.latest_inbox;
+    if (!latest) return;
+    let last = 0;
+    try { last = Number(localStorage.getItem('xmail.notifyLastId') || '0'); } catch (e) { last = 0; }
+    if (!last) {
+      try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (e) { /* ignore */ }
+      return;
+    }
+    if (document.hidden && notificationsActive() && Number(latest.id) > last && !latest.seen) {
+      try {
+        const n = new Notification('新邮件 · ' + (latest.sender_name || latest.sender_email || '未知发件人'), {
+          body: latest.subject || '（无主题）',
+          tag: 'xmail-' + latest.id,
+        });
+        n.onclick = () => {
+          try { window.focus(); } catch (e) { /* ignore */ }
+          n.close();
+          openMessageFromNotification(latest.id);
+        };
+      } catch (e) { /* ignore */ }
+    }
+    if (Number(latest.id) > last) {
+      try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (e) { /* ignore */ }
+    }
+  }
+  XM.notifyBaseline = notifyBaseline;
+
+  function bindOfflineBanner() {
+    if (S.offlineBound) return;
+    S.offlineBound = true;
+    const show = () => {
+      let bar = $id('offline-bar');
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'offline-bar';
+        bar.className = 'offline-bar';
+        bar.setAttribute('role', 'status');
+        bar.textContent = '网络已断开，正在等待重新连接…';
+        document.body.appendChild(bar);
+      }
+      bar.hidden = false;
+    };
+    const hide = () => {
+      const bar = $id('offline-bar');
+      if (bar) bar.hidden = true;
+    };
+    window.addEventListener('online', () => {
+      hide();
+      if (S.auth && S.auth.authenticated) {
+        pollOverview().catch(() => {}).then(() => schedulePoll());
+      }
+    });
+    window.addEventListener('offline', show);
+    if (navigator.onLine === false) show();
+  }
+
   /* ---------- 进入应用 / 概览轮询 ---------- */
   function handleOAuthReturn() {
     const params = new URLSearchParams(window.location.search || '');
@@ -414,6 +727,10 @@
       toast(params.get('message') || '授权失败，请重试', 'error', 6500);
     }
     try { window.history.replaceState({}, '', window.location.pathname); } catch (e) { /* ignore */ }
+  }
+
+  function hasSyncing(ov) {
+    return !!(ov && ov.sync && ov.sync.syncing && ov.sync.syncing.length);
   }
 
   async function enterApp() {
@@ -429,35 +746,48 @@
     S.providers = (results[0] && results[0].providers) || [];
     S.overview = results[1];
     S.overviewSig = overviewSig(S.overview);
+    applyTheme();
+    updateFavicon((S.overview.counts || {}).unread || 0);
+    notifyBaseline(S.overview);
+    bindOfflineBanner();
     if (XM.onAppReady) await XM.onAppReady();
     handleOAuthReturn();
     if (!S.visibilityBound) {
       S.visibilityBound = true;
-      document.addEventListener('visibilitychange', async () => {
-        if (document.hidden || !S.auth || !S.auth.authenticated) return;
-        try { await pollOverview(); } catch (e) { /* ignore */ }
-        const busy = S.overview && S.overview.sync && S.overview.sync.syncing && S.overview.sync.syncing.length;
-        schedulePoll(busy ? 1500 : 15000);
+      document.addEventListener('visibilitychange', () => {
+        if (!S.auth || !S.auth.authenticated) return;
+        if (document.hidden) { schedulePoll(); return; }
+        pollOverview().catch(() => {}).then(() => schedulePoll());
       });
     }
-    schedulePoll(8000);
+    if (document.hidden) schedulePoll();
+    else schedulePoll(8000);
   }
   XM.enterApp = enterApp;
 
   async function pollOverview() {
+    if (S.pollInFlight) return;
+    S.pollInFlight = true;
     let ov;
-    try { ov = await api('/api/overview'); } catch (e) { return; }
+    try {
+      ov = await api('/api/overview', { timeout: 8000 });
+    } catch (e) {
+      return;
+    } finally {
+      S.pollInFlight = false;
+    }
     const old = S.overview;
     const newSig = overviewSig(ov);
+    notifyBaseline(ov);
+    updateFavicon((ov.counts || {}).unread || 0);
     if (newSig === S.overviewSig) {
-      if (!(ov.sync && ov.sync.syncing && ov.sync.syncing.length)) S.manualSync = false;
+      if (!hasSyncing(ov)) S.manualSync = false;
       return;
     }
-    const listChanged = JSON.stringify([old.counts, old.categories, (old.accounts || []).map((a) => [a.id, a.unread, a.total, a.last_sync_at, a.last_error])]) !==
-      JSON.stringify([ov.counts, ov.categories, (ov.accounts || []).map((a) => [a.id, a.unread, a.total, a.last_sync_at, a.last_error])]);
+    const listChanged = listSignature(old) !== listSignature(ov);
     S.overview = ov;
     S.overviewSig = newSig;
-    if (!(ov.sync && ov.sync.syncing && ov.sync.syncing.length)) S.manualSync = false;
+    if (!hasSyncing(ov)) S.manualSync = false;
     for (const a of (ov.accounts || [])) {
       if (a.last_error) {
         const key = a.id + ':' + a.last_error;
@@ -471,24 +801,38 @@
   }
   XM.pollOverview = pollOverview;
 
+  function nextPollDelay() {
+    const busy = hasSyncing(S.overview);
+    if (!document.hidden) return busy ? 1500 : 15000;
+    if (notificationsActive()) return busy ? 3000 : 15000;
+    return 0;
+  }
+  XM.nextPollDelay = nextPollDelay;
+
   function schedulePoll(ms) {
     clearTimeout(S.pollTimer);
+    const delay = ms != null ? ms : nextPollDelay();
+    if (!delay) {
+      S.pollTimer = null;
+      return;
+    }
     S.pollTimer = setTimeout(async () => {
       if (S.auth && S.auth.authenticated) {
         try { await pollOverview(); } catch (e) { /* ignore */ }
       }
-      const busy = S.overview.sync && S.overview.sync.syncing && S.overview.sync.syncing.length;
-      schedulePoll(busy ? 1500 : 15000);
-    }, ms);
+      schedulePoll();
+    }, delay);
   }
   XM.schedulePoll = schedulePoll;
 
   async function refreshOverviewOnly() {
     try {
-      const ov = await api('/api/overview');
+      const ov = await api('/api/overview', { timeout: 8000 });
       const old = S.overview;
       S.overview = ov;
       S.overviewSig = overviewSig(ov);
+      notifyBaseline(ov);
+      updateFavicon((ov.counts || {}).unread || 0);
       if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged: false });
       return ov;
     } catch (e) {

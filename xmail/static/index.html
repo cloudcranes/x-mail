@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#16241f">
+  <meta name="theme-color" content="#ece8dd">
   <meta name="description" content="X-Mail：把所有邮箱收进一个安静、清晰的收件箱。">
   <title>X-Mail · 聚合邮箱</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <script src="/static/theme-init.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/icons.js" defer></script>
   <script src="/static/js/core.js" defer></script>
@@ -78,17 +79,18 @@
 
         <div class="search-box" id="search-box">
           <span class="search-icon" id="search-icon"></span>
-          <input id="search-input" type="search" placeholder="搜索发件人、主题、正文…" aria-label="搜索邮件" autocomplete="off" spellcheck="false">
+          <input id="search-input" type="search" placeholder="搜索邮件，支持 from: subject: is:unread 等" aria-label="搜索邮件" autocomplete="off" spellcheck="false">
           <button id="search-clear" class="search-clear" type="button" aria-label="清除搜索" hidden></button>
           <kbd class="search-kbd">/</kbd>
         </div>
 
         <div id="category-tabs" class="category-tabs" role="tablist" aria-label="智能分类"></div>
+        <div id="list-tools" class="list-tools" hidden></div>
         <div id="active-filters" class="active-filters" hidden></div>
         <div id="bulk-bar" class="bulk-bar" hidden></div>
       </header>
 
-      <div id="message-list" class="message-list" tabindex="-1"></div>
+      <div id="message-list" class="message-list" tabindex="-1" aria-label="邮件列表"></div>
     </section>
 
     <main id="reader-pane" class="reader-pane" aria-label="邮件阅读"></main>
