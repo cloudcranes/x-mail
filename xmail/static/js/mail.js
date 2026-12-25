@@ -2005,7 +2005,9 @@
       } else if (kind === 'pdf') {
         if (blob.size > 30 * 1024 * 1024) throw new Error('PDF 较大，请下载后查看');
         revokePreviewUrl();
-        S.attPreviewUrl = URL.createObjectURL(blob);
+        // 部分邮件附件以 application/octet-stream 存储，需显式指定 PDF MIME 才会被浏览器内嵌查看器渲染
+        const pdfBlob = new Blob([blob], { type: 'application/pdf' });
+        S.attPreviewUrl = URL.createObjectURL(pdfBlob);
         const frame = document.createElement('iframe');
         frame.title = att.filename || 'PDF 预览';
         frame.src = S.attPreviewUrl;
