@@ -6,13 +6,14 @@
   const {
     S, I, esc, $id, api, toast, copyText, confirmDialog, openModal, closeModal,
     fmtRelative, fmtFull, initialOf, accountById, refreshOverviewOnly, refreshProviders,
-    schedulePoll, loadMessages,
+    schedulePoll, loadMessages, CATS, markLocalChange,
   } = XM;
 
   const PW_TYPE = 'pass' + 'word';
 
   const TABS = [
     { key: 'accounts', label: '邮箱账户', icon: 'user' },
+    { key: 'rules', label: '过滤规则', icon: 'filter' },
     { key: 'appearance', label: '外观与偏好', icon: 'sun' },
     { key: 'oauth', label: '授权登录', icon: 'key' },
     { key: 'about', label: '关于', icon: 'info' },
@@ -23,7 +24,11 @@
     ['Enter', '打开选中的邮件'],
     ['S', '星标 / 取消星标'],
     ['U', '标为未读 / 已读'],
+    ['E', '归档当前邮件'],
+    ['X', '选中 / 取消选中当前邮件'],
+    ['Delete / #', '删除当前邮件（废纸篓中为永久删除）'],
     ['R', '回复'],
+    ['A', '回复全部'],
     ['F', '转发'],
     ['C', '写邮件'],
     ['/', '搜索'],
@@ -54,8 +59,14 @@
     S.settingsAccounts = null;
     S.settingsSig = '';
     S.settingsData = { oauth: null, loading: false, error: '' };
+    S.settingsRuleEdit = null;
+    S.settingsRulesError = '';
+    S.settingsRuleProgress = '';
+    S.settingsRuleProgressText = '';
+    if (S.settingsTab === 'rules') S.settingsRules = null;
     renderSettings();
     refreshSettingsAccounts();
+    if (S.settingsTab === 'rules') loadRules();
     if (S.settingsTab === 'oauth') loadOAuth();
   }
   XM.openSettings = openSettings;
@@ -70,6 +81,7 @@
     if (!S.settingsOpen) return;
     let body = '';
     if (S.settingsTab === 'accounts') body = renderAccountsPane();
+    else if (S.settingsTab === 'rules') body = renderRulesPane();
     else if (S.settingsTab === 'appearance') body = renderAppearancePane();
     else if (S.settingsTab === 'oauth') body = renderOAuthPane();
     else body = renderAboutPane();
@@ -255,6 +267,314 @@
     } catch (e) {
       btn.disabled = false;
       if (e.status !== 401) toast(e.message || '删除失败', 'error', 4500);
+    }
+  }
+
+  /* ---------- 过滤规则 ---------- */
+  async function loadRules() {
+    S.settingsRulesError = '';
+    if (S.settingsRules === null && S.settingsOpen && S.settingsTab === 'rules') renderSettings();
+    try {
+      const data = await api('/api/rules');
+      S.settingsRules = (data && data.rules) || [];
+    } catch (e) {
+      if (e.status === 401) return;
+      S.settingsRules = S.settingsRules || [];
+      S.settingsRulesError = e.message || '加载规则失败';
+    }
+    if (S.settingsOpen && S.settingsTab === 'rules') renderSettings();
+  }
+  XM.loadRules = loadRules;
+  XM.reloadSettingsRules = function () {
+    if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && !S.settingsRuleProgress) loadRules();
+  };
+
+  function ruleAccountLabel(accountId) {
+    const id = Number(accountId) || 0;
+    if (!id) return '全部账户';
+    const a = accountById(id);
+    return a ? (a.display_name || a.email) : ('账户 #' + id);
+  }
+
+  function ruleFolderOptions(accountId) {
+    const names = [];
+    (S.overview.folders || []).forEach((f) => {
+      if (f.role !== 'custom') return;
+      if (accountId && Number(f.account_id) !== Number(accountId)) return;
+      if (!names.includes(f.name)) names.push(f.name);
+    });
+    return names;
+  }
+
+  function ruleMoveOptionsHtml(accountId, current) {
+    const cur = String(current || '');
+    const opt = (value, label) => '<option value="' + esc(value) + '"' + (cur === value ? ' selected' : '') + '>' + esc(label) + '</option>';
+    let html = opt('', '不移动') + opt('archive', '归档') + opt('junk', '垃圾邮件') + opt('trash', '废纸篓');
+    const names = ruleFolderOptions(accountId);
+    if (cur.startsWith('folder:')) {
+      const name = cur.slice(7);
+      if (name && !names.includes(name)) names.push(name);
+    }
+    if (names.length) {
+      html += '<optgroup label="自定义文件夹">' + names.map((name) => opt('folder:' + name, name)).join('') + '</optgroup>';
+    }
+    return html;
+  }
+
+  function ruleFormHtml(rule) {
+    const r = Object.assign({
+      id: 0, name: '', account_id: 0, match_from: '', match_subject: '', match_to: '',
+      match_has_attachment: 0, match_category: '', action_category: '', action_star: 0, action_seen: 0, action_move: '',
+    }, rule || {});
+    const sel = (a, b) => (String(a) === String(b) ? ' selected' : '');
+    const accId = Number(r.account_id) || 0;
+    let accOpts = '<option value="0"' + sel(accId, 0) + '>全部账户</option>';
+    (S.overview.accounts || []).forEach((a) => {
+      accOpts += '<option value="' + a.id + '"' + sel(accId, a.id) + '>' + esc(a.display_name || a.email) + '（' + esc(a.email) + '）</option>';
+    });
+    let matchCat = '<option value=""' + sel(r.match_category, '') + '>不限</option>';
+    let actCat = '<option value=""' + sel(r.action_category, '') + '>不修改</option>';
+    CATS.forEach((c) => {
+      matchCat += '<option value="' + c.key + '"' + sel(r.match_category, c.key) + '>' + esc(c.label) + '</option>';
+      actCat += '<option value="' + c.key + '"' + sel(r.action_category, c.key) + '>' + esc(c.label) + '</option>';
+    });
+    return '<form class="rule-form" id="rule-form" novalidate>' +
+      '<h5>' + (r.id ? '编辑规则' : '新建规则') + '</h5>' +
+      '<div class="form-grid-2">' +
+      '<label class="field-stack"><span>规则名称</span><input class="input" id="rule-name" type="text" maxlength="80" placeholder="例如：GitHub 通知归档" value="' + esc(r.name) + '" autocomplete="off"></label>' +
+      '<label class="field-stack"><span>适用账户</span><select class="input" id="rule-account">' + accOpts + '</select></label>' +
+      '</div>' +
+      '<div class="rule-form-section">匹配条件（全部满足）</div>' +
+      '<div class="rule-grid-3">' +
+      '<label class="field-stack"><span>发件人包含</span><input class="input" id="rule-match-from" type="text" maxlength="200" placeholder="例如：github.com" value="' + esc(r.match_from) + '" autocomplete="off"></label>' +
+      '<label class="field-stack"><span>主题包含</span><input class="input" id="rule-match-subject" type="text" maxlength="200" placeholder="例如：invoice" value="' + esc(r.match_subject) + '" autocomplete="off"></label>' +
+      '<label class="field-stack"><span>收件人包含</span><input class="input" id="rule-match-to" type="text" maxlength="200" placeholder="例如：me@example.com" value="' + esc(r.match_to) + '" autocomplete="off"></label>' +
+      '<label class="field-stack"><span>附件条件</span><select class="input" id="rule-match-has-attachment">' +
+      '<option value="0"' + sel(r.match_has_attachment, 0) + '>不限</option><option value="1"' + sel(r.match_has_attachment, 1) + '>含附件</option><option value="2"' + sel(r.match_has_attachment, 2) + '>无附件</option></select></label>' +
+      '<label class="field-stack"><span>当前分类</span><select class="input" id="rule-match-category">' + matchCat + '</select></label>' +
+      '</div>' +
+      '<div class="rule-form-section">执行动作（至少一项）</div>' +
+      '<div class="rule-grid-3">' +
+      '<label class="field-stack"><span>设置分类</span><select class="input" id="rule-action-category">' + actCat + '</select></label>' +
+      '<label class="field-stack"><span>星标</span><select class="input" id="rule-action-star"><option value="0"' + sel(r.action_star, 0) + '>不修改</option><option value="1"' + sel(r.action_star, 1) + '>加星标</option><option value="2"' + sel(r.action_star, 2) + '>取消星标</option></select></label>' +
+      '<label class="field-stack"><span>已读状态</span><select class="input" id="rule-action-seen"><option value="0"' + sel(r.action_seen, 0) + '>不修改</option><option value="1"' + sel(r.action_seen, 1) + '>标为已读</option><option value="2"' + sel(r.action_seen, 2) + '>标为未读</option></select></label>' +
+      '<label class="field-stack"><span>移动到</span><select class="input" id="rule-action-move">' + ruleMoveOptionsHtml(accId, r.action_move) + '</select></label>' +
+      '</div>' +
+      '<p class="helper rule-form-hint">选中「移动到」的账户后，只会处理该账户里存在目标文件夹的邮件；归档在缺少归档文件夹时会自动创建。规则只对收件箱里的邮件生效。</p>' +
+      '<p class="form-error" id="rule-form-error" role="alert" hidden></p>' +
+      '<div class="settings-actions-row rule-form-actions">' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="rule-cancel">取消</button>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="rule-save" data-id="' + (r.id || 0) + '">' + I('check', 'ic-sm') + '保存规则</button>' +
+      '</div></form>';
+  }
+
+  function renderRulesPane() {
+    let body;
+    if (S.settingsRulesError && !S.settingsRules) {
+      body = '<div class="callout error" style="margin-top:10px">' + I('alert-circle') + '<div>' + esc(S.settingsRulesError) + '</div></div>';
+    } else if (S.settingsRules === null) {
+      body = '<div class="reader-loading" style="padding:8px 0 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:70%"></div></div>';
+    } else {
+      const rules = S.settingsRules;
+      const edit = S.settingsRuleEdit;
+      const isNew = !!(edit && !edit.id);
+      let html = '';
+      if (isNew) html += ruleFormHtml(edit);
+      if (!rules.length && !isNew) {
+        html += '<div class="empty-state" style="padding:28px 10px"><h3>还没有过滤规则</h3><p>创建规则后，新到的收件箱邮件会按顺序自动应用第一条命中的规则；也可以一键应用到现有邮件。</p></div>';
+      }
+      rules.forEach((rule) => {
+        const editing = !!(edit && Number(edit.id) === Number(rule.id));
+        const applying = S.settingsRuleProgress === ('apply:' + rule.id);
+        html += '<div class="rule-card' + (rule.enabled ? '' : ' disabled') + '" data-rule-id="' + rule.id + '">' +
+          '<div class="rule-head">' +
+          '<strong class="rule-name">' + esc(rule.name || '未命名规则') + '</strong>' +
+          '<span class="pill-status' + (rule.enabled ? ' ok' : '') + '">' + (rule.enabled ? '启用' : '已停用') + '</span>' +
+          '<span class="rule-account">' + esc(ruleAccountLabel(rule.account_id)) + '</span>' +
+          '<label class="switch rule-switch" title="' + (rule.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-settings-action="rule-toggle" data-id="' + rule.id + '"' + (rule.enabled ? ' checked' : '') + '><span class="switch-track" aria-hidden="true"></span><span class="sr-only">启用规则</span></label>' +
+          '</div>' +
+          '<div class="rule-summary">' + esc(rule.summary || '') + '</div>' +
+          '<div class="rule-actions">' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-edit" data-id="' + rule.id + '"' + (S.settingsRuleProgress ? ' disabled' : '') + '>' + I('edit', 'ic-sm') + '编辑</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-apply" data-id="' + rule.id + '"' + (S.settingsRuleProgress ? ' disabled' : '') + '>' + I('play', 'ic-sm') + (applying ? '正在应用…' : '应用到现有邮件') + '</button>' +
+          '<button type="button" class="btn btn-danger-ghost btn-sm" data-settings-action="rule-delete" data-id="' + rule.id + '"' + (S.settingsRuleProgress ? ' disabled' : '') + '>' + I('trash', 'ic-sm') + '删除</button>' +
+          '</div>' +
+          (editing ? ruleFormHtml(rule) : '') +
+          '</div>';
+      });
+      if (S.settingsRuleProgress) {
+        html += '<p class="help rule-progress" role="status">' + esc(S.settingsRuleProgressText || '正在应用规则…') + '</p>';
+      }
+      body = html;
+    }
+    return '<div class="settings-pane">' +
+      '<div class="settings-head-row"><div><h4>过滤规则</h4></div>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="rule-new"' + (S.settingsRuleEdit || S.settingsRuleProgress ? ' disabled' : '') + '>' + I('plus', 'ic-sm') + '新建规则</button></div>' +
+      '<p class="lead">新邮件进入收件箱时，按从上到下的顺序应用第一条命中的启用规则，可自动分类、加星标、标为已读或移动到文件夹。「应用到现有邮件」只处理收件箱里的邮件，每批最多 200 封，可重复执行直到完成。</p>' +
+      (S.settingsRulesError && S.settingsRules ? '<div class="callout error" style="margin-bottom:10px">' + I('alert-circle') + '<div>' + esc(S.settingsRulesError) + '</div></div>' : '') +
+      body + '</div>';
+  }
+
+  function ruleVal(id) {
+    const el = $id(id);
+    return el ? String(el.value || '').trim() : '';
+  }
+
+  function collectRuleForm() {
+    return {
+      name: ruleVal('rule-name'),
+      account_id: Number(ruleVal('rule-account') || 0),
+      match_from: ruleVal('rule-match-from'),
+      match_subject: ruleVal('rule-match-subject'),
+      match_to: ruleVal('rule-match-to'),
+      match_has_attachment: Number(ruleVal('rule-match-has-attachment') || 0),
+      match_category: ruleVal('rule-match-category'),
+      action_category: ruleVal('rule-action-category'),
+      action_star: Number(ruleVal('rule-action-star') || 0),
+      action_seen: Number(ruleVal('rule-action-seen') || 0),
+      action_move: ruleVal('rule-action-move'),
+    };
+  }
+
+  function showRuleError(msg) {
+    const el = $id('rule-form-error');
+    if (!el) { toast(msg, 'error', 4000); return; }
+    el.textContent = msg;
+    el.hidden = false;
+  }
+
+  function hideRuleError() {
+    const el = $id('rule-form-error');
+    if (el) { el.hidden = true; el.textContent = ''; }
+  }
+
+  async function saveRule(btn, ruleId) {
+    if (btn.disabled) return;
+    const payload = collectRuleForm();
+    btn.disabled = true;
+    try {
+      if (ruleId) await api('/api/rules/' + ruleId, { method: 'PATCH', body: payload });
+      else await api('/api/rules', { method: 'POST', body: payload });
+      S.settingsRuleEdit = null;
+      toast(ruleId ? '规则已更新' : '规则已创建', 'success', 2200);
+      await loadRules();
+    } catch (e) {
+      btn.disabled = false;
+      if (e.status !== 401) showRuleError(e.message || '保存失败');
+    }
+  }
+
+  async function toggleRule(ruleId, on) {
+    const rule = (S.settingsRules || []).find((r) => Number(r.id) === Number(ruleId));
+    if (!rule) return;
+    try {
+      await api('/api/rules/' + ruleId, { method: 'PATCH', body: { enabled: on } });
+      rule.enabled = on;
+      const card = document.querySelector('.rule-card[data-rule-id="' + Number(ruleId) + '"]');
+      if (card) {
+        card.classList.toggle('disabled', !on);
+        const badge = card.querySelector('.rule-head .pill-status');
+        if (badge) {
+          badge.classList.toggle('ok', on);
+          badge.textContent = on ? '启用' : '已停用';
+        }
+      }
+      toast(on ? '规则已启用' : '规则已停用', 'success', 1800);
+    } catch (e) {
+      if (e.status !== 401) toast(e.message || '操作失败', 'error', 4000);
+      renderSettings();
+    }
+  }
+
+  async function deleteRule(ruleId) {
+    const rule = (S.settingsRules || []).find((r) => Number(r.id) === Number(ruleId));
+    const ok = await confirmDialog({
+      title: '删除过滤规则？',
+      message: '将删除规则「' + ((rule && rule.name) || '未命名规则') + '」。已经处理过的邮件不受影响。',
+      confirmText: '删除规则',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api('/api/rules/' + ruleId, { method: 'DELETE' });
+      if (S.settingsRuleEdit && Number(S.settingsRuleEdit.id) === Number(ruleId)) S.settingsRuleEdit = null;
+      toast('已删除规则', 'success', 2000);
+      await loadRules();
+    } catch (e) {
+      if (e.status !== 401) toast(e.message || '删除失败', 'error', 4000);
+    }
+  }
+
+  function editRule(ruleId) {
+    const rule = (S.settingsRules || []).find((r) => Number(r.id) === Number(ruleId));
+    if (!rule) return;
+    S.settingsRuleEdit = Object.assign({}, rule);
+    renderSettings();
+    setTimeout(() => {
+      const el = $id('rule-name');
+      if (el) { try { el.focus(); el.select(); } catch (e) { /* ignore */ } }
+    }, 30);
+  }
+
+  function newRule() {
+    S.settingsRuleEdit = {
+      id: 0, name: '', account_id: S.accountId != null ? Number(S.accountId) : 0,
+      match_from: '', match_subject: '', match_to: '', match_has_attachment: 0, match_category: '',
+      action_category: '', action_star: 0, action_seen: 0, action_move: '',
+    };
+    renderSettings();
+    setTimeout(() => {
+      const el = $id('rule-name');
+      if (el) { try { el.focus(); } catch (e) { /* ignore */ } }
+    }, 30);
+  }
+
+  function onRuleAccountChange() {
+    const accEl = $id('rule-account');
+    const moveEl = $id('rule-action-move');
+    if (!accEl || !moveEl) return;
+    const current = moveEl.value;
+    moveEl.innerHTML = ruleMoveOptionsHtml(Number(accEl.value || 0), current);
+    moveEl.value = current;
+  }
+
+  async function applyRule(ruleId) {
+    if (S.settingsRuleProgress) return;
+    S.settingsRuleProgress = 'apply:' + ruleId;
+    S.settingsRuleProgressText = '正在应用规则…';
+    renderSettings();
+    let updated = 0;
+    let complete = false;
+    let failed = '';
+    try {
+      for (let round = 0; round < 50; round++) {
+        markLocalChange();
+        const res = await api('/api/rules/' + ruleId + '/apply', { method: 'POST', body: {}, timeout: 120000 });
+        const n = Number(res.updated) || 0;
+        updated += n;
+        const remaining = Number(res.remaining) || 0;
+        S.settingsRuleProgressText = '已更新 ' + updated + ' 封' + (remaining > 0 ? ('，剩余 ' + remaining + ' 封…') : '');
+        const el = document.querySelector('.rule-progress');
+        if (el) el.textContent = S.settingsRuleProgressText;
+        if (remaining <= 0) { complete = true; break; }
+        if (n <= 0) break;
+      }
+    } catch (e) {
+      failed = e.message || '应用失败';
+      if (e.status !== 401) toast(failed, 'error', 5000);
+    }
+    markLocalChange();
+    S.settingsRuleProgress = '';
+    S.settingsRuleProgressText = '';
+    if (updated) {
+      if (XM.refreshOverviewOnly) await XM.refreshOverviewOnly();
+      if (XM.refreshLoaded) await XM.refreshLoaded();
+    }
+    if (S.settingsOpen && S.settingsTab === 'rules') renderSettings();
+    if (!failed) {
+      toast(updated
+        ? ('已把规则应用到 ' + updated + ' 封现有邮件' + (complete ? '' : '（未全部完成）'))
+        : '没有需要更新的现有邮件', updated ? 'success' : 'info', 3000);
     }
   }
 
@@ -477,8 +797,10 @@
       '<h5 class="help-h">高级搜索</h5><p class="help-p">在搜索框输入关键词，可组合多个条件（最多 8 个），例如 <code>from:github is:unread has:attachment</code>。未识别的操作符按普通关键词处理。</p>' +
       '<div class="syntax-list">' + syn + '</div>' +
       '<h5 class="help-h">使用提示</h5><ul class="help-tips">' +
-      '<li>会话聚合默认开启，可在列表上方切换为单封显示。</li>' +
-      '<li>勾选邮件后可「选择全部 N 封」跨页批量处理；全部标为已读会分批完成。</li>' +
+      '<li>侧栏可在收件箱、已发送、归档、垃圾邮件、废纸篓和自定义文件夹之间切换；移动端右滑加星标、左滑归档。</li>' +
+      '<li>过滤规则在「设置 → 过滤规则」中创建，自动分类、加星标、标为已读或移动到文件夹。</li>' +
+      '<li>会话聚合默认开启，可在列表上方切换为单封显示；勾选后可「选择全部 N 封」跨页批量处理。</li>' +
+      '<li>在废纸篓里再次删除会彻底清除邮件；阅读窗支持附件预览、打包下载 ZIP、导出 .eml 与打印。</li>' +
       '<li>写信后 5 秒内可撤销发送；关闭写信窗会自动保存草稿到本机浏览器。</li>' +
       '<li>页面在后台且开启通知时，新邮件到达会弹出桌面通知。</li>' +
       '</ul></div></div></div>';
@@ -503,6 +825,8 @@
       '<div class="about-item">' + I('shield', 'ic-sm') + '<div><b>安全渲染</b> · 邮件正文经过白名单清洗后放在沙箱 iframe 中显示；远程图片与跟踪像素默认拦截，需要时再手动加载；支持浅色与深色主题。</div></div>' +
       '<div class="about-item">' + I('lock', 'ic-sm') + '<div><b>本地优先</b> · 授权码与 OAuth 令牌使用 AES-256-GCM 加密保存；邮件缓存在本机 SQLite 与 .eml 文件中，不经过任何第三方。草稿、签名与偏好只保存在当前浏览器。</div></div>' +
       '<div class="about-item">' + I('send', 'ic-sm') + '<div><b>多账户发信</b> · 支持回复、回复全部、转发原附件与 5 秒撤销发送；发出的邮件会保存到已发送文件夹，并在下次同步时与服务器合并去重。</div></div>' +
+      '<div class="about-item">' + I('folder', 'ic-sm') + '<div><b>文件夹与归档</b> · 同步已发送、归档、垃圾邮件、废纸篓与各账户自定义文件夹，支持归档、移动、标为垃圾/非垃圾；附件可在线预览、打包下载 ZIP，邮件可导出 .eml 或打印。</div></div>' +
+      '<div class="about-item">' + I('filter', 'ic-sm') + '<div><b>过滤规则与实时提醒</b> · 按发件人、主题、收件人、附件与分类自动整理新邮件，也可一键应用到现有邮件；同步完成时通过 SSE 即时刷新界面。</div></div>' +
       '</div>' +
       '<h5 style="margin:16px 0 6px;font-size:13px">键盘快捷键</h5>' +
       '<div class="kbd-list">' + kbd + '</div>' +
@@ -527,15 +851,26 @@
         if (tab === S.settingsTab) return;
         S.settingsTab = tab;
         S.settingsSig = '';
+        S.settingsRuleEdit = null;
+        S.settingsRulesError = '';
+        if (tab === 'rules') S.settingsRules = null;
         renderSettings();
         if (tab === 'oauth' && !S.settingsData.oauth) loadOAuth();
         if (tab === 'accounts') refreshSettingsAccounts();
+        if (tab === 'rules') loadRules();
         return;
       }
       const btn = e.target.closest('[data-settings-action]');
       if (!btn) return;
       const action = btn.dataset.settingsAction;
+      if (action === 'rule-toggle') return;
       const id = Number(btn.dataset.id || 0);
+      if (action === 'rule-new') { newRule(); return; }
+      if (action === 'rule-edit') { editRule(id); return; }
+      if (action === 'rule-cancel') { S.settingsRuleEdit = null; renderSettings(); return; }
+      if (action === 'rule-save') { saveRule(btn, id); return; }
+      if (action === 'rule-delete') { deleteRule(id); return; }
+      if (action === 'rule-apply') { applyRule(id); return; }
       if (action === 'close') { closeSettings(); return; }
       if (action === 'add') { S.settingsOpen = false; XM.openWizard(); return; }
       if (action === 'sync') { settingsSync(btn, id); return; }
@@ -556,7 +891,9 @@
       if (action === 'open-help') { openHelp(); return; }
     });
     root.addEventListener('input', (e) => {
-      if (S.modalType !== 'settings' || !e.target || e.target.id !== 'pref-signature') return;
+      if (S.modalType !== 'settings' || !e.target) return;
+      if (S.settingsTab === 'rules' && e.target.closest && e.target.closest('#rule-form')) hideRuleError();
+      if (e.target.id !== 'pref-signature') return;
       const val = e.target.value.slice(0, 2000);
       const hint = $id('pref-sig-hint');
       if (hint) hint.textContent = val.length + ' / 2000 · 正在保存…';
@@ -570,6 +907,14 @@
     });
     root.addEventListener('change', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
+      if (S.settingsTab === 'rules') {
+        if (e.target.closest && e.target.closest('#rule-form')) hideRuleError();
+        if (e.target.dataset && e.target.dataset.settingsAction === 'rule-toggle') {
+          toggleRule(Number(e.target.dataset.id), e.target.checked);
+          return;
+        }
+        if (e.target.id === 'rule-account') { onRuleAccountChange(); return; }
+      }
       if (e.target.id === 'pref-notify') {
         const on = e.target.checked;
         XM.setNotifyPref(on);

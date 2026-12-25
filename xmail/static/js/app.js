@@ -76,6 +76,7 @@
       if (S.modalType === 'wizard') { e.preventDefault(); XM.closeWizard(); return; }
       if (S.modalType === 'settings') { e.preventDefault(); XM.closeSettings(); return; }
       if (S.modalType === 'help') { e.preventDefault(); XM.closeHelp(); return; }
+      if (S.modalType === 'preview') { e.preventDefault(); XM.closeAttachmentPreview(); return; }
       if (S.sidebarOpen) { e.preventDefault(); XM.closeSidebar(); return; }
       if (document.body.classList.contains('reading')) { e.preventDefault(); XM.closeReader(); return; }
       return;
@@ -112,6 +113,22 @@
     }
     if (key === 'u') {
       if (S.selectedId != null) { e.preventDefault(); XM.toggleFlag(S.selectedId, 'read'); }
+      return;
+    }
+    if (key === 'e') {
+      if (S.selectedId != null) { e.preventDefault(); if (XM.archiveCurrent) XM.archiveCurrent(); }
+      return;
+    }
+    if (key === 'x') {
+      if (S.selectedId != null) { e.preventDefault(); if (XM.toggleSelectCurrent) XM.toggleSelectCurrent(); }
+      return;
+    }
+    if (key === '#' || key === 'Delete') {
+      if (S.selectedId != null) { e.preventDefault(); if (XM.deleteCurrent) XM.deleteCurrent(); }
+      return;
+    }
+    if (key === 'a') {
+      if (S.detail) { e.preventDefault(); XM.openCompose('reply_all', S.detail); }
       return;
     }
     if (key === 'r') {

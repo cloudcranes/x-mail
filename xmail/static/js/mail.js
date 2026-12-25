@@ -7,9 +7,44 @@
     S, I, esc, $id, api, toast, copyText, confirmDialog, CATS, CAT_MAP, VIEWS,
     fmtTime, fmtFull, fmtRelative, fmtSize, initialOf, avatarStyle, accountById,
     shortAccount, formatAddr, senderAddr, ensurePrefix, refreshOverviewOnly,
+    markLocalChange, openModal, closeModal,
   } = XM;
 
   const THREADS_KEY = 'xmail.threads.v1';
+  const INBOX_VIEWS = new Set(['inbox', 'unread', 'starred', 'attachments']);
+  const FOLDER_VIEWS = [
+    { key: 'sent', label: '已发送', icon: 'send' },
+    { key: 'archive', label: '归档', icon: 'archive' },
+    { key: 'junk', label: '垃圾邮件', icon: 'alert-triangle' },
+    { key: 'trash', label: '废纸篓', icon: 'trash' },
+  ];
+  const STRUCTURAL_ACTIONS = new Set(['delete', 'archive', 'junk', 'notjunk', 'move']);
+  const ACTION_DONE = { read: '已标为已读', unread: '已标为未读', star: '已加星标', unstar: '已取消星标' };
+  const CAT_EXTRA = { sent: '已发送', archive: '归档', junk: '垃圾邮件', trash: '废纸篓' };
+
+  function catInfo(category, fallback) {
+    if (CAT_MAP[category]) return CAT_MAP[category];
+    if (CAT_EXTRA[category]) return { label: CAT_EXTRA[category], color: '#7e8277' };
+    return { label: fallback || category || '邮件', color: '#7e8277' };
+  }
+
+  function folderLeaf(name) {
+    const s = String(name || '');
+    const parts = s.split(/[\/\\]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : s;
+  }
+
+  function actionDoneText(action, n, folder, permanent) {
+    if (action === 'delete') return permanent ? ('已永久删除 ' + n + ' 封邮件') : ('已删除 ' + n + ' 封邮件');
+    if (action === 'archive') return '已归档 ' + n + ' 封邮件';
+    if (action === 'junk') return '已标为垃圾邮件 ' + n + ' 封';
+    if (action === 'notjunk') return '已移回收件箱 ' + n + ' 封';
+    if (action === 'move') return '已移动 ' + n + ' 封邮件到「' + folderLeaf(folder || '文件夹') + '」';
+    return (ACTION_DONE[action] || '操作完成') + ' ' + n + ' 封';
+  }
+
+  let swipeSuppressClickUntil = 0;
+  let bulkMenuOutsideBound = false;
 
   /* ---------- 插画 ---------- */
   function readerArt() {
@@ -88,7 +123,8 @@
     return JSON.stringify([
       (ov.accounts || []).map((a) => [a.id, a.display_name, a.email, a.color, a.unread, a.syncing, a.last_error, a.last_sync_at, a.enabled]),
       ov.counts || {}, ov.categories || {}, (ov.sync && ov.sync.syncing) || [],
-      S.view, S.category, S.accountId, ov.demo ? 1 : 0,
+      ov.folders || [],
+      S.view, S.folder, S.category, S.accountId, ov.demo ? 1 : 0,
       (S.auth && S.auth.required) ? 1 : 0,
       XM.effectiveTheme(), XM.getThemePref(),
     ]);
@@ -136,6 +172,29 @@
       html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + '>' +
         I(v.icon) + '<span>' + v.label + '</span><span class="count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
     });
+    html += '</nav>';
+
+    html += '<div class="side-section"><span>文件夹</span></div>';
+    html += '<nav class="side-nav side-nav-folders" aria-label="邮件文件夹">';
+    FOLDER_VIEWS.forEach((f) => {
+      const n = counts[f.key] || 0;
+      const active = S.view === f.key;
+      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + f.key + '"' + (active ? ' aria-current="page"' : '') + '>' +
+        I(f.icon) + '<span>' + f.label + '</span><span class="count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
+    });
+    const customFolders = (ov.folders || []).filter((f) => f.role === 'custom');
+    if (customFolders.length) {
+      html += '<div class="side-section"><span>自定义文件夹</span></div><div class="folder-list">';
+      customFolders.forEach((f) => {
+        const acc = accountById(f.account_id);
+        const active = S.view === 'folder' && S.folder === f.name && Number(S.accountId) === Number(f.account_id);
+        const full = (acc ? ((acc.display_name || acc.email) + ' · ') : '') + f.name;
+        html += '<button type="button" class="side-item folder-item' + (active ? ' active' : '') + '" data-side-action="folder" data-id="' + f.account_id + '" data-name="' + esc(f.name) + '" title="' + esc(full) + '"' + (active ? ' aria-current="page"' : '') + '>' +
+          '<span class="folder-dot" style="background:' + esc(acc ? acc.color : '#7e8277') + '"></span>' +
+          '<span class="folder-label">' + esc(folderLeaf(f.name)) + '</span><span class="count' + (f.total ? '' : ' zero') + '">' + f.total + '</span></button>';
+      });
+      html += '</div>';
+    }
     html += '</nav>';
 
     html += '<div class="side-section"><span>智能分类</span></div><div class="cat-list">';
@@ -262,6 +321,18 @@
     if (action === 'view') {
       closeSidebar();
       S.view = el.dataset.view || 'inbox';
+      S.folder = '';
+      S.category = '';
+      resetSelection();
+      clearSearchSilent();
+      loadMessages();
+      return;
+    }
+    if (action === 'folder') {
+      closeSidebar();
+      S.view = 'folder';
+      S.folder = el.dataset.name || '';
+      S.accountId = Number(el.dataset.id);
       S.category = '';
       resetSelection();
       clearSearchSilent();
@@ -272,6 +343,7 @@
       closeSidebar();
       const cat = el.dataset.cat || '';
       S.view = 'inbox';
+      S.folder = '';
       S.category = cat;
       resetSelection();
       clearSearchSilent();
@@ -281,6 +353,7 @@
     if (action === 'all-accounts') {
       closeSidebar();
       S.accountId = null;
+      if (S.view === 'folder') { S.view = 'inbox'; S.folder = ''; }
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -289,7 +362,9 @@
     if (action === 'account') {
       closeSidebar();
       const id = Number(el.dataset.id);
-      S.accountId = (Number(S.accountId) === id) ? null : id;
+      const wasFolder = S.view === 'folder';
+      if (wasFolder) { S.view = 'inbox'; S.folder = ''; S.category = ''; }
+      S.accountId = wasFolder ? id : ((Number(S.accountId) === id) ? null : id);
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -326,7 +401,8 @@
     const accounts = S.overview.accounts || [];
     const acc = accountById(S.accountId);
     const counts = S.overview.counts || {};
-    const title = acc ? (acc.display_name || acc.email) : VIEWS[S.view].label;
+    const v = VIEWS[S.view] || VIEWS.inbox;
+    const title = S.view === 'folder' ? (S.folder || v.label) : (acc ? (acc.display_name || acc.email) : v.label);
     titleEl.textContent = title;
     titleEl.title = title;
 
@@ -334,8 +410,8 @@
     if (accounts.length === 0) {
       bits.push('连接你的第一个邮箱');
     } else {
-      if (acc) bits.push(VIEWS[S.view].label);
-      if (S.category && CAT_MAP[S.category]) bits.push(CAT_MAP[S.category].label);
+      if (acc) bits.push(S.view === 'folder' ? shortAccount(acc) : v.label);
+      if (S.category && CAT_MAP[S.category] && INBOX_VIEWS.has(S.view)) bits.push(CAT_MAP[S.category].label);
       const grouped = S.threaded && S.messageTotal > S.total;
       if (S.q) {
         bits.push('搜索「' + S.q + '」');
@@ -343,8 +419,10 @@
       } else {
         bits.push(grouped ? ('共 ' + S.total + ' 个会话 · ' + S.messageTotal + ' 封') : ('共 ' + S.total + ' 封'));
         if (S.view === 'unread') bits.push(grouped ? ('未读 ' + S.messageTotal + ' 封') : ('未读 ' + S.total));
-        else if (acc) bits.push(acc.unread ? (acc.unread + ' 封未读') : '全部已读');
-        else bits.push(counts.unread ? (counts.unread + ' 封未读') : '全部已读');
+        else if (INBOX_VIEWS.has(S.view)) {
+          if (acc) bits.push(acc.unread ? (acc.unread + ' 封未读') : '全部已读');
+          else bits.push(counts.unread ? (counts.unread + ' 封未读') : '全部已读');
+        }
       }
     }
     subEl.textContent = bits.join(' · ');
@@ -355,17 +433,18 @@
     const tabsEl = $id('category-tabs');
     if (!tabsEl) return;
     const accounts = S.overview.accounts || [];
-    if (accounts.length === 0) {
+    if (accounts.length === 0 || !INBOX_VIEWS.has(S.view)) {
       tabsEl.innerHTML = '';
       tabsEl.hidden = true;
       return;
     }
     tabsEl.hidden = false;
     const total = Object.values(S.categoryCounts || {}).reduce((a, b) => a + (b || 0), 0);
-    let html = '<button type="button" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
+    let html = '<button type="button" role="tab" aria-selected="' + (!S.category ? 'true' : 'false') + '" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
     CATS.forEach((c) => {
       const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
-      html += '<button type="button" class="cat-tab' + (S.category === c.key ? ' active' : '') + '" data-cat="' + c.key + '">' +
+      const on = S.category === c.key;
+      html += '<button type="button" role="tab" aria-selected="' + (on ? 'true' : 'false') + '" class="cat-tab' + (on ? ' active' : '') + '" data-cat="' + c.key + '">' +
         '<span class="cat-dot cat-' + c.key + '"></span>' + c.label + '<span class="n">' + n + '</span></button>';
     });
     tabsEl.innerHTML = html;
@@ -444,18 +523,64 @@
       return;
     }
     bulkEl.hidden = false;
+    const isTrash = S.view === 'trash';
     const loaded = loadedSelectableIds();
     const loadedAllSelected = loaded.length > 0 && loaded.every((id) => isSelected(id));
     const canSelectAll = !S.scopeAll && loadedAllSelected && S.messageTotal > loaded.length;
+    const targets = moveFolderTargets();
+    const inJunk = S.view === 'junk';
+    let menu = '<div class="bulk-menu" role="menu" hidden>' +
+      '<div class="menu-label">移动到</div>' +
+      (S.view !== 'archive' ? '<button type="button" class="menu-item" role="menuitem" data-bulk="archive">' + I('archive', 'ic-sm') + '归档</button>' : '') +
+      (inJunk
+        ? '<button type="button" class="menu-item" role="menuitem" data-bulk="notjunk">' + I('inbox', 'ic-sm') + '移回收件箱</button>'
+        : '<button type="button" class="menu-item" role="menuitem" data-bulk="junk">' + I('alert-triangle', 'ic-sm') + '标为垃圾邮件</button>') +
+      (targets.length
+        ? '<div class="menu-sep"></div><div class="menu-label">文件夹</div>' +
+          targets.map((name) => '<button type="button" class="menu-item" role="menuitem" data-bulk="move" data-folder="' + esc(name) + '">' + I('folder', 'ic-sm') + '<span>' + esc(folderLeaf(name)) + '</span></button>').join('')
+        : '') +
+      '</div>';
     let html = '<span class="bulk-count">' + (S.scopeAll ? ('已选全部 ' + nSel + ' 封') : ('已选 ' + nSel + ' 封')) + '</span>' +
       '<button type="button" class="bulk-btn" data-bulk="read">' + I('check', 'ic-sm') + '标为已读</button>' +
       '<button type="button" class="bulk-btn" data-bulk="unread">' + I('mail', 'ic-sm') + '标为未读</button>' +
-      '<button type="button" class="bulk-btn" data-bulk="star">' + I('star', 'ic-sm') + '加星标</button>';
+      '<button type="button" class="bulk-btn" data-bulk="star">' + I('star', 'ic-sm') + '加星标</button>' +
+      (S.view !== 'archive' ? '<button type="button" class="bulk-btn" data-bulk="archive">' + I('archive', 'ic-sm') + '归档</button>' : '') +
+      '<button type="button" class="bulk-btn bulk-move-btn" data-bulk-menu="move" aria-haspopup="menu" aria-expanded="false">' + I('folder', 'ic-sm') + '移动到 ▾</button>' +
+      menu;
     if (canSelectAll) html += '<button type="button" class="bulk-btn bulk-scope" data-bulk="select-all-scope">选择全部 ' + S.messageTotal + ' 封</button>';
     html += '<span class="bulk-spacer"></span>' +
-      '<button type="button" class="bulk-btn danger" data-bulk="delete">' + I('trash', 'ic-sm') + '删除</button>' +
+      '<button type="button" class="bulk-btn danger" data-bulk="delete">' + I('trash', 'ic-sm') + (isTrash ? '永久删除' : '删除') + '</button>' +
       '<button type="button" class="bulk-btn bulk-close" data-bulk="clear" aria-label="取消选择" title="取消选择">' + I('x', 'ic-sm') + '</button>';
     bulkEl.innerHTML = html;
+  }
+
+  function moveFolderTargets() {
+    const names = [];
+    (S.overview.folders || []).forEach((f) => {
+      if (f.role !== 'custom') return;
+      if (S.accountId != null && Number(f.account_id) !== Number(S.accountId)) return;
+      if (S.view === 'folder' && S.folder === f.name && Number(S.accountId) === Number(f.account_id)) return;
+      if (!names.includes(f.name)) names.push(f.name);
+    });
+    return names;
+  }
+
+  function hideBulkMenu() {
+    const bar = $id('bulk-bar');
+    if (!bar) return;
+    const m = bar.querySelector('.bulk-menu');
+    if (m) m.hidden = true;
+    const b = bar.querySelector('[data-bulk-menu]');
+    if (b) b.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleBulkMenu(btn) {
+    const bar = $id('bulk-bar');
+    const m = bar ? bar.querySelector('.bulk-menu') : null;
+    if (!m) return;
+    const open = m.hidden;
+    m.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   function renderListHeader() {
@@ -565,6 +690,7 @@
     params.set('view', S.view);
     params.set('limit', String(limit));
     params.set('offset', String(offset));
+    if (S.view === 'folder' && S.folder) params.set('folder', S.folder);
     if (S.category) params.set('category', S.category);
     if (S.accountId != null) params.set('account_id', String(S.accountId));
     if (S.q) params.set('q', S.q);
@@ -678,6 +804,7 @@
         S.selectedId = null;
         S.detail = null;
         S.showImages = false;
+        S.readerPushed = false;
         document.body.classList.remove('reading');
         renderReader();
       }
@@ -741,6 +868,23 @@
         '<h3>未读邮件清零了</h3><p>所有邮件都已读。给自己泡杯茶，或者写一封新的邮件。</p>' +
         '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="compose">' + I('compose') + '写邮件</button></div></div>';
     }
+    if (S.view === 'folder') {
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
+        '<h3>「' + esc(folderLeaf(S.folder) || '文件夹') + '」里还没有邮件</h3><p>同步这个邮箱后，该文件夹里的邮件会出现在这里；也可以在收件箱里把邮件移动过来。</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button><button type="button" class="btn btn-secondary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+    }
+    if (S.view === 'sent' || S.view === 'archive' || S.view === 'junk' || S.view === 'trash') {
+      const info = {
+        sent: ['还没有已发送的邮件', '发出的邮件会保存在这里，并同步到服务器的已发送文件夹。'],
+        archive: ['归档里还没有邮件', '在收件箱里把处理完的邮件归档，让收件箱保持清爽。'],
+        junk: ['垃圾邮件文件夹是空的', '被标为垃圾的邮件会移到这里，可随时移回收件箱。'],
+        trash: ['废纸篓是空的', '删除的邮件会先移到这里；在废纸篓里再次删除才会彻底清除。'],
+      }[S.view];
+      const art = (S.view === 'trash' || S.view === 'junk') ? 'done' : 'default';
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt(art) + '</div>' +
+        '<h3>' + info[0] + '</h3><p>' + info[1] + '</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button><button type="button" class="btn btn-secondary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+    }
     if (S.category) {
       const c = CAT_MAP[S.category];
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('done') + '</div>' +
@@ -776,7 +920,7 @@
     const flagged = child ? !!item.flagged : itemFlagged(item);
     const thread = !child && isThreadItem(item) && (Number(item.thread_count) || 0) > 1;
     const sel = rowSelection(item, !!child);
-    const cat = CAT_MAP[item.category] || { label: item.category || '邮件', color: '#7e8277' };
+    const cat = catInfo(item.category);
     const sender = item.sender_name || item.sender_email || '未知发件人';
     const av = avatarStyle(sender + item.sender_email);
     const expanded = thread && item.thread_key && S.expandedThreads.has(item.thread_key);
@@ -858,6 +1002,13 @@
     else if (action === 'compose') XM.openCompose('new');
     else if (action === 'clear-search') clearSearch();
     else if (action === 'clear-filters') clearFilters();
+    else if (action === 'back-inbox') {
+      S.view = 'inbox';
+      S.folder = '';
+      S.category = '';
+      resetSelection();
+      loadMessages();
+    }
     else if (action === 'sync') manualSync();
     else if (action === 'load-more') loadMore();
     else if (action === 'retry-load') loadMessages();
@@ -873,6 +1024,7 @@
   function clearFilters() {
     S.accountId = null;
     S.category = '';
+    if (!INBOX_VIEWS.has(S.view)) { S.view = 'inbox'; S.folder = ''; }
     clearSearchSilent();
     resetSelection();
     loadMessages();
@@ -943,7 +1095,14 @@
     S.threadLoading[key] = true;
     delete S.threadErrors[key];
     try {
-      const res = await api('/api/messages?thread=' + encodeURIComponent(key) + '&limit=100');
+      const params = new URLSearchParams();
+      params.set('thread', key);
+      params.set('limit', '100');
+      params.set('view', S.view);
+      if (S.view === 'folder' && S.folder) params.set('folder', S.folder);
+      if (S.accountId != null) params.set('account_id', String(S.accountId));
+      if (S.q) params.set('q', S.q);
+      const res = await api('/api/messages?' + params.toString());
       S.threadChildren[key] = res.items || [];
     } catch (e) {
       S.threadChildren[key] = null;
@@ -1032,6 +1191,7 @@
     if (!findRow(id)) {
       // 不在当前列表：直接加载详情
       if (window.innerWidth <= 760) document.body.classList.add('reading');
+      pushReaderHistory();
       S.selectedId = id;
       S.showImages = false;
       S.readerError = '';
@@ -1264,6 +1424,7 @@
       '<span class="shortcut-hint"><kbd class="key">J</kbd><kbd class="key">K</kbd> 切换邮件</span>' +
       '<span class="shortcut-hint"><kbd class="key">S</kbd> 星标</span>' +
       '<span class="shortcut-hint"><kbd class="key">U</kbd> 已读 / 未读</span>' +
+      '<span class="shortcut-hint"><kbd class="key">E</kbd> 归档</span>' +
       '<span class="shortcut-hint"><kbd class="key">R</kbd> 回复</span>' +
       '<span class="shortcut-hint"><kbd class="key">C</kbd> 写邮件</span>' +
       '<span class="shortcut-hint"><kbd class="key">/</kbd> 搜索</span>' +
@@ -1284,6 +1445,50 @@
     if (ct.startsWith('image/')) return 'image';
     if (ct.includes('pdf') || ct.includes('word') || ct.includes('text') || fn.endsWith('.pdf') || fn.endsWith('.docx') || fn.endsWith('.txt')) return 'file-text';
     return 'file';
+  }
+
+  function attPreviewKind(att) {
+    const ct = String(att.content_type || '').toLowerCase();
+    const fn = String(att.filename || '').toLowerCase();
+    if (ct.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(fn)) return 'image';
+    if (ct === 'application/pdf' || ct.includes('pdf') || fn.endsWith('.pdf')) return 'pdf';
+    if (ct.startsWith('text/') || /\.(txt|md|csv|log|json)$/.test(fn)) return 'text';
+    return '';
+  }
+
+  function readerMoveTargets(d) {
+    const names = [];
+    (S.overview.folders || []).forEach((f) => {
+      if (f.role !== 'custom') return;
+      if (Number(f.account_id) !== Number(d.account_id)) return;
+      if (f.name === d.folder) return;
+      if (!names.includes(f.name)) names.push(f.name);
+    });
+    return names;
+  }
+
+  function readerMenuHtml(d, attachments) {
+    const role = d.folder_role || 'inbox';
+    const inJunk = role === 'junk' || (d.folder || '').toLowerCase() === 'junk';
+    let html = '<div class="reader-menu" role="menu" hidden>';
+    if (role !== 'archive') html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="archive">' + I('archive', 'ic-sm') + '归档</button>';
+    if (inJunk) html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="notjunk">' + I('inbox', 'ic-sm') + '移回收件箱</button>';
+    else html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="junk">' + I('alert-triangle', 'ic-sm') + '标为垃圾邮件</button>';
+    const targets = readerMoveTargets(d);
+    if (targets.length) {
+      html += '<div class="menu-sep"></div><div class="menu-label">移动到文件夹</div>';
+      targets.forEach((name) => {
+        html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="move" data-folder="' + esc(name) + '">' + I('folder', 'ic-sm') + '<span>' + esc(folderLeaf(name)) + '</span></button>';
+      });
+    }
+    html += '<div class="menu-sep"></div>' +
+      '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/raw" download>' + I('download', 'ic-sm') + '导出 .eml</a>' +
+      '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/print?images=' + (S.showImages ? 1 : 0) + '&theme=' + encodeURIComponent(XM.effectiveTheme()) + '" target="_blank" rel="noopener">' + I('printer', 'ic-sm') + '打印</a>';
+    if (attachments.length > 1) {
+      html += '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/attachments.zip" download>' + I('paperclip', 'ic-sm') + '全部附件（ZIP）</a>';
+    }
+    html += '</div>';
+    return html;
   }
 
   function renderReader() {
@@ -1308,7 +1513,7 @@
     const acc = d.account || accountById(d.account_id);
     const sender = d.sender_name || d.sender_email || '未知发件人';
     const av = avatarStyle(sender + d.sender_email);
-    const cat = CAT_MAP[d.category] || { label: d.category_label || '邮件', color: '#7e8277' };
+    const cat = catInfo(d.category, d.category_label);
     const attachments = (d.attachments || []).filter((a) => !a.inline);
     const avPrev = stepAvailability();
 
@@ -1329,7 +1534,12 @@
       '<span class="tb-sep"></span>' +
       '<button type="button" class="icon-btn' + (d.flagged ? ' active' : '') + '" data-reader-action="toggle-star" aria-label="星标" title="' + (d.flagged ? '取消星标' : '加星标') + '">' + I(d.flagged ? 'star-filled' : 'star') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-read" aria-label="已读状态" title="' + (d.seen ? '标为未读' : '标为已读') + '">' + I(d.seen ? 'mail-open' : 'mail') + '</button>' +
-      '<button type="button" class="icon-btn danger" data-reader-action="delete" aria-label="删除" title="删除">' + I('trash') + '</button>' +
+      '<button type="button" class="icon-btn" data-reader-action="archive" aria-label="归档" title="归档"' + ((d.folder_role || 'inbox') === 'archive' ? ' disabled' : '') + '>' + I('archive') + '</button>' +
+      '<span class="tb-more-wrap">' +
+      '<button type="button" class="icon-btn" data-reader-action="toggle-more" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" title="更多操作">' + I('more-horizontal') + '</button>' +
+      readerMenuHtml(d, attachments) +
+      '</span>' +
+      '<button type="button" class="icon-btn danger" data-reader-action="delete" aria-label="' + ((d.folder_role || 'inbox') === 'trash' ? '永久删除' : '删除') + '" title="' + ((d.folder_role || 'inbox') === 'trash' ? '永久删除' : '删除') + '">' + I('trash') + '</button>' +
       '</div></div>';
 
     html += '<div class="reader-head">';
@@ -1359,11 +1569,20 @@
 
     if (attachments.length) {
       html += '<div class="attachments">';
+      if (attachments.length > 1) {
+        html += '<div class="att-head"><span>附件 ' + attachments.length + ' 个</span>' +
+          '<a class="att-zip" href="/api/messages/' + d.id + '/attachments.zip" download title="打包下载全部附件">' + I('download', 'ic-sm') + '全部下载（ZIP）</a></div>';
+      }
       attachments.forEach((a) => {
-        html += '<a class="att-card" href="/api/messages/' + d.id + '/attachments/' + a.idx + '" download title="下载 ' + esc(a.filename) + '">' +
-          '<span class="att-ic">' + I(attIcon(a), 'ic-sm') + '</span>' +
-          '<span class="att-meta"><span class="att-name">' + esc(a.filename) + '</span><span class="att-size">' + esc(fmtSize(a.size)) + '</span></span>' +
-          '<span class="att-dl">' + I('download', 'ic-sm') + '</span></a>';
+        const kind = attPreviewKind(a);
+        const href = '/api/messages/' + d.id + '/attachments/' + a.idx;
+        const inner = '<span class="att-ic">' + I(attIcon(a), 'ic-sm') + '</span>' +
+          '<span class="att-meta"><span class="att-name">' + esc(a.filename) + '</span><span class="att-size">' + esc(fmtSize(a.size)) + '</span></span>';
+        const main = kind
+          ? '<a class="att-open" href="' + href + '" data-att-preview="' + a.idx + '" title="预览 ' + esc(a.filename) + '">' + inner + '</a>'
+          : '<a class="att-open" href="' + href + '" download title="下载 ' + esc(a.filename) + '">' + inner + '</a>';
+        html += '<div class="att-card">' + main +
+          '<a class="att-dl" href="' + href + '" download aria-label="下载 ' + esc(a.filename) + '" title="下载">' + I('download', 'ic-sm') + '</a></div>';
       });
       html += '</div>';
     }
@@ -1399,7 +1618,30 @@
     if (nextBtn) nextBtn.disabled = !av.next;
   }
 
-  function closeReader() {
+  function mobileReading() {
+    return window.innerWidth <= 760;
+  }
+
+  function pushReaderHistory() {
+    if (S.readerPushed || !mobileReading()) return;
+    try {
+      history.pushState({ xmailReader: 1 }, '');
+      S.readerPushed = true;
+    } catch (e) {
+      S.readerPushed = false;
+    }
+  }
+
+  function closeReader(opts) {
+    opts = opts || {};
+    if (!opts.fromHistory && !opts.skipHistory && S.readerPushed) {
+      S.readerPushed = false;
+      try {
+        history.back();
+        return;
+      } catch (e) { /* fall through and close */ }
+    }
+    S.readerPushed = false;
     S.selectedId = null;
     S.detail = null;
     S.showImages = false;
@@ -1438,13 +1680,17 @@
   function selectMessage(id) {
     id = Number(id);
     if (Number(S.selectedId) === id && (S.readerLoading || (S.detail && Number(S.detail.id) === id))) {
-      if (window.innerWidth <= 760) document.body.classList.add('reading');
+      if (window.innerWidth <= 760) {
+        document.body.classList.add('reading');
+        pushReaderHistory();
+      }
       return;
     }
     S.selectedId = id;
     S.showImages = false;
     S.readerError = '';
     document.body.classList.add('reading');
+    pushReaderHistory();
     closeSidebar();
     setActiveRow(id);
     loadDetail(id);
@@ -1462,6 +1708,7 @@
     updateReaderToolbar();
     if (!S.threaded && S.view === 'unread') removeLocalRows([id]);
     try {
+      markLocalChange();
       await api('/api/messages/action', { method: 'POST', body: { ids: [id], action: 'read' } });
     } catch (e) {
       if (e.status !== 401) toast(e.message || '标记已读失败', 'error', 4000);
@@ -1512,6 +1759,7 @@
       updateReaderToolbar();
     }
     try {
+      markLocalChange();
       await api('/api/messages/action', { method: 'POST', body: { ids: [id], action } });
     } catch (e) {
       if (e.status !== 401) toast(e.message || '操作失败', 'error', 4500);
@@ -1537,37 +1785,40 @@
     opts = opts || {};
     ids = (ids || []).map(Number).filter((n) => !Number.isNaN(n));
     if (!ids.length) return false;
-    if (action !== 'delete') {
+    if (action === 'move' && !opts.folder) {
+      toast('请选择目标文件夹', 'info', 2200);
+      return false;
+    }
+    const structural = STRUCTURAL_ACTIONS.has(action);
+    const permanent = action === 'delete' && S.view === 'trash';
+    if (!structural) {
       applyOptimistic(ids, action);
       renderSidebar();
       renderListHeader();
       updateReaderToolbar();
     }
     try {
-      await api('/api/messages/action', { method: 'POST', body: { ids, action } });
+      const body = { ids, action };
+      if (action === 'move') body.folder = opts.folder || '';
+      markLocalChange();
+      await api('/api/messages/action', { method: 'POST', body });
     } catch (e) {
       if (e.status !== 401) toast(e.message || '操作失败', 'error', 5000);
       await refreshAfterMutation();
       return false;
     }
     if (!opts.silent) {
-      const n = ids.length;
-      const msg = action === 'delete' ? ('已删除 ' + n + ' 封邮件') :
-        action === 'read' ? ('已标为已读 ' + n + ' 封') :
-        action === 'unread' ? ('已标为未读 ' + n + ' 封') :
-        action === 'star' ? ('已加星标 ' + n + ' 封') :
-        action === 'unstar' ? ('已取消星标 ' + n + ' 封') : '操作完成';
-      toast(msg, 'success', 2200);
+      toast(actionDoneText(action, ids.length, opts.folder, permanent), 'success', 2200);
     }
-    if (action === 'delete') {
-      if (ids.includes(Number(S.selectedId))) closeReader();
+    if (structural) {
+      if (ids.includes(Number(S.selectedId))) closeReader({ skipHistory: true });
       ids.forEach((id) => { S.selectedIds.delete(id); S.excludedIds.delete(id); });
     }
     if (S.threaded) {
       await refreshLoaded();
     } else {
       let remove = false;
-      if (action === 'delete') remove = true;
+      if (structural) remove = true;
       else if (action === 'read' && S.view === 'unread') remove = true;
       else if (action === 'unstar' && S.view === 'starred') remove = true;
       if (remove) removeLocalRows(ids);
@@ -1578,13 +1829,14 @@
   }
   XM.doAction = doAction;
 
-  async function runScopeAction(action) {
+  async function runScopeAction(action, folder) {
     const initial = selectedCount();
     S.bulkBusy = true;
     S.bulkProgress = { done: 0, total: initial, action };
     renderListHeader();
     const scope = {
       view: S.view,
+      folder: S.view === 'folder' ? (S.folder || '') : '',
       category: S.category || '',
       account_id: S.accountId != null ? S.accountId : null,
       q: S.q || '',
@@ -1594,7 +1846,10 @@
     let complete = false;
     try {
       for (let round = 0; round < 100; round++) {
-        const res = await api('/api/messages/action', { method: 'POST', body: { action, scope }, timeout: 120000 });
+        const body = { action, scope };
+        if (action === 'move') body.folder = folder || '';
+        markLocalChange();
+        const res = await api('/api/messages/action', { method: 'POST', body, timeout: 120000 });
         const n = Number(res.updated) || 0;
         updated += n;
         if (S.bulkProgress) S.bulkProgress.done = updated;
@@ -1610,32 +1865,37 @@
     S.bulkProgress = null;
     clearSelection();
     if (updated) {
-      const msg = action === 'delete' ? ('已删除 ' + updated + ' 封邮件') :
-        action === 'read' ? ('已标为已读 ' + updated + ' 封') :
-        action === 'unread' ? ('已标为未读 ' + updated + ' 封') :
-        action === 'star' ? ('已加星标 ' + updated + ' 封') : '操作完成';
+      const msg = actionDoneText(action, updated, folder, S.view === 'trash');
       toast(msg + (complete ? '' : '（未全部完成）'), complete ? 'success' : 'info', 2800);
+      if (STRUCTURAL_ACTIONS.has(action) && S.detail) closeReader({ skipHistory: true });
     } else if (!complete) {
       toast('没有可处理的邮件', 'info', 2200);
     }
     await refreshAfterMutation();
   }
 
-  async function runBulk(action) {
+  async function runBulk(action, folder) {
     if (S.bulkBusy) return;
     const count = selectedCount();
     if (!count) return;
+    if (action === 'move' && !folder) {
+      toast('请选择目标文件夹', 'info', 2200);
+      return;
+    }
     if (S.scopeAll) {
+      const permanent = S.view === 'trash';
       if (action === 'delete') {
         const ok = await confirmDialog({
-          title: '删除全部 ' + count + ' 封邮件？',
-          message: '将按当前筛选范围分批移至垃圾箱（每次最多 200 封），此操作不可撤销。',
-          confirmText: '全部移至垃圾箱',
+          title: (permanent ? '永久删除全部 ' : '删除全部 ') + count + ' 封邮件？',
+          message: permanent
+            ? '将按当前筛选范围分批彻底删除（每次最多 200 封），此操作无法恢复。'
+            : '将按当前筛选范围分批移至废纸篓（每次最多 200 封）；在废纸篓中再次删除才会彻底清除。',
+          confirmText: permanent ? '全部永久删除' : '全部移至废纸篓',
           danger: true,
         });
         if (!ok) return;
       }
-      await runScopeAction(action);
+      await runScopeAction(action, folder);
       return;
     }
     const ids = Array.from(S.selectedIds);
@@ -1645,7 +1905,7 @@
       renderListHeader();
       return;
     }
-    const ok = await doAction(ids, action);
+    const ok = await doAction(ids, action, { folder });
     if (ok) clearSelection();
   }
 
@@ -1653,10 +1913,15 @@
     ids = (ids || []).map(Number).filter((n) => !Number.isNaN(n));
     const n = ids.length;
     if (!n) return false;
+    const permanent = S.view === 'trash';
     const ok = await confirmDialog({
-      title: n > 1 ? ('删除选中的 ' + n + ' 封邮件？') : '删除这封邮件？',
-      message: '邮件会被移至邮箱的垃圾箱文件夹。演示账户的邮件只从本地移除。',
-      confirmText: '移至垃圾箱',
+      title: permanent
+        ? (n > 1 ? ('永久删除选中的 ' + n + ' 封邮件？') : '永久删除这封邮件？')
+        : (n > 1 ? ('删除选中的 ' + n + ' 封邮件？') : '删除这封邮件？'),
+      message: permanent
+        ? '邮件将从邮箱服务器和本地缓存中彻底删除，无法恢复。'
+        : '邮件会被移至废纸篓文件夹；在废纸篓中再次删除会彻底清除。',
+      confirmText: permanent ? '永久删除' : '移至废纸篓',
       danger: true,
     });
     if (!ok) return false;
@@ -1680,6 +1945,98 @@
     } catch (e) {
       if (e.status !== 401) toast(e.message || '加载图片失败', 'error', 3500);
     }
+  }
+
+  function revokePreviewUrl() {
+    if (S.attPreviewUrl && window.URL && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(S.attPreviewUrl); } catch (e) { /* ignore */ }
+    }
+    S.attPreviewUrl = '';
+  }
+
+  function closeAttachmentPreview() {
+    revokePreviewUrl();
+    closeModal();
+  }
+  XM.closeAttachmentPreview = closeAttachmentPreview;
+
+  async function openAttachmentPreview(id, idx) {
+    const d = S.detail;
+    if (!d || Number(d.id) !== Number(id)) return;
+    const att = (d.attachments || []).find((a) => Number(a.idx) === Number(idx));
+    if (!att) return;
+    const kind = attPreviewKind(att) || 'file';
+    const href = '/api/messages/' + d.id + '/attachments/' + att.idx;
+    const html = '<div class="modal-backdrop" data-preview-backdrop>' +
+      '<div class="modal preview-modal" role="dialog" aria-modal="true" aria-label="附件预览">' +
+      '<div class="modal-head"><div class="preview-head-text"><h3 class="preview-title">' + esc(att.filename || '附件') + '</h3>' +
+      '<p class="sub">' + esc(fmtSize(att.size)) + ' · ' + esc(att.content_type || '') + '</p></div>' +
+      '<div class="preview-head-actions">' +
+      '<a class="btn btn-secondary btn-sm" href="' + href + '" download>' + I('download', 'ic-sm') + '下载</a>' +
+      '<button type="button" class="modal-close" data-preview-close aria-label="关闭">' + I('x') + '</button>' +
+      '</div></div>' +
+      '<div class="preview-body" id="att-preview-body"><div class="preview-loading">' + I('loader', 'ic-sm spin') + '<span>正在加载预览…</span></div></div>' +
+      '</div></div>';
+    closeModal();
+    openModal(html, 'preview');
+    try {
+      const resp = await fetch(href, { credentials: 'same-origin' });
+      if (!resp.ok) throw new Error('加载附件失败（' + resp.status + '）');
+      const blob = await resp.blob();
+      if (S.modalType !== 'preview') return;
+      const body = $id('att-preview-body');
+      if (!body) return;
+      if (kind === 'text') {
+        if (blob.size > 5 * 1024 * 1024) throw new Error('文本附件较大，请下载后查看');
+        const full = await blob.text();
+        const pre = document.createElement('pre');
+        pre.textContent = full.length > 300000 ? full.slice(0, 300000) + '\n…（仅预览前部内容，完整内容请下载）' : full;
+        body.innerHTML = '';
+        body.appendChild(pre);
+      } else if (kind === 'image') {
+        if (blob.size > 25 * 1024 * 1024) throw new Error('图片较大，请下载后查看');
+        revokePreviewUrl();
+        S.attPreviewUrl = URL.createObjectURL(blob);
+        const img = document.createElement('img');
+        img.alt = att.filename || '图片';
+        img.src = S.attPreviewUrl;
+        body.innerHTML = '';
+        body.appendChild(img);
+      } else if (kind === 'pdf') {
+        if (blob.size > 30 * 1024 * 1024) throw new Error('PDF 较大，请下载后查看');
+        revokePreviewUrl();
+        S.attPreviewUrl = URL.createObjectURL(blob);
+        const frame = document.createElement('iframe');
+        frame.title = att.filename || 'PDF 预览';
+        frame.src = S.attPreviewUrl;
+        body.innerHTML = '';
+        body.appendChild(frame);
+      } else {
+        body.innerHTML = '<div class="preview-loading"><span>此类型暂不支持在线预览，请下载后查看。</span></div>';
+      }
+    } catch (e) {
+      if (S.modalType !== 'preview') return;
+      const body = $id('att-preview-body');
+      if (body) body.innerHTML = '<div class="preview-loading"><span>' + esc(e.message || '预览失败') + '</span></div>';
+    }
+  }
+
+  function closeReaderMenu() {
+    const pane = $id('reader-pane');
+    if (!pane) return;
+    const menu = pane.querySelector('.reader-menu');
+    if (menu) menu.hidden = true;
+    const btn = pane.querySelector('[data-reader-action="toggle-more"]');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleReaderMenu(btn) {
+    const wrap = btn.closest('.tb-more-wrap');
+    const menu = wrap ? wrap.querySelector('.reader-menu') : null;
+    if (!menu) return;
+    const open = menu.hidden;
+    menu.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   let themeRefetchSeq = 0;
@@ -1716,6 +2073,16 @@
     if (action === 'forward') { XM.openCompose('forward', d); return; }
     if (action === 'toggle-star') { toggleFlag(d.id, 'star'); return; }
     if (action === 'toggle-read') { toggleFlag(d.id, 'read'); return; }
+    if (action === 'toggle-more') { toggleReaderMenu(el); return; }
+    if (action === 'archive') { closeReaderMenu(); doAction([d.id], 'archive'); return; }
+    if (action === 'junk') { closeReaderMenu(); doAction([d.id], 'junk'); return; }
+    if (action === 'notjunk') { closeReaderMenu(); doAction([d.id], 'notjunk'); return; }
+    if (action === 'move') {
+      const folder = el.dataset.folder || '';
+      closeReaderMenu();
+      if (folder) doAction([d.id], 'move', { folder });
+      return;
+    }
     if (action === 'delete') { confirmDelete([d.id]); return; }
     if (action === 'copy-code') { copyText(d.code_value, '验证码已复制'); return; }
     if (action === 'show-images') { showImages(); return; }
@@ -1802,6 +2169,7 @@
         }
         if (e.target.closest('[data-clear-account]')) {
           S.accountId = null;
+          if (S.view === 'folder') { S.view = 'inbox'; S.folder = ''; }
           resetSelection();
           loadMessages();
           return;
@@ -1809,6 +2177,8 @@
         if (e.target.closest('[data-clear-search]')) { clearSearch(); return; }
         const tool = e.target.closest('[data-tool]');
         if (tool && tool.dataset.tool === 'toggle-threads') { toggleThreadsPref(); return; }
+        const menuBtn = e.target.closest('[data-bulk-menu]');
+        if (menuBtn) { toggleBulkMenu(menuBtn); return; }
         const bulkBtn = e.target.closest('[data-bulk]');
         if (bulkBtn) {
           const action = bulkBtn.dataset.bulk;
@@ -1822,7 +2192,8 @@
             if (XM.announce) XM.announce('已选择全部 ' + selectedCount() + ' 封邮件');
             return;
           }
-          await runBulk(action);
+          hideBulkMenu();
+          await runBulk(action, bulkBtn.dataset.folder || '');
         }
       });
       listHead.addEventListener('change', (e) => {
@@ -1833,6 +2204,7 @@
     const listEl = $id('message-list');
     if (listEl) {
       listEl.addEventListener('click', (e) => {
+        if (Date.now() < swipeSuppressClickUntil) { e.preventDefault(); e.stopPropagation(); return; }
         if (e.target.closest('.row-check')) return;
         const tgl = e.target.closest('[data-thread-toggle]');
         if (tgl) {
@@ -1900,17 +2272,142 @@
           if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 180) loadMore();
         });
       });
+
+      /* 触屏滑动手势：右滑加星标，左滑归档 */
+      let swipe = null;
+      const clearSwipeVisual = (s) => {
+        if (!s) return;
+        s.row.style.transform = '';
+        s.row.classList.remove('swiping', 'swipe-star', 'swipe-archive');
+      };
+      listEl.addEventListener('touchstart', (e) => {
+        swipe = null;
+        if (e.touches.length !== 1) return;
+        if (e.target.closest('button, a, input, select, textarea, label')) return;
+        const row = e.target.closest('.msg-row');
+        if (!row || !listEl.contains(row)) return;
+        const t = e.touches[0];
+        swipe = { row, id: Number(row.dataset.id), x: t.clientX, y: t.clientY, dx: 0, axis: '', active: false };
+      }, { passive: true });
+      listEl.addEventListener('touchmove', (e) => {
+        if (!swipe) return;
+        const t = e.touches[0];
+        const dx = t.clientX - swipe.x;
+        const dy = t.clientY - swipe.y;
+        if (!swipe.axis) {
+          if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.3) swipe.axis = 'x';
+          else if (Math.abs(dy) > 8) { swipe = null; return; }
+          else return;
+        }
+        if (swipe.axis !== 'x') return;
+        if (e.cancelable) e.preventDefault();
+        swipe.active = true;
+        const max = 112;
+        const dist = Math.sign(dx) * Math.min(max, Math.abs(dx) * (Math.abs(dx) < max ? 1 : 0.4));
+        swipe.dx = dist;
+        swipe.row.style.transform = 'translateX(' + dist + 'px)';
+        swipe.row.classList.add('swiping');
+        swipe.row.classList.toggle('swipe-star', dist > 0);
+        swipe.row.classList.toggle('swipe-archive', dist < 0);
+      }, { passive: false });
+      const endSwipe = () => {
+        if (!swipe) return;
+        const s = swipe;
+        swipe = null;
+        clearSwipeVisual(s);
+        if (!s.active || Math.abs(s.dx) < 64) return;
+        swipeSuppressClickUntil = Date.now() + 400;
+        if (s.dx < 0) {
+          if (S.view === 'archive') return;
+          doAction([s.id], 'archive');
+        } else {
+          toggleFlag(s.id, 'star');
+        }
+      };
+      listEl.addEventListener('touchend', endSwipe, { passive: true });
+      listEl.addEventListener('touchcancel', () => {
+        if (!swipe) return;
+        clearSwipeVisual(swipe);
+        swipe = null;
+      }, { passive: true });
     }
 
     const reader = $id('reader-pane');
     if (reader) {
       reader.addEventListener('click', (e) => {
+        const prev = e.target.closest('[data-att-preview]');
+        if (prev) {
+          e.preventDefault();
+          if (S.detail) openAttachmentPreview(Number(S.detail.id), Number(prev.dataset.attPreview));
+          return;
+        }
+        if (e.target.closest('.reader-menu a.menu-item')) closeReaderMenu();
         const btn = e.target.closest('[data-reader-action]');
         if (btn) handleReaderAction(btn.dataset.readerAction, btn);
       });
     }
+
+    const modalRoot = $id('modal-root');
+    if (modalRoot && !modalRoot.dataset.previewBound) {
+      modalRoot.dataset.previewBound = '1';
+      modalRoot.addEventListener('click', (e) => {
+        if (S.modalType !== 'preview') return;
+        if ((e.target.classList && e.target.classList.contains('modal-backdrop')) || e.target.closest('[data-preview-close]')) closeAttachmentPreview();
+      });
+    }
+
+    window.addEventListener('popstate', () => {
+      if (document.body.classList.contains('reading')) {
+        S.readerPushed = false;
+        closeReader({ fromHistory: true });
+      }
+    });
+
+    if (!bulkMenuOutsideBound) {
+      bulkMenuOutsideBound = true;
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest || !e.target.closest('#bulk-bar')) hideBulkMenu();
+        if (!e.target.closest || (!e.target.closest('.tb-more-wrap') && !e.target.closest('.reader-menu'))) closeReaderMenu();
+      });
+    }
   }
   XM.bindApp = bindApp;
+
+  function currentTargetIds() {
+    if (S.selectedId == null) return [];
+    const id = Number(S.selectedId);
+    const loc = findRow(id);
+    if (loc && !loc.child && isThreadItem(loc.item)) return summaryIds(loc.item);
+    return [id];
+  }
+
+  function archiveCurrent() {
+    if (S.selectedId == null || S.view === 'archive') return false;
+    doAction([Number(S.selectedId)], 'archive');
+    return true;
+  }
+
+  function deleteCurrent() {
+    if (S.selectedId == null) return false;
+    if (S.view === 'trash') { confirmDelete([Number(S.selectedId)]); return true; }
+    doAction([Number(S.selectedId)], 'delete');
+    return true;
+  }
+
+  function toggleSelectCurrent() {
+    if (S.selectedId == null) return false;
+    const ids = currentTargetIds();
+    if (!ids.length) return false;
+    const allSel = ids.every((x) => isSelected(x));
+    setIdsSelected(ids, !allSel);
+    syncSelectionDom();
+    renderListHeader();
+    if (XM.announce) XM.announce(allSel ? '已取消选择' : '已选择邮件');
+    return true;
+  }
+  XM.archiveCurrent = archiveCurrent;
+  XM.deleteCurrent = deleteCurrent;
+  XM.toggleSelectCurrent = toggleSelectCurrent;
 
   XM.onAppReady = async function () {
     syncSidebarA11y();

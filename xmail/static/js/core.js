@@ -23,6 +23,11 @@
     unread: { label: '未读', icon: 'mail' },
     starred: { label: '星标', icon: 'star' },
     attachments: { label: '有附件', icon: 'paperclip' },
+    sent: { label: '已发送', icon: 'send' },
+    archive: { label: '归档', icon: 'archive' },
+    junk: { label: '垃圾邮件', icon: 'alert-triangle' },
+    trash: { label: '废纸篓', icon: 'trash' },
+    folder: { label: '文件夹', icon: 'folder' },
   };
 
   const AVATAR_PALETTE = [
@@ -37,6 +42,7 @@
     overview: { accounts: [], counts: {}, categories: {}, sync: { syncing: [], errors: {} } },
     overviewSig: '',
     view: 'inbox',
+    folder: '',
     category: '',
     accountId: null,
     q: '',
@@ -74,6 +80,10 @@
     settingsOpen: false,
     settingsTab: 'accounts',
     settingsData: { oauth: null, loading: false, error: '' },
+    settingsRules: null,
+    settingsRulesError: '',
+    settingsRuleEdit: null,
+    settingsRuleProgress: '',
     manualSync: false,
     syncedErrors: new Set(),
     sidebarOpen: false,
@@ -81,6 +91,11 @@
     pollTimer: null,
     pollInFlight: false,
     searchTimer: null,
+    eventSource: null,
+    eventRefreshTimer: null,
+    localChangeAt: 0,
+    readerPushed: false,
+    attPreviewUrl: '',
   });
 
   XM.I = I;
@@ -193,12 +208,17 @@
   }
   XM.ensurePrefix = ensurePrefix;
 
+  function foldersSig(ov) {
+    return (ov.folders || []).map((f) => [f.account_id, f.name, f.total, f.unread]);
+  }
+
   function overviewSig(ov) {
     try {
       return JSON.stringify([
         ov.counts, ov.categories,
         (ov.accounts || []).map((a) => [a.id, a.unread, a.total, a.last_sync_at, a.last_error, a.enabled, a.syncing]),
         (ov.sync && ov.sync.syncing) || [],
+        foldersSig(ov),
         ov.latest_inbox ? ov.latest_inbox.id : null,
       ]);
     } catch (e) { return String(Date.now()); }
@@ -210,6 +230,7 @@
     return JSON.stringify([
       ov.counts, ov.categories,
       (ov.accounts || []).map((a) => [a.id, a.unread, a.total]),
+      ov.folders || [],
       ov.latest_inbox ? ov.latest_inbox.id : null,
     ]);
   }
@@ -455,10 +476,17 @@
 
   /* ---------- 会话过期 / 退出清理 ---------- */
   function resetUiForAuthLoss() {
+    stopEventStream();
     clearTimeout(S.pollTimer);
     S.pollTimer = null;
     clearTimeout(S.searchTimer);
     S.searchTimer = null;
+    clearTimeout(S.eventRefreshTimer);
+    S.eventRefreshTimer = null;
+    if (S.attPreviewUrl && window.URL && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(S.attPreviewUrl); } catch (e) { /* ignore */ }
+    }
+    S.attPreviewUrl = '';
     if (S.listAbort) {
       try { S.listAbort.abort(); } catch (e) { /* ignore */ }
       S.listAbort = null;
@@ -475,6 +503,16 @@
     S.wizard = null;
     S.settingsOpen = false;
     S.settingsData = { oauth: null, loading: false, error: '' };
+    S.settingsRules = null;
+    S.settingsRulesError = '';
+    S.settingsRuleEdit = null;
+    S.settingsRuleProgress = '';
+    S.view = 'inbox';
+    S.folder = '';
+    S.category = '';
+    S.accountId = null;
+    S.readerPushed = false;
+    S.localChangeAt = 0;
     S.detail = null;
     S.selectedId = null;
     S.showImages = false;
@@ -511,6 +549,7 @@
     if (!login) return;
     if (app) app.hidden = true;
     login.hidden = false;
+    document.title = 'X-Mail · 聚合邮箱';
     document.body.classList.remove('reading');
     const inp = $id('login-' + AUTH_PW);
     if (inp) setTimeout(() => inp.focus(), 40);
@@ -611,9 +650,11 @@
 
   let faviconCurrent = '';
   function updateFavicon(unread) {
+    const nUnread = Math.max(0, Number(unread) || 0);
+    document.title = (nUnread > 0 ? '(' + nUnread + ') ' : '') + 'X-Mail · 聚合邮箱';
     const link = document.querySelector('link[rel="icon"]');
     if (!link) return;
-    const n = Math.max(0, Number(unread) || 0);
+    const n = nUnread;
     let href = '/static/favicon.svg';
     if (n > 0) {
       const label = n > 99 ? '99+' : String(n);
@@ -729,6 +770,65 @@
     try { window.history.replaceState({}, '', window.location.pathname); } catch (e) { /* ignore */ }
   }
 
+  /* ---------- 实时事件（SSE，失败时退回轮询） ---------- */
+  function markLocalChange() {
+    S.localChangeAt = Date.now();
+  }
+  XM.markLocalChange = markLocalChange;
+
+  function scheduleEventRefresh() {
+    if (S.eventRefreshTimer) return;
+    S.eventRefreshTimer = setTimeout(async () => {
+      S.eventRefreshTimer = null;
+      if (!S.auth || !S.auth.authenticated) return;
+      try { await pollOverview(); } catch (e) { /* ignore */ }
+      schedulePoll();
+    }, 350);
+  }
+
+  function handleServerEvent(msg) {
+    if (!msg || !msg.kind) return;
+    if (msg.kind === 'sync') {
+      if (msg.ok && Number(msg.fetched) > 0) scheduleEventRefresh();
+      return;
+    }
+    if (msg.kind === 'change') {
+      if (msg.scope === 'messages') {
+        if (Date.now() - S.localChangeAt < 1200) return;
+        scheduleEventRefresh();
+      } else if (msg.scope === 'rules') {
+        if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && !S.settingsRuleProgress && XM.reloadSettingsRules) {
+          XM.reloadSettingsRules();
+        }
+      }
+    }
+  }
+
+  function startEventStream() {
+    if (typeof EventSource === 'undefined' || S.eventSource) return;
+    try {
+      const es = new EventSource('/api/events');
+      S.eventSource = es;
+      es.addEventListener('update', (ev) => {
+        let msg = null;
+        try { msg = JSON.parse(ev.data); } catch (e) { return; }
+        handleServerEvent(msg);
+      });
+      es.onerror = () => { /* 浏览器按 retry 自动重连，期间仍由轮询兜底 */ };
+    } catch (e) {
+      S.eventSource = null;
+    }
+  }
+
+  function stopEventStream() {
+    if (S.eventSource) {
+      try { S.eventSource.close(); } catch (e) { /* ignore */ }
+      S.eventSource = null;
+    }
+  }
+  XM.startEventStream = startEventStream;
+  XM.stopEventStream = stopEventStream;
+
   function hasSyncing(ov) {
     return !!(ov && ov.sync && ov.sync.syncing && ov.sync.syncing.length);
   }
@@ -750,6 +850,7 @@
     updateFavicon((S.overview.counts || {}).unread || 0);
     notifyBaseline(S.overview);
     bindOfflineBanner();
+    startEventStream();
     if (XM.onAppReady) await XM.onAppReady();
     handleOAuthReturn();
     if (!S.visibilityBound) {
