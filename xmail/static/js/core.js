@@ -49,6 +49,7 @@
     items: [],
     total: 0,
     messageTotal: 0,
+    unreadTotal: 0,
     categoryCounts: {},
     limit: 40,
     selectedId: null,
@@ -524,6 +525,7 @@
     S.selectedIds = new Set();
     S.excludedIds = new Set();
     S.scopeAll = false;
+    S.unreadTotal = 0;
     S.expandedThreads = new Set();
     S.threaded = false;
     S.threadChildren = {};

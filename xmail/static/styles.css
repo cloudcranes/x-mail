@@ -609,6 +609,12 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
 .tool-btn { display: inline-flex; align-items: center; gap: 4px; height: 25px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--ink-3); font-size: 11.5px; font-weight: 550; white-space: nowrap; transition: background .14s, color .14s, border-color .14s; }
 .tool-btn:hover { background: var(--paper-2); color: var(--ink); }
 .tool-btn.on { background: var(--accent-soft); border-color: #cfe1d6; color: #1f5d4d; }
+.tool-read-all.has-unread { color: var(--accent); border-color: #cfe1d6; background: var(--accent-softer); }
+.tool-read-all.has-unread:hover { background: var(--accent-soft); color: var(--accent); }
+.tool-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--paper-2); color: var(--ink-2); font-size: 10.5px; font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums; }
+.tool-read-all.has-unread .tool-count { background: var(--accent-soft); color: var(--accent); }
+.tool-btn:disabled { opacity: .48; cursor: default; }
+.tool-btn:disabled:hover { background: transparent; color: var(--ink-3); }
 .bulk-bar .bulk-btn.bulk-scope { color: #f3d6a4; font-weight: 620; }
 .bulk-bar .bulk-btn.bulk-scope:hover { background: rgba(230, 178, 122, .2); color: #ffe6bd; }
 .bulk-bar .bulk-spin { display: inline-flex; vertical-align: -3px; margin-right: 5px; }
@@ -911,6 +917,7 @@ html[data-theme="dark"] .cat-badge.cat-social { color: #c9b1e8; }
 html[data-theme="dark"] .cat-badge.cat-sent { color: var(--ink-3); }
 html[data-theme="dark"] .thread-count { color: #8bd6ba; }
 html[data-theme="dark"] .tool-btn.on { background: var(--accent-soft); border-color: #2f5a4c; color: #9fe0c8; }
+html[data-theme="dark"] .tool-read-all.has-unread { border-color: #2f5a4c; }
 html[data-theme="dark"] .skel { background: linear-gradient(90deg, #1d2823 25%, #26332d 50%, #1d2823 75%); background-size: 840px 100%; }
 html[data-theme="dark"] .reader-empty { background: radial-gradient(90% 70% at 50% 30%, #19241f 0%, var(--paper) 70%); }
 html[data-theme="dark"] .tb-btn.primary { background: var(--accent-soft); color: #9fe0c8; }

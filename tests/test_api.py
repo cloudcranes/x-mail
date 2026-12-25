@@ -246,7 +246,7 @@ def test_messages_list_detail_attachment_and_actions(web):
     )
 
     data = s.get(web.base + "/api/messages").json()
-    assert data["total"] == 4 and data["view"] == "inbox" and data["offset"] == 0
+    assert data["total"] == 4 and data["unread_total"] == 1 and data["view"] == "inbox" and data["offset"] == 0
     items = data["items"]
     assert [i["id"] for i in items] == [m_attach, m_code, m_bill, m_promo]
     assert [i["category"] for i in items] == ["important", "code", "bill", "promo"]
@@ -255,14 +255,19 @@ def test_messages_list_detail_attachment_and_actions(web):
     assert items[3]["flagged"] is True
     assert data["category_counts"] == {"important": 1, "code": 1, "bill": 1, "notice": 0, "promo": 1, "social": 0}
 
-    assert [i["id"] for i in s.get(web.base + "/api/messages?view=unread").json()["items"]] == [m_code]
+    un = s.get(web.base + "/api/messages?view=unread").json()
+    assert [i["id"] for i in un["items"]] == [m_code] and un["unread_total"] == 1
+    assert s.get(web.base + "/api/messages?view=starred").json()["unread_total"] == 0
+    assert s.get(web.base + "/api/messages?view=attachments").json()["unread_total"] == 0
     assert [i["id"] for i in s.get(web.base + "/api/messages?view=starred").json()["items"]] == [m_promo]
     assert [i["id"] for i in s.get(web.base + "/api/messages?view=attachments").json()["items"]] == [m_attach]
     cat = s.get(web.base + "/api/messages?category=code").json()
-    assert cat["total"] == 1 and [i["id"] for i in cat["items"]] == [m_code]
+    assert cat["total"] == 1 and cat["unread_total"] == 1 and [i["id"] for i in cat["items"]] == [m_code]
+    assert s.get(web.base + "/api/messages?category=bill").json()["unread_total"] == 0
     assert sum(cat["category_counts"].values()) == 4
 
     assert [i["id"] for i in s.get(web.base + "/api/messages?q=发票").json()["items"]] == [m_bill]
+    assert s.get(web.base + "/api/messages?q=发票").json()["unread_total"] == 0
     assert [i["id"] for i in s.get(web.base + "/api/messages?q=发票+已开具").json()["items"]] == [m_bill]
     assert s.get(web.base + "/api/messages?q=example.com").json()["total"] == 4
     assert s.get(web.base + "/api/messages?q=%25").json()["total"] == 0
@@ -304,8 +309,10 @@ def test_messages_list_detail_attachment_and_actions(web):
     act = lambda ids, action: s.post(web.base + "/api/messages/action", json={"ids": ids, "action": action})
     assert act([m_code], "read").json() == {"ok": True, "updated": 1}
     assert s.get(web.base + f"/api/messages/{m_code}").json()["seen"] is True
+    assert s.get(web.base + "/api/messages").json()["unread_total"] == 0
     assert act([m_code], "unread").json()["updated"] == 1
     assert s.get(web.base + f"/api/messages/{m_code}").json()["seen"] is False
+    assert s.get(web.base + "/api/messages").json()["unread_total"] == 1
     assert act([m_code], "star").json()["updated"] == 1
     assert s.get(web.base + f"/api/messages/{m_code}").json()["flagged"] is True
     assert act([m_code], "unstar").json()["updated"] == 1
@@ -578,6 +585,11 @@ def test_search_operators_scope_actions_and_contacts(web):
     assert r.json() == {"ok": True, "updated": 1, "remaining": 0}
     assert s.get(web.base + f"/api/messages/{m4}").json()["seen"] is True
     assert s.post(web.base + "/api/messages/action", json={"action": "read", "scope": "bad"}).status_code == 400
+    # 分类也是范围过滤条件，只处理该分类内的邮件
+    r = s.post(web.base + "/api/messages/action", json={"action": "read", "scope": {"view": "inbox", "category": "bill"}})
+    assert r.json() == {"ok": True, "updated": 1, "remaining": 0}
+    assert s.get(web.base + f"/api/messages/{m3}").json()["seen"] is True
+    assert s.get(web.base + f"/api/messages/{m1}").json()["seen"] is False
 
     # 200 上限与 remaining
     now = svc.db.now()
@@ -592,7 +604,33 @@ def test_search_operators_scope_actions_and_contacts(web):
     assert first == {"ok": True, "updated": 200, "remaining": 5}
     second = s.post(web.base + "/api/messages/action", json={"action": "read", "scope": scope}).json()
     assert second == {"ok": True, "updated": 5, "remaining": 0}
-    assert s.get(web.base + "/api/messages", params={"q": "subject:批量"}).json()["total"] == 205
+    bulk_list = s.get(web.base + "/api/messages", params={"q": "subject:批量"}).json()
+    assert bulk_list["total"] == 205 and bulk_list["unread_total"] == 0
+
+    # 直选 ID 不再截断到前 200 封，去重后全部处理
+    bulk_ids = [int(r["id"]) for r in svc.db.query("SELECT id FROM messages WHERE sender_email='bulk@example.com' ORDER BY id")]
+    assert len(bulk_ids) == 205
+    r = s.post(web.base + "/api/messages/action", json={"action": "unread", "ids": bulk_ids})
+    assert r.json() == {"ok": True, "updated": 205}
+    assert s.get(web.base + "/api/messages", params={"q": "subject:批量"}).json()["unread_total"] == 205
+    r = s.post(web.base + "/api/messages/action", json={"action": "read", "ids": bulk_ids + bulk_ids[:5]})
+    assert r.json() == {"ok": True, "updated": 205}
+    assert s.get(web.base + "/api/messages", params={"q": "subject:批量"}).json()["unread_total"] == 0
+    assert s.post(web.base + "/api/messages/action", json={"action": "read", "ids": list(range(1, 5002))}).status_code == 400
+
+    # exclude_ids 超过 500 个也不会被截断；超过上限显式报错
+    svc.db.execute("UPDATE messages SET seen=0 WHERE id IN (?, ?)", (m1, m4))
+    exclude_many = list(range(900000, 900550)) + [m4]
+    r = s.post(web.base + "/api/messages/action", json={
+        "action": "read", "scope": {"view": "inbox", "q": "from:alice", "exclude_ids": exclude_many},
+    })
+    assert r.json() == {"ok": True, "updated": 1, "remaining": 0}
+    assert s.get(web.base + f"/api/messages/{m1}").json()["seen"] is True
+    assert s.get(web.base + f"/api/messages/{m4}").json()["seen"] is False
+    too_many = s.post(web.base + "/api/messages/action", json={
+        "action": "read", "scope": {"view": "inbox", "q": "from:alice", "exclude_ids": list(range(1, 5002))},
+    })
+    assert too_many.status_code == 400 and "过多" in too_many.json()["error"]
 
     # 联系人补全：去重、排除自有账户、容错坏 JSON
     svc.db.execute("UPDATE messages SET recipients_to='not-json' WHERE id=?", (m3,))
@@ -625,9 +663,10 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
 
     plain = s.get(web.base + "/api/messages").json()
     assert "threaded" not in plain and "message_total" not in plain and plain["total"] == 7
+    assert plain["unread_total"] == 6
 
     th = s.get(web.base + "/api/messages", params={"threads": "1"}).json()
-    assert th["threaded"] is True and th["total"] == 5 and th["message_total"] == 7
+    assert th["threaded"] is True and th["total"] == 5 and th["message_total"] == 7 and th["unread_total"] == 6
     assert [i["id"] for i in th["items"]] == [t1, t4, t5, n1, n2]
     first = th["items"][0]
     assert first["thread_key"] and len(first["thread_key"]) == 24
@@ -637,13 +676,22 @@ def test_threads_lazy_themed_detail_and_latest_inbox(web):
     assert th["items"][2]["thread_count"] == 1  # 跨账户同主题不合并
 
     exp = s.get(web.base + "/api/messages", params={"thread": first["thread_key"]}).json()
-    assert [i["id"] for i in exp["items"]] == [t1, t2, t3] and exp["total"] == 3
+    assert [i["id"] for i in exp["items"]] == [t1, t2, t3] and exp["total"] == 3 and exp["unread_total"] == 2
     assert s.get(web.base + "/api/messages", params={"thread": "bogus"}).status_code == 400
 
     un = s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread"}).json()
     un_first = next(i for i in un["items"] if i["thread_key"] == first["thread_key"])
     assert un_first["thread_count"] == 2 and un_first["thread_ids"] == [t1, t3] and un_first["thread_unread"] == 2
-    assert un["total"] == 5 and un["message_total"] == 6
+    assert un["total"] == 5 and un["message_total"] == 6 and un["unread_total"] == 6
+    assert s.get(web.base + "/api/messages", params={"threads": "1", "view": "unread", "category": "bill"}).json()["unread_total"] == 1
+    # 展开会话与列表保持同一分类范围，避免分类内一键已读后残留其他分类的未读子项
+    svc.db.execute("UPDATE messages SET category='bill' WHERE id=?", (t2,))
+    th_cat = s.get(web.base + "/api/messages", params={"threads": "1", "category": "important"}).json()
+    cat_first = next(i for i in th_cat["items"] if i["thread_key"] == first["thread_key"])
+    assert cat_first["thread_ids"] == [t1, t3] and cat_first["thread_count"] == 2 and cat_first["thread_unread"] == 2
+    assert th_cat["total"] == 4 and th_cat["message_total"] == 5 and th_cat["unread_total"] == 5
+    exp_cat = s.get(web.base + "/api/messages", params={"thread": first["thread_key"], "category": "important"}).json()
+    assert [i["id"] for i in exp_cat["items"]] == [t1, t3] and exp_cat["unread_total"] == 2
 
     # 详情按需返回图片版本与主题
     d0 = s.get(web.base + f"/api/messages/{t1}").json()

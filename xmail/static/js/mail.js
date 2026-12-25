@@ -45,6 +45,7 @@
 
   let swipeSuppressClickUntil = 0;
   let bulkMenuOutsideBound = false;
+  let stateVersion = 0;
 
   /* ---------- 插画 ---------- */
   function readerArt() {
@@ -506,8 +507,12 @@
       if (isSelected(id)) some = true; else all = false;
     });
     const on = threadsEnabled();
+    const unread = Math.max(0, Number(S.unreadTotal) || 0);
+    const loading = !!S.listLoading;
+    const readTitle = S.bulkBusy ? '正在处理当前范围的邮件…' : (loading ? '正在加载当前范围的邮件…' : (unread > 0 ? ('将当前范围的 ' + unread + ' 封未读邮件全部标为已读') : '当前范围没有未读邮件'));
     el.innerHTML =
       '<label class="tool-check-label"><input type="checkbox" id="select-all" class="tool-check"' + (all ? ' checked' : '') + ' aria-label="全选已加载的邮件"><span>全选</span></label>' +
+      '<button type="button" class="tool-btn tool-read-all' + (unread > 0 ? ' has-unread' : '') + '" data-tool="mark-all-read"' + ((unread <= 0 || S.bulkBusy || loading) ? ' disabled' : '') + ' aria-label="' + esc(readTitle) + '" title="' + esc(readTitle) + '">' + I('check', 'ic-sm') + '<span>全部已读</span>' + (unread > 0 ? '<span class="tool-count">' + unread + '</span>' : '') + '</button>' +
       '<span class="tool-spacer"></span>' +
       '<button type="button" class="tool-btn' + (on ? ' on' : '') + '" data-tool="toggle-threads" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + (on ? '当前按会话聚合，点击切换为单封显示' : '当前为单封显示，点击切换为会话聚合') + '">' + I('layers', 'ic-sm') + '<span>' + (on ? '会话聚合' : '单封显示') + '</span></button>';
     const cb = el.querySelector('#select-all');
@@ -520,7 +525,7 @@
     if (S.bulkBusy && S.bulkProgress) {
       const p = S.bulkProgress;
       bulkEl.hidden = false;
-      bulkEl.innerHTML = '<span class="bulk-count"><span class="bulk-spin">' + I('loader', 'ic-sm spin') + '</span>正在处理… 已处理 ' + p.done + ' 封</span><span class="bulk-spacer"></span>';
+      bulkEl.innerHTML = '<span class="bulk-count"><span class="bulk-spin">' + I('loader', 'ic-sm spin') + '</span>正在处理… 已处理 ' + p.done + (p.total ? (' / ' + p.total) : '') + ' 封</span><span class="bulk-spacer"></span>';
       return;
     }
     const nSel = selectedCount();
@@ -729,6 +734,7 @@
       S.items = [];
       S.total = 0;
       S.messageTotal = 0;
+      S.unreadTotal = 0;
       S.threaded = false;
       S.categoryCounts = {};
       S.listLoading = false;
@@ -736,22 +742,25 @@
       resetSelection();
       renderListHeader();
       renderList();
-      return;
+      return true;
     }
     if (opts.append) {
-      if (S.appending || S.listLoading) return;
+      if (S.appending || S.listLoading) return false;
       const seq = S.listSeq;
+      const ver = stateVersion;
       const appendSeq = ++S.appendSeq;
       S.appending = true;
       const params = listParams(S.items.length, S.limit);
       try {
         const res = await api('/api/messages?' + params.toString());
-        if (seq !== S.listSeq) return;
+        if (seq !== S.listSeq) return false;
+        if (ver !== stateVersion) { if (S.appendSeq === appendSeq) S.appending = false; return false; }
         const existing = new Set(S.items.map((i) => Number(i.id)));
         const fresh = (res.items || []).filter((i) => !existing.has(Number(i.id)));
         S.items = S.items.concat(fresh);
         S.total = res.total;
         S.messageTotal = res.message_total != null ? res.message_total : res.total;
+        S.unreadTotal = res.unread_total != null ? (Number(res.unread_total) || 0) : 0;
         S.threaded = !!res.threaded;
         S.categoryCounts = res.category_counts || {};
         S.appending = false;
@@ -759,16 +768,18 @@
         renderListHeader();
         renderListKeepScroll();
         if (S.detail) updateReaderToolbar();
+        return true;
       } catch (e) {
         if (S.appendSeq === appendSeq) S.appending = false;
-        if (seq !== S.listSeq) return;
-        if (e.status === 401 || e.canceled) return;
+        if (seq !== S.listSeq) return false;
+        if (e.status === 401 || e.canceled) return false;
         toast(e.message || '加载更多失败', 'error', 3500);
+        return false;
       }
-      return;
     }
 
     const seq = ++S.listSeq;
+    const ver = stateVersion;
     if (S.listAbort) { try { S.listAbort.abort(); } catch (e) { /* ignore */ } }
     const ctrl = new AbortController();
     S.listAbort = ctrl;
@@ -777,6 +788,11 @@
     const target = keepCount ? Math.min(300, Math.max(S.limit, S.items.length)) : S.limit;
     if (!opts.silent && !keepCount) {
       S.listLoading = true;
+      S.unreadTotal = 0;
+      S.threadChildren = {};
+      S.threadErrors = {};
+      S.threadLoading = {};
+      renderListHeader();
       renderListSkeleton();
     }
     const listEl = $id('message-list');
@@ -789,16 +805,18 @@
         const chunk = Math.min(100, target - offset);
         const params = listParams(offset, chunk);
         res = await api('/api/messages?' + params.toString(), { signal: ctrl.signal });
-        if (seq !== S.listSeq) return;
+        if (seq !== S.listSeq) return false;
         const batch = res.items || [];
         items = items.concat(batch);
         offset += batch.length;
         if (batch.length < chunk || offset >= (res.total || 0)) break;
       }
-      if (seq !== S.listSeq) return;
+      if (seq !== S.listSeq) return false;
+      if ((opts.silent || keepCount) && ver !== stateVersion) return false;
       S.items = items;
       S.total = res ? res.total : 0;
       S.messageTotal = res && res.message_total != null ? res.message_total : S.total;
+      S.unreadTotal = res && res.unread_total != null ? (Number(res.unread_total) || 0) : 0;
       S.threaded = !!(res && res.threaded);
       S.categoryCounts = (res && res.category_counts) || {};
       S.listLoading = false;
@@ -815,13 +833,20 @@
       renderList();
       if (anchor) restoreAnchor(listEl, anchor);
       else if (listEl && !opts.preserveScroll) listEl.scrollTop = 0;
+      if (S.threaded && S.expandedThreads.size) {
+        Array.from(S.expandedThreads).forEach((key) => {
+          if (S.threadChildren[key] === undefined && !S.threadLoading[key]) loadThreadChildren(key);
+        });
+      }
       if (S.detail) updateReaderToolbar();
+      return true;
     } catch (e) {
-      if (seq !== S.listSeq) return;
+      if (seq !== S.listSeq) return false;
       S.listLoading = false;
-      if (e.canceled || e.status === 401) return;
-      if (opts.silent || keepCount) return;
+      if (e.canceled || e.status === 401) return false;
+      if (opts.silent || keepCount) return false;
       renderListError(e.message || '加载失败');
+      return false;
     }
   }
   XM.loadMessages = loadMessages;
@@ -1093,25 +1118,46 @@
     return null;
   }
 
+  function threadFilterSig() {
+    return JSON.stringify([S.view || 'inbox', S.view === 'folder' ? (S.folder || '') : '', S.category || '', S.accountId != null ? Number(S.accountId) : null, S.q || '']);
+  }
+
   async function loadThreadChildren(key) {
     if (!key || S.threadLoading[key]) return;
-    S.threadLoading[key] = true;
+    const sig = threadFilterSig();
+    const ver = stateVersion;
+    const loadingMap = S.threadLoading;
+    loadingMap[key] = true;
     delete S.threadErrors[key];
+    let res = null;
+    let err = null;
     try {
       const params = new URLSearchParams();
       params.set('thread', key);
       params.set('limit', '100');
       params.set('view', S.view);
       if (S.view === 'folder' && S.folder) params.set('folder', S.folder);
+      if (S.category) params.set('category', S.category);
       if (S.accountId != null) params.set('account_id', String(S.accountId));
       if (S.q) params.set('q', S.q);
-      const res = await api('/api/messages?' + params.toString());
-      S.threadChildren[key] = res.items || [];
+      res = await api('/api/messages?' + params.toString());
     } catch (e) {
+      err = e;
+    }
+    if (loadingMap[key]) delete loadingMap[key];
+    if (sig !== threadFilterSig()) return;
+    if (err && err.status === 401) return;
+    if (ver !== stateVersion) {
+      if (!err && S.expandedThreads.has(key) && S.threadChildren[key] === undefined) {
+        await loadThreadChildren(key);
+      }
+      return;
+    }
+    if (err) {
       S.threadChildren[key] = null;
-      if (e.status !== 401 && !e.canceled) S.threadErrors[key] = e.message || '会话加载失败';
-    } finally {
-      delete S.threadLoading[key];
+      if (!err.canceled) S.threadErrors[key] = err.message || '会话加载失败';
+    } else {
+      S.threadChildren[key] = (res && res.items) || [];
     }
     renderListKeepScroll();
     if (S.detail) updateReaderToolbar();
@@ -1347,18 +1393,23 @@
         }
       }
     });
-    if (eff.unread) counts.unread = Math.max(0, (counts.unread || 0) + eff.unread);
+    if (eff.unread) {
+      counts.unread = Math.max(0, (counts.unread || 0) + eff.unread);
+      S.unreadTotal = Math.max(0, (S.unreadTotal || 0) + eff.unread);
+    }
     if (eff.starred) counts.starred = Math.max(0, (counts.starred || 0) + eff.starred);
     Object.keys(eff.acc).forEach((aid) => {
       const a = accountById(Number(aid));
       if (a) a.unread = Math.max(0, (a.unread || 0) + eff.acc[aid]);
     });
+    let detailChanged = false;
     if (S.detail && ids.some((x) => Number(x) === Number(S.detail.id))) {
-      if (action === 'read') S.detail.seen = true;
-      else if (action === 'unread') S.detail.seen = false;
-      else if (action === 'star') S.detail.flagged = true;
-      else if (action === 'unstar') S.detail.flagged = false;
+      if (action === 'read') { S.detail.seen = true; detailChanged = true; }
+      else if (action === 'unread') { S.detail.seen = false; detailChanged = true; }
+      else if (action === 'star') { S.detail.flagged = true; detailChanged = true; }
+      else if (action === 'unstar') { S.detail.flagged = false; detailChanged = true; }
     }
+    if (eff.changed || detailChanged) stateVersion++;
     touched.forEach((id) => {
       const loc = findRow(id);
       if (loc) patchRowDom(id, loc.child);
@@ -1373,10 +1424,12 @@
     const hadFocus = !!(listEl && document.activeElement && listEl.contains(document.activeElement));
     const removedCats = {};
     let removed = 0;
+    let removedUnread = 0;
     const keep = [];
     S.items.forEach((it) => {
       if (set.has(Number(it.id))) {
         removed++;
+        if (!it.seen) removedUnread++;
         removedCats[it.category] = (removedCats[it.category] || 0) + 1;
         return;
       }
@@ -1391,9 +1444,11 @@
       S.items = keep;
       S.total = Math.max(0, S.total - removed);
       if (!S.threaded) S.messageTotal = Math.max(0, (S.messageTotal || 0) - removed);
+      if (removedUnread) S.unreadTotal = Math.max(0, (S.unreadTotal || 0) - removedUnread);
       Object.keys(removedCats).forEach((cat) => {
         if (S.categoryCounts && S.categoryCounts[cat] != null) S.categoryCounts[cat] = Math.max(0, S.categoryCounts[cat] - removedCats[cat]);
       });
+      stateVersion++;
     }
     ids.forEach((raw) => {
       const id = Number(raw);
@@ -1408,6 +1463,7 @@
       try { row.focus(); } catch (e) { /* ignore */ }
     }
     if (S.detail) updateReaderToolbar();
+    if (removed > 0 && !S.threaded && S.items.length === 0 && S.total > 0) refreshLoaded();
   }
 
   /* ---------- 阅读窗 ---------- */
@@ -1709,7 +1765,6 @@
     renderSidebar();
     renderListHeader();
     updateReaderToolbar();
-    if (!S.threaded && S.view === 'unread') removeLocalRows([id]);
     try {
       markLocalChange();
       await api('/api/messages/action', { method: 'POST', body: { ids: [id], action: 'read' } });
@@ -1719,13 +1774,15 @@
       return;
     }
     if (S.threaded) await refreshLoaded();
+    else if (S.view === 'unread') removeLocalRows([id]);
     await refreshOverviewOnly();
   }
 
   async function refreshAfterMutation() {
     await refreshOverviewOnly();
-    await refreshLoaded();
+    const ok = await refreshLoaded();
     if (S.detail) updateReaderToolbar();
+    return ok;
   }
   XM.refreshAfterMutation = refreshAfterMutation;
 
@@ -1752,6 +1809,7 @@
       } else {
         const d = action === 'read' ? -1 : 1;
         counts.unread = Math.max(0, (counts.unread || 0) + d);
+        S.unreadTotal = Math.max(0, (S.unreadTotal || 0) + d);
         const acc = accountById(S.detail.account_id);
         if (acc) acc.unread = Math.max(0, (acc.unread || 0) + d);
       }
@@ -1769,7 +1827,7 @@
       await refreshAfterMutation();
       return;
     }
-    if (S.threaded) {
+    if (S.threaded || !loc) {
       await refreshLoaded();
     } else {
       let remove = false;
@@ -1848,8 +1906,38 @@
   }
   XM.doAction = doAction;
 
-  async function runScopeAction(action, folder) {
-    const initial = selectedCount();
+  function currentScopeMatches(scope) {
+    return (S.view || 'inbox') === (scope.view || 'inbox')
+      && (S.view === 'folder' ? (S.folder || '') : '') === (scope.folder || '')
+      && (S.category || '') === (scope.category || '')
+      && (S.accountId != null ? Number(S.accountId) : null) === (scope.account_id != null ? Number(scope.account_id) : null)
+      && (S.q || '') === (scope.q || '');
+  }
+
+  function detailMatchesScope(d, scope) {
+    if (!d || scope.q || S.q) return false;
+    const id = Number(d.id);
+    if ((scope.exclude_ids || []).some((x) => Number(x) === id)) return false;
+    const view = scope.view || 'inbox';
+    if (view === 'folder') {
+      if (Number(d.account_id) !== Number(scope.account_id)) return false;
+      if ((d.folder || '') !== (scope.folder || '')) return false;
+    } else {
+      const role = { inbox: 'inbox', unread: 'inbox', starred: 'inbox', attachments: 'inbox', sent: 'sent', archive: 'archive', junk: 'junk', trash: 'trash' }[view] || 'inbox';
+      if ((d.folder_role || 'inbox') !== role) return false;
+      if (scope.account_id != null && Number(d.account_id) !== Number(scope.account_id)) return false;
+      if (view === 'unread' && d.seen) return false;
+      if (view === 'starred' && !d.flagged) return false;
+      if (view === 'attachments' && !d.has_attachments) return false;
+    }
+    if (scope.category && d.category !== scope.category) return false;
+    return true;
+  }
+
+  async function runScopeAction(action, folder, opts) {
+    opts = opts || {};
+    const initial = opts.total != null ? opts.total : selectedCount();
+    const detailId = S.detail ? Number(S.detail.id) : null;
     S.bulkBusy = true;
     S.bulkProgress = { done: 0, total: initial, action };
     renderListHeader();
@@ -1859,7 +1947,7 @@
       category: S.category || '',
       account_id: S.accountId != null ? S.accountId : null,
       q: S.q || '',
-      exclude_ids: Array.from(S.excludedIds),
+      exclude_ids: opts.markAll ? [] : Array.from(S.excludedIds),
     };
     let updated = 0;
     let skippedAny = false;
@@ -1882,19 +1970,62 @@
     } catch (e) {
       if (e.status !== 401) toast(e.message || '批量操作中断', 'error', 5000);
     }
-    S.bulkBusy = false;
+    if (updated) stateVersion++;
     S.bulkProgress = null;
     clearSelection();
-    if (updated) {
-      const msg = actionDoneText(action, updated, folder, S.view === 'trash') +
-        (skippedAny ? '；部分邮件因目标文件夹不可用已跳过' : '');
-      const type = complete && !skippedAny ? 'success' : 'info';
-      toast(msg + (complete ? '' : '（未全部完成）'), type, 2800);
-      if (STRUCTURAL_ACTIONS.has(action) && S.detail) closeReader({ skipHistory: true });
-    } else if (!complete) {
-      toast(skippedAny ? '未处理：目标文件夹不可用，部分邮件已跳过' : '没有可处理的邮件', skippedAny ? 'error' : 'info', 2800);
+    try {
+      if (updated) {
+        const msg = actionDoneText(action, updated, folder, S.view === 'trash') +
+          (skippedAny ? '；部分邮件因目标文件夹不可用已跳过' : '');
+        const type = complete && !skippedAny ? 'success' : 'info';
+        toast(msg + (complete ? '' : '（未全部完成）'), type, 2800);
+      } else if (complete && opts.markAll) {
+        toast('当前范围没有未读邮件', 'info', 2200);
+      } else if (!complete) {
+        toast(skippedAny ? '未处理：目标文件夹不可用，部分邮件已跳过' : '没有可处理的邮件', skippedAny ? 'error' : 'info', 2800);
+      }
+      const refreshThreads = S.threaded;
+      if (refreshThreads) {
+        S.threadChildren = {};
+        S.threadErrors = {};
+        S.threadLoading = {};
+      }
+      const refreshOk = await refreshAfterMutation();
+      if (refreshThreads && S.expandedThreads.size) {
+        await Promise.all(Array.from(S.expandedThreads).map((key) => loadThreadChildren(key)));
+      }
+      if (!refreshOk && updated > 0 && currentScopeMatches(scope)) {
+        if (action === 'read') S.unreadTotal = (opts.markAll && complete) ? 0 : Math.max(0, (Number(S.unreadTotal) || 0) - updated);
+        else if (action === 'unread') S.unreadTotal = Math.max(0, (Number(S.unreadTotal) || 0) + updated);
+        renderListHeader();
+      }
+      if (detailId != null && S.detail && Number(S.detail.id) === detailId) {
+        const inScope = currentScopeMatches(scope) && detailMatchesScope(S.detail, scope);
+        if (STRUCTURAL_ACTIONS.has(action)) {
+          if (updated > 0 && (refreshOk ? (!findRow(detailId) && (inScope || !!scope.q)) : (complete && inScope))) closeReader({ skipHistory: true });
+        } else if (action === 'read' || action === 'unread' || action === 'star' || action === 'unstar') {
+          const field = action === 'star' || action === 'unstar' ? 'flagged' : 'seen';
+          const value = action === 'read' || action === 'star';
+          const loc = refreshOk ? findRow(detailId) : null;
+          if (loc) S.detail[field] = !!loc.item[field];
+          else if (updated > 0 && complete && inScope) S.detail[field] = value;
+          updateReaderToolbar();
+        }
+      }
+    } finally {
+      S.bulkBusy = false;
+      renderListHeader();
     }
-    await refreshAfterMutation();
+  }
+
+  async function markAllRead() {
+    if (S.bulkBusy) return;
+    const total = Math.max(0, Number(S.unreadTotal) || 0);
+    if (total <= 0) return;
+    resetSelection();
+    syncSelectionDom();
+    if (XM.announce) XM.announce('正在将当前范围的 ' + total + ' 封未读邮件标为已读');
+    await runScopeAction('read', '', { total, markAll: true });
   }
 
   async function runBulk(action, folder) {
@@ -2188,6 +2319,7 @@
         if (e.target.closest('[data-clear-search]')) { clearSearch(); return; }
         const tool = e.target.closest('[data-tool]');
         if (tool && tool.dataset.tool === 'toggle-threads') { toggleThreadsPref(); return; }
+        if (tool && tool.dataset.tool === 'mark-all-read') { markAllRead(); return; }
         const menuBtn = e.target.closest('[data-bulk-menu]');
         if (menuBtn) { toggleBulkMenu(menuBtn); return; }
         const bulkBtn = e.target.closest('[data-bulk]');

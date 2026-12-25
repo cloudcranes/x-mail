@@ -535,15 +535,20 @@ class MailService:
             offset = 0
         return limit, offset
 
-    def _category_counts(self, base_sql: str, base_params: list[Any]) -> dict[str, int]:
+    def _category_counts(self, base_sql: str, base_params: list[Any]) -> tuple[dict[str, int], dict[str, int]]:
         cat_rows = self.db.query(
-            f"SELECT m.category AS category, COUNT(*) AS c FROM messages m WHERE {base_sql} GROUP BY m.category",
+            "SELECT m.category AS category, COUNT(*) AS c, "
+            "COALESCE(SUM(CASE WHEN m.seen=0 THEN 1 ELSE 0 END), 0) AS u "
+            f"FROM messages m WHERE {base_sql} GROUP BY m.category",
             base_params,
         )
         category_counts = {c: 0 for c in CATEGORIES}
+        unread_by_category = {c: 0 for c in CATEGORIES}
         for r in cat_rows:
-            category_counts[str(r["category"])] = int(r["c"])
-        return category_counts
+            key = str(r["category"])
+            category_counts[key] = int(r["c"])
+            unread_by_category[key] = int(r["u"])
+        return category_counts, unread_by_category
 
     def list_messages(self, params: dict[str, Any]) -> dict[str, Any]:
         thread_key = str(params.get("thread") or "").strip()
@@ -553,7 +558,7 @@ class MailService:
             return self._list_thread_messages(thread_key, params)
         where, base_params, view, category, folder = self._message_filter(params)
         base_sql = " AND ".join(where)
-        category_counts = self._category_counts(base_sql, base_params)
+        category_counts, unread_by_category = self._category_counts(base_sql, base_params)
         total = sum(category_counts.values())
         query_where = base_sql
         query_params = list(base_params)
@@ -561,11 +566,15 @@ class MailService:
             query_where += " AND m.category=?"
             query_params.append(category)
             total = category_counts[category]
+            unread_total = unread_by_category.get(category, 0)
+        else:
+            unread_total = sum(unread_by_category.values())
         limit, offset = self._page_args(params)
         threaded = str(params.get("threads") or "").lower() in ("1", "true", "yes")
         if threaded:
             result = self._list_threads(query_where, query_params, view, category, category_counts, total, limit, offset)
             result["folder"] = folder
+            result["unread_total"] = unread_total
             return result
         rows = self.db.query(
             f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {query_where} "
@@ -575,6 +584,7 @@ class MailService:
         return {
             "items": [self._list_item(r) for r in rows],
             "total": total,
+            "unread_total": unread_total,
             "offset": offset,
             "limit": limit,
             "category_counts": category_counts,
@@ -584,12 +594,16 @@ class MailService:
         }
 
     def _list_thread_messages(self, thread_key: str, params: dict[str, Any]) -> dict[str, Any]:
-        scope = {k: params.get(k) for k in ("view", "account_id", "folder", "q")}
-        where, base_params, view, _category, folder = self._message_filter(scope)
+        scope = {k: params.get(k) for k in ("view", "account_id", "folder", "q", "category")}
+        where, base_params, view, category, folder = self._message_filter(scope)
+        if category:
+            where.append("m.category=?")
+            base_params.append(category)
         where.append("m.thread_key=?")
         base_params.append(thread_key)
         base_sql = " AND ".join(where)
-        category_counts = self._category_counts(base_sql, base_params)
+        category_counts, unread_by_category = self._category_counts(base_sql, base_params)
+        unread_total = sum(unread_by_category.values())
         limit, offset = self._page_args(params)
         rows = self.db.query(
             f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {base_sql} "
@@ -599,11 +613,12 @@ class MailService:
         return {
             "items": [self._list_item(r) for r in rows],
             "total": sum(category_counts.values()),
+            "unread_total": unread_total,
             "offset": offset,
             "limit": limit,
             "category_counts": category_counts,
             "view": view,
-            "category": "",
+            "category": category,
             "folder": folder,
         }
 
@@ -739,7 +754,10 @@ class MailService:
             if not isinstance(scope, dict):
                 raise ApiError("无效的操作范围")
             scope_params = {k: scope.get(k) for k in ("view", "category", "account_id", "q", "folder")}
-            where, where_args, _, _, _ = self._message_filter(scope_params)
+            where, where_args, _, scope_category, _ = self._message_filter(scope_params)
+            if scope_category:
+                where.append("m.category=?")
+                where_args.append(scope_category)
             need = {
                 "read": "m.seen=0",
                 "unread": "m.seen=1",
@@ -762,12 +780,19 @@ class MailService:
                     where_args.append(target_name)
             excludes = scope.get("exclude_ids") or []
             clean_ex: list[int] = []
+            seen_ex: set[int] = set()
             if isinstance(excludes, list):
-                for v in excludes[:500]:
+                for v in excludes:
                     try:
-                        clean_ex.append(int(v))
+                        nid = int(v)
                     except (TypeError, ValueError):
                         continue
+                    if nid in seen_ex:
+                        continue
+                    seen_ex.add(nid)
+                    clean_ex.append(nid)
+                    if len(clean_ex) > 5000:
+                        raise ApiError("排除的邮件过多，请分批操作")
             if clean_ex:
                 where.append("m.id NOT IN (" + ",".join("?" for _ in clean_ex) + ")")
                 where_args.extend(clean_ex)
@@ -784,15 +809,25 @@ class MailService:
             if not isinstance(ids, list) or not ids:
                 raise ApiError("请选择邮件")
             clean_ids: list[int] = []
-            for v in ids[:200]:
+            seen_ids: set[int] = set()
+            for v in ids:
                 try:
-                    clean_ids.append(int(v))
+                    nid = int(v)
                 except (TypeError, ValueError):
                     continue
+                if nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+                clean_ids.append(nid)
+                if len(clean_ids) > 5000:
+                    raise ApiError("一次最多操作 5000 封邮件")
             if not clean_ids:
                 raise ApiError("请选择邮件")
-            placeholders = ",".join("?" for _ in clean_ids)
-            rows = self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", clean_ids)
+            rows = []
+            for i in range(0, len(clean_ids), 200):
+                chunk = clean_ids[i:i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", chunk))
             if not rows:
                 raise ApiError("邮件不存在", 404)
         updated, skipped = self._apply_action_rows(rows, action, target_name)
