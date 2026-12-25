@@ -131,8 +131,9 @@
 
   const COMPOSE_MODES = { reply: 1, reply_all: 1, forward: 1 };
 
-  function openCompose(mode, source) {
-    const effMode = (source && COMPOSE_MODES[mode]) ? mode : 'new';
+  function openCompose(mode, source, opts) {
+    const mailto = opts && opts.mailto;
+    const effMode = mailto ? 'mailto' : ((source && COMPOSE_MODES[mode]) ? mode : 'new');
     const accounts = S.overview.accounts || [];
     if (!accounts.length) { XM.openWizard(); return; }
     const reals = realAccounts();
@@ -144,7 +145,14 @@
 
     let to = '', cc = '', bcc = '', subject = '', quoteHtml = '', replyToId = null, title = '新邮件';
     let forwardOf = null, fwdCount = 0, fwdSize = 0;
-    if (effMode !== 'new') {
+    if (effMode === 'mailto' && mailto) {
+      title = '退订邮件';
+      to = String(mailto.to || '');
+      cc = String(mailto.cc || '');
+      subject = String(mailto.subject || '');
+      const bodyText = String(mailto.body || '');
+      quoteHtml = bodyText ? esc(bodyText).replace(/\r\n/g, '\n').replace(/\n/g, '<br>') : '';
+    } else if (effMode !== 'new') {
       if (effMode === 'reply') {
         title = '回复';
         to = formatAddr(source.sender_name, source.sender_email);
@@ -242,6 +250,10 @@
       ? '<label class="fwd-attach-note"><input type="checkbox" id="fwd-attach"' + (c.fwdAttach !== false ? ' checked' : '') + '>' +
         '<span>附带原邮件 ' + c.fwdCount + ' 个附件' + (c.fwdSize ? '（' + esc(fmtSize(c.fwdSize)) + '）' : '') + '</span></label>'
       : '';
+    const mailtoNote = c.mode === 'mailto'
+      ? '<div class="callout callout-info compose-mailto-note">' + I('info', 'ic-sm') +
+        '<div>这封邮件由退订链接预填，X-Mail 不会自动发送；请确认收件人和内容后手动点击「发送」。</div></div>'
+      : '';
     const initialHtml = (c.draftRestored && typeof c.initial.restoredHtml === 'string')
       ? c.initial.restoredHtml : composeInitialHtml(c.initial.quoteHtml);
     const acInput = (id, label, placeholder, value, extra) =>
@@ -255,6 +267,7 @@
       '<button type="button" class="modal-close" data-compose-close aria-label="关闭">' + I('x') + '</button></div>' +
       '<div class="compose-body">' +
       (c.demoOnly ? '<div class="callout warn compose-demo-warn">' + I('alert-circle') + '<div>当前只有演示账户，演示账户不能发信。请先添加一个真实邮箱。<br><button type="button" class="btn-link" data-compose-goto-add style="margin-top:4px">去添加邮箱 →</button></div></div>' : '') +
+      mailtoNote +
       draftNote +
       '<div class="compose-row"><label for="compose-from">发件人</label><select id="compose-from"' + (c.demoOnly ? ' disabled' : '') + '>' + opts + '</select></div>' +
       acInput('compose-to', '收件人', '多个地址用逗号分隔', c.initial.to) +

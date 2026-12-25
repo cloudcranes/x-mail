@@ -27,6 +27,8 @@
     archive: { label: '归档', icon: 'archive' },
     junk: { label: '垃圾邮件', icon: 'alert-triangle' },
     trash: { label: '废纸篓', icon: 'trash' },
+    snoozed: { label: '稍后提醒', icon: 'clock' },
+    all: { label: '全部邮件', icon: 'layers' },
     folder: { label: '文件夹', icon: 'folder' },
   };
 
@@ -46,6 +48,30 @@
     category: '',
     accountId: null,
     q: '',
+    labels: [],
+    views: [],
+    labelId: null,
+    viewId: null,
+    filters: [],
+    filterMatch: 'all',
+    filterSort: 'date',
+    filterDraft: null,
+    filterPanelOpen: false,
+    filterError: '',
+    asOfId: 0,
+    nextCursor: '',
+    threadsOverride: null,
+    sessionImages: new Set(),
+    preferences: null,
+    capabilities: null,
+    organize: { labelEditId: null },
+    organizeError: '',
+    settingsBlocks: null,
+    settingsBlocksError: '',
+    settingsPrefs: null,
+    settingsPrefsError: '',
+    settingsCaps: null,
+    settingsCapsError: '',
     items: [],
     total: 0,
     messageTotal: 0,
@@ -97,6 +123,8 @@
     eventSource: null,
     eventRefreshTimer: null,
     localChangeAt: 0,
+    localPrefsAt: 0,
+    localBlocksAt: 0,
     readerPushed: false,
     attPreviewUrl: '',
     attPreviewSeq: 0,
@@ -230,6 +258,9 @@
         (ov.sync && ov.sync.syncing) || [],
         foldersSig(ov),
         ov.latest_inbox ? ov.latest_inbox.id : null,
+        ov.labels || [],
+        ov.views || [],
+        ov.snoozed || null,
       ]);
     } catch (e) { return String(Date.now()); }
   }
@@ -242,6 +273,9 @@
       (ov.accounts || []).map((a) => [a.id, a.unread, a.total]),
       ov.folders || [],
       ov.latest_inbox ? ov.latest_inbox.id : null,
+      ov.labels || [],
+      ov.views || [],
+      ov.snoozed || null,
     ]);
   }
   XM.listSignature = listSignature;
@@ -556,8 +590,35 @@
     S.folder = '';
     S.category = '';
     S.accountId = null;
+    S.q = '';
+    S.labels = [];
+    S.views = [];
+    S.labelId = null;
+    S.viewId = null;
+    S.filters = [];
+    S.filterMatch = 'all';
+    S.filterSort = 'date';
+    S.filterDraft = null;
+    S.filterPanelOpen = false;
+    S.filterError = '';
+    S.asOfId = 0;
+    S.nextCursor = '';
+    S.threadsOverride = null;
+    S.sessionImages = new Set();
+    S.preferences = null;
+    S.capabilities = null;
+    S.organize = { labelEditId: null };
+    S.organizeError = '';
+    S.settingsBlocks = null;
+    S.settingsBlocksError = '';
+    S.settingsPrefs = null;
+    S.settingsPrefsError = '';
+    S.settingsCaps = null;
+    S.settingsCapsError = '';
     S.readerPushed = false;
     S.localChangeAt = 0;
+    S.localPrefsAt = 0;
+    S.localBlocksAt = 0;
     S.detail = null;
     S.selectedId = null;
     S.selectedIds = new Set();
@@ -758,7 +819,7 @@
       try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (e) { /* ignore */ }
       return;
     }
-    if (document.hidden && notificationsActive() && Number(latest.id) > last && !latest.seen) {
+    if (document.hidden && notificationsActive() && Number(latest.id) > last && !latest.seen && !latest.notify_suppressed) {
       try {
         const n = new Notification('新邮件 · ' + (latest.sender_name || latest.sender_email || '未知发件人'), {
           body: latest.subject || '（无主题）',
@@ -842,20 +903,67 @@
     }, 350);
   }
 
+  function showSnoozeReminder(ids) {
+    const id = Number((ids && ids[0]) || 0);
+    if (!id) return;
+    let title = '稍后提醒';
+    let body = '一封邮件已回到收件箱';
+    const deliver = () => {
+      toast(body === '一封邮件已回到收件箱' ? '稍后提醒：一封邮件已回到收件箱' : ('稍后提醒：' + body), 'info', 5200);
+      if (notificationsActive() && document.hidden) {
+        try {
+          const n = new Notification(title, {
+            body,
+            tag: 'xmail-snooze-' + id,
+          });
+          n.onclick = () => {
+            try { window.focus(); } catch (e) { /* ignore */ }
+            n.close();
+            openMessageFromNotification(id);
+          };
+        } catch (e) { /* ignore */ }
+      }
+    };
+    api('/api/messages/' + id + '?compact=1', { timeout: 6000 }).then((d) => {
+      if (d) {
+        title = '稍后提醒 · ' + (d.sender_name || d.sender_email || '未知发件人');
+        body = d.subject || '（无主题）';
+      }
+    }).catch(() => {}).then(deliver);
+  }
+
   function handleServerEvent(msg) {
     if (!msg || !msg.kind) return;
     if (msg.kind === 'sync') {
       if (msg.ok && Number(msg.fetched) > 0) scheduleEventRefresh();
       return;
     }
+    if (msg.kind === 'notify') {
+      if (msg.scope === 'snooze') showSnoozeReminder(msg.ids || [msg.message_id]);
+      return;
+    }
     if (msg.kind === 'change') {
       if (msg.scope === 'messages') {
+        if (msg.action === 'snooze_due') {
+          if (Date.now() - S.localChangeAt >= 1200) scheduleEventRefresh();
+          return;
+        }
         if (Date.now() - S.localChangeAt < 1200) return;
         scheduleEventRefresh();
       } else if (msg.scope === 'rules') {
         if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && !S.settingsRuleProgress && XM.reloadSettingsRules) {
           XM.reloadSettingsRules();
         }
+        if (XM.onBlocksEvent) XM.onBlocksEvent();
+      } else if (msg.scope === 'labels' || msg.scope === 'views') {
+        if (Date.now() - S.localChangeAt >= 1200) scheduleEventRefresh();
+        else if (XM.refreshLabelsViews) XM.refreshLabelsViews();
+      } else if (msg.scope === 'blocks') {
+        if (XM.onBlocksEvent) XM.onBlocksEvent();
+      } else if (msg.scope === 'preferences') {
+        if (XM.onPreferencesEvent) XM.onPreferencesEvent();
+      } else if (msg.scope === 'search') {
+        if (XM.onSearchEvent) XM.onSearchEvent();
       }
     }
   }

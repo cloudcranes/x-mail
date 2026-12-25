@@ -122,6 +122,56 @@ def parse_msg_ids(value: str) -> str:
     return " ".join(cleaned[:30])
 
 
+def parse_unsubscribe_headers(list_unsubscribe: str, list_unsubscribe_post: str = "") -> dict[str, Any]:
+    """解析 List-Unsubscribe / List-Unsubscribe-Post。
+
+    只解析并保存；任何网络请求都必须由用户显式触发。
+    """
+    header = _clean_text(list_unsubscribe or "")[:4000]
+    raw_urls: list[str] = []
+    for item in re.findall(r"<([^<>]+)>", header):
+        item = item.strip()
+        if item:
+            raw_urls.append(item)
+    if not raw_urls:
+        for part in re.split(r"\s*,\s*", header):
+            part = part.strip().strip("<>")
+            if part.lower().startswith(("http://", "https://", "mailto:")):
+                raw_urls.append(part)
+    mailto: list[dict[str, str]] = []
+    links: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_urls[:20]:
+        if raw in seen:
+            continue
+        seen.add(raw)
+        low = raw.lower()
+        if low.startswith("mailto:"):
+            try:
+                parts = urlsplit(raw)
+                addr = unquote(parts.path or "").strip().split("?")[0]
+            except ValueError:
+                addr = ""
+            if addr and "@" in addr:
+                mailto.append({"url": raw[:2000], "address": addr[:320]})
+            continue
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            continue
+        if parts.scheme.lower() in ("http", "https") and parts.netloc:
+            links.append(raw[:2000])
+    post = _clean_text(list_unsubscribe_post or "")
+    one_click = bool(re.fullmatch(r"list-unsubscribe\s*=\s*one-click", collapse(post), re.I))
+    https_links = [u for u in links if u.lower().startswith("https://")]
+    return {
+        "mailto": mailto,
+        "links": links[:10],
+        "one_click": bool(one_click and https_links),
+        "one_click_url": https_links[0] if (one_click and https_links) else "",
+    }
+
+
 def sanitize_css(css: str) -> str:
     css = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
     css = css.replace("\\", "")
@@ -437,6 +487,91 @@ def force_img_no_referrer(fragment: str) -> str:
     return _IMG_TAG_RE.sub(fix, fragment or "")
 
 
+_TAG_STRIP_ATTR_RE = re.compile(
+    r'''(?is)\s(?:srcset|imagesrcset|poster|background|xlink:href)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)'''
+)
+_REMOTE_URL_RE = re.compile(r'''(?i)^\s*(?:https?:)?//''')
+_TAG_SRC_RE = re.compile(
+    r'''(?is)\s(src|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))'''
+)
+
+
+_ATTR_REMOTE_HREF_RE = re.compile(
+    r'''(?is)\s(?:href|xlink:href)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)'''
+)
+_SVG_REF_TAGS = {"image", "use"}
+
+
+def harden_blocked_fragment(fragment: str) -> str:
+    """阻止状态的双重保障：清除响应式图片、视频封面、样式背景及外链 SVG 等自动请求位置。
+
+    保留 data-xmail-src 仅作占位元数据（img 的 src 为透明占位，CSP 仅允许 data:）。
+    """
+    out = _TAG_STRIP_ATTR_RE.sub("", fragment or "")
+    out = re.sub(r"(?is)<(?:meta|base|link)\b[^>]*>", "", out)
+    out = re.sub(r"(?is)@import\b[^;]*;?", "", out)
+    out = re.sub(r"(?is)@font-face\s*\{[^}]*\}", "", out)
+    out = re.sub(r"(?is)(?:-webkit-)?image-set\s*\([^)]*\)", "none", out)
+
+    def fix_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        m = re.match(r"(?is)<([a-z0-9:-]+)", tag)
+        name = m.group(1).lower() if m else ""
+        if name == "img":
+            def fix_img_src(sm: re.Match[str]) -> str:
+                val = sm.group(2) if sm.group(2) is not None else (sm.group(3) if sm.group(3) is not None else sm.group(4))
+                if val and _REMOTE_URL_RE.match(html_lib.unescape(val or "")):
+                    src = html_lib.escape(html_lib.unescape(val), quote=True)
+                    extra = ""
+                    if "data-xmail-src=" not in tag:
+                        extra += f' data-xmail-src="{src}"'
+                    if "data-xmail-blocked=" not in tag:
+                        extra += ' data-xmail-blocked="1"'
+                    return f' src="{TRANSPARENT_GIF}"{extra}'
+                return sm.group(0)
+            return _TAG_SRC_RE.sub(fix_img_src, tag)
+        if name in ("source", "video", "audio", "iframe", "embed", "object", "input", "track", "param"):
+            return _TAG_SRC_RE.sub("", tag)
+        if name in _SVG_REF_TAGS:
+            tag = _ATTR_REMOTE_HREF_RE.sub("", tag)
+            return _TAG_SRC_RE.sub("", tag)
+        return tag
+
+    out = re.sub(r"(?is)<[a-z][a-z0-9:-]*\b[^>]*>", fix_tag, out)
+    out = re.sub(r"(?i)url\s*\([^)]*\)", "none", out)
+    return out
+
+
+def _count_remote_resources(fragment: str) -> int:
+    if not fragment:
+        return 0
+    text = fragment
+    remote = r'''(?:https?:)?//[^\s"'<>)]+'''
+    count = 0
+    count += len(re.findall(r'(?i)data-xmail-src="[^"]+"', text))
+    count += len(re.findall(rf'''(?i)(?<!data-xmail-)\bsrc\s*=\s*(?:"{remote}"|'{remote}'|{remote})''', text))
+    for sm in re.finditer(r'''(?is)\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')''', text):
+        value = sm.group(1) if sm.group(1) is not None else (sm.group(2) or "")
+        count += len(re.findall(r'(?:https?:)?//[^\s,]+', value))
+    count += len(re.findall(rf'''(?i)\b(?:poster|background|data-background)\s*=\s*(?:"{remote}"|'{remote}')''', text))
+    for sm in re.finditer(r"(?is)<([a-z][a-z0-9:-]*)\b([^>]*)>", text):
+        if sm.group(1).lower() in _SVG_REF_TAGS:
+            count += len(re.findall(
+                rf'''(?i)\s(?:href|xlink:href)\s*=\s*(?:"{remote}"|'{remote}'|{remote})''',
+                sm.group(2) or "",
+            ))
+    for sm in re.finditer(r'''(?is)url\s*\(\s*["']?([^"')]+)["']?\s*\)''', text):
+        if re.match(r'(?i)^\s*(?:https?:)?//', sm.group(1) or ""):
+            count += 1
+    for sm in re.finditer(r'''(?is)image-set\s*\(([^)]*)\)''', text):
+        count += len(re.findall(r'(?:https?:)?//[^\s,"\')]+', sm.group(1) or ""))
+    return count
+
+
+def remote_resource_count(blocked_fragment: str, allowed_fragment: str = "") -> int:
+    return max(_count_remote_resources(blocked_fragment), _count_remote_resources(allowed_fragment))
+
+
 def html_uses_colors(fragment: str) -> bool:
     """正文自带颜色或背景（常见于 HTML 邮件）：深色主题下保持原设计，避免深底深字。"""
     if not fragment:
@@ -630,9 +765,19 @@ def parse_raw_message(raw: bytes) -> dict[str, Any]:
         sender_name = sender_email.split("@")[0] if sender_email else "未知发件人"
     to_list = _addresses(msg, "To")
     cc_list = _addresses(msg, "Cc")
+    reply_to_list = _addresses(msg, "Reply-To")
     message_id = normalize_mid(_hdr(msg, "Message-ID"))
     in_reply_to = parse_msg_ids(_hdr(msg, "In-Reply-To"))
     refs = parse_msg_ids(_hdr(msg, "References"))
+    try:
+        raw_unsub = str(msg.get("List-Unsubscribe") or "")
+    except Exception:  # noqa: BLE001
+        raw_unsub = ""
+    try:
+        raw_unsub_post = str(msg.get("List-Unsubscribe-Post") or "")
+    except Exception:  # noqa: BLE001
+        raw_unsub_post = ""
+    unsubscribe = parse_unsubscribe_headers(raw_unsub, raw_unsub_post)
     raw_date = _hdr(msg, "Date")[:200]
     date_ts = 0
     if raw_date:
@@ -681,6 +826,8 @@ def parse_raw_message(raw: bytes) -> dict[str, Any]:
         "sender_email": sender_email[:320],
         "recipients_to": to_list,
         "recipients_cc": cc_list,
+        "reply_to": reply_to_list,
+        "unsubscribe": unsubscribe,
         "message_id": message_id,
         "in_reply_to": in_reply_to,
         "refs": refs,

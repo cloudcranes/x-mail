@@ -14,6 +14,7 @@
   const TABS = [
     { key: 'accounts', label: '邮箱账户', icon: 'user' },
     { key: 'rules', label: '过滤规则', icon: 'filter' },
+    { key: 'organize', label: '标签与视图', icon: 'tag' },
     { key: 'appearance', label: '外观与偏好', icon: 'sun' },
     { key: 'oauth', label: '授权登录', icon: 'key' },
     { key: 'about', label: '关于', icon: 'info' },
@@ -65,14 +66,23 @@
     S.settingsRulesError = '';
     S.settingsRuleProgress = '';
     S.settingsRuleProgressText = '';
+    S.settingsBlocks = null;
+    S.settingsBlocksError = '';
+    S.settingsPrefs = null;
+    S.settingsPrefsError = '';
+    S.settingsCaps = null;
+    S.settingsCapsError = '';
+    S.organizeError = '';
     if (S.settingsTab === 'rules') S.settingsRules = null;
     settingsPaneTab = '';
     renderSettings({ forceShell: true });
     refreshSettingsAccounts();
-    let rulesReady = null;
-    if (S.settingsTab === 'rules') rulesReady = loadRules();
+    let ready = null;
+    if (S.settingsTab === 'rules') ready = Promise.all([loadRules(), loadBlocksForPane()]);
+    if (S.settingsTab === 'organize' && XM.refreshLabelsViews) ready = Promise.resolve(XM.refreshLabelsViews());
+    if (S.settingsTab === 'appearance') ready = loadPrefsAndCapsForPane();
     if (S.settingsTab === 'oauth') loadOAuth();
-    return rulesReady;
+    return ready;
   }
   XM.openSettings = openSettings;
 
@@ -113,6 +123,7 @@
     let body = '';
     if (S.settingsTab === 'accounts') body = renderAccountsPane();
     else if (S.settingsTab === 'rules') body = renderRulesPane();
+    else if (S.settingsTab === 'organize') body = XM.renderOrganizePane ? XM.renderOrganizePane() : '<div class="settings-pane"><h4>标签与视图</h4></div>';
     else if (S.settingsTab === 'appearance') body = renderAppearancePane();
     else if (S.settingsTab === 'oauth') body = renderOAuthPane();
     else body = renderAboutPane();
@@ -350,12 +361,52 @@
     if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && !S.settingsRuleProgress) loadRules();
   };
 
+  async function loadBlocksForPane() {
+    if (!XM.loadBlocks) return;
+    await XM.loadBlocks();
+    if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit) renderSettings();
+  }
+
+  async function loadPrefsAndCapsForPane() {
+    const tasks = [];
+    if (XM.loadPreferences) tasks.push(XM.loadPreferences());
+    if (XM.loadCapabilities) tasks.push(XM.loadCapabilities());
+    await Promise.all(tasks);
+    if (S.settingsOpen && S.settingsTab === 'appearance') renderSettings();
+  }
+
   function ruleAccountLabel(accountId) {
     const id = Number(accountId) || 0;
     if (!id) return '全部账户';
     const a = accountById(id);
     return a ? (a.display_name || a.email) : ('账户 #' + id);
   }
+
+  const RULE_FIELDS = [
+    { key: 'from', label: '发件人', kind: 'text', ops: [['contains', '包含'], ['equals', '等于'], ['not_contains', '不包含']], hint: '姓名或邮箱，例如 github.com' },
+    { key: 'to', label: '收件人', kind: 'text', ops: [['contains', '包含'], ['equals', '等于'], ['not_contains', '不包含']], hint: '例如 me@example.com' },
+    { key: 'subject', label: '主题', kind: 'text', ops: [['contains', '包含'], ['equals', '等于'], ['not_contains', '不包含']], hint: '例如 invoice' },
+    { key: 'body', label: '正文', kind: 'text', ops: [['contains', '包含'], ['equals', '等于'], ['not_contains', '不包含']], hint: '匹配纯文本正文' },
+    { key: 'has_attachment', label: '附件', kind: 'bool', ops: [['eq', '等于']] },
+    { key: 'category', label: '分类', kind: 'category', ops: [['eq', '是'], ['not_equals', '不是']] },
+  ];
+  const RULE_ACTION_SPECS = [
+    { type: 'category', label: '设置分类', kind: 'category' },
+    { type: 'star', label: '星标', kind: 'flag' },
+    { type: 'seen', label: '已读状态', kind: 'seen' },
+    { type: 'label', label: '添加标签', kind: 'label' },
+    { type: 'mute', label: '不提醒', kind: 'none' },
+    { type: 'move', label: '移动到', kind: 'move' },
+  ];
+
+  function ruleFieldDef(field) {
+    return RULE_FIELDS.find((f) => f.key === field) || RULE_FIELDS[2];
+  }
+  function ruleActionSpec(type) {
+    return RULE_ACTION_SPECS.find((a) => a.type === type) || RULE_ACTION_SPECS[0];
+  }
+  function defaultRuleCond() { return { field: 'subject', op: 'contains', value: '' }; }
+  function defaultRuleAction() { return { type: 'category', value: (CATS[0] && CATS[0].key) || 'important' }; }
 
   function ruleFolderOptions(accountId) {
     const names = [];
@@ -367,10 +418,10 @@
     return names;
   }
 
-  function ruleMoveOptionsHtml(accountId, current) {
-    const cur = String(current || '');
+  function ruleMoveActionOptionsHtml(accountId, current) {
+    const cur = String(current || 'archive');
     const opt = (value, label) => '<option value="' + esc(value) + '"' + (cur === value ? ' selected' : '') + '>' + esc(label) + '</option>';
-    let html = opt('', '不移动') + opt('archive', '归档') + opt('junk', '垃圾邮件') + opt('trash', '废纸篓');
+    let html = opt('archive', '归档') + opt('junk', '垃圾邮件') + opt('trash', '废纸篓');
     const names = ruleFolderOptions(accountId);
     if (cur.startsWith('folder:')) {
       const name = cur.slice(7);
@@ -382,51 +433,190 @@
     return html;
   }
 
+  function ruleCondValueHtml(field, value) {
+    if (field === 'has_attachment') {
+      let on = true;
+      if (typeof value === 'string') on = !['0', 'false', 'no', 'off', ''].includes(value.toLowerCase());
+      else if (value === 0 || value === false) on = false;
+      return '<select class="input rule-cond-value" aria-label="附件条件">' +
+        '<option value="1"' + (on ? ' selected' : '') + '>含附件</option>' +
+        '<option value="0"' + (!on ? ' selected' : '') + '>无附件</option></select>';
+    }
+    if (field === 'category') {
+      const cur = String(value || (CATS[0] && CATS[0].key) || 'important');
+      return '<select class="input rule-cond-value" aria-label="分类条件">' +
+        CATS.map((c) => '<option value="' + esc(c.key) + '"' + (c.key === cur ? ' selected' : '') + '>' + esc(c.label) + '</option>').join('') + '</select>';
+    }
+    const def = ruleFieldDef(field);
+    return '<input class="input rule-cond-value" type="text" maxlength="200" placeholder="' + esc(def.hint || '') + '" value="' + esc(value == null ? '' : String(value)) + '" autocomplete="off" aria-label="条件内容">';
+  }
+
+  function ruleCondRowHtml(cond) {
+    const c = cond || defaultRuleCond();
+    const def = ruleFieldDef(c.field);
+    const curOp = def.ops.some((o) => o[0] === c.op) ? c.op : def.ops[0][0];
+    const fieldOpts = RULE_FIELDS.map((f) => '<option value="' + f.key + '"' + (f.key === def.key ? ' selected' : '') + '>' + esc(f.label) + '</option>').join('');
+    const opOpts = def.ops.map((o) => '<option value="' + o[0] + '"' + (o[0] === curOp ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('');
+    return '<div class="rule-cond-row" data-rule-cond>' +
+      '<select class="input rule-cond-field" aria-label="条件字段">' + fieldOpts + '</select>' +
+      '<select class="input rule-cond-op" aria-label="条件操作">' + opOpts + '</select>' +
+      '<span class="rule-cond-value-wrap">' + ruleCondValueHtml(def.key, c.value) + '</span>' +
+      '<button type="button" class="icon-btn rule-row-del" data-settings-action="rule-cond-remove" aria-label="删除条件" title="删除条件">' + I('x', 'ic-sm') + '</button>' +
+      '</div>';
+  }
+
+  function refreshRuleCondRow(row) {
+    if (!row) return;
+    const fSel = row.querySelector('.rule-cond-field');
+    const oSel = row.querySelector('.rule-cond-op');
+    const wrap = row.querySelector('.rule-cond-value-wrap');
+    if (!fSel || !oSel || !wrap) return;
+    const def = ruleFieldDef(fSel.value);
+    const curOp = oSel.value;
+    oSel.innerHTML = def.ops.map((o) => '<option value="' + o[0] + '">' + esc(o[1]) + '</option>').join('');
+    oSel.value = def.ops.some((o) => o[0] === curOp) ? curOp : def.ops[0][0];
+    wrap.innerHTML = ruleCondValueHtml(def.key, '');
+  }
+
+  function ruleActValueHtml(type, accountId, value) {
+    const spec = ruleActionSpec(type);
+    if (spec.kind === 'none') return '<span class="rule-act-note">新邮件不弹提醒，但仍保留未读状态</span>';
+    if (spec.kind === 'category') {
+      const cur = String(value || (CATS[0] && CATS[0].key) || 'important');
+      return '<select class="input rule-act-value" aria-label="动作分类">' +
+        CATS.map((c) => '<option value="' + esc(c.key) + '"' + (c.key === cur ? ' selected' : '') + '>' + esc(c.label) + '</option>').join('') + '</select>';
+    }
+    if (spec.kind === 'flag') {
+      const cur = (value === false || value === 0 || value === '0') ? '0' : '1';
+      return '<select class="input rule-act-value" aria-label="星标动作">' +
+        '<option value="1"' + (cur === '1' ? ' selected' : '') + '>加星标</option>' +
+        '<option value="0"' + (cur === '0' ? ' selected' : '') + '>取消星标</option></select>';
+    }
+    if (spec.kind === 'seen') {
+      const cur = (value === false || value === 0 || value === '0') ? '0' : '1';
+      return '<select class="input rule-act-value" aria-label="已读动作">' +
+        '<option value="1"' + (cur === '1' ? ' selected' : '') + '>标为已读</option>' +
+        '<option value="0"' + (cur === '0' ? ' selected' : '') + '>标为未读</option></select>';
+    }
+    if (spec.kind === 'label') {
+      const labels = S.labels || [];
+      const cur = value != null && value !== '' ? Number(value) : 0;
+      let opts = '';
+      if (!labels.length) opts += '<option value="">请先在「标签与视图」中创建标签</option>';
+      labels.forEach((l) => {
+        opts += '<option value="' + l.id + '"' + (Number(l.id) === cur ? ' selected' : '') + '>' + esc(l.name) + '</option>';
+      });
+      if (cur && !labels.some((l) => Number(l.id) === cur)) {
+        opts = '<option value="' + cur + '" selected>标签 #' + cur + '（不存在）</option>' + opts;
+      }
+      return '<select class="input rule-act-value" aria-label="目标标签">' + opts + '</select>';
+    }
+    return '<select class="input rule-act-value" aria-label="移动目标">' + ruleMoveActionOptionsHtml(accountId, value) + '</select>';
+  }
+
+  function ruleActRowHtml(act, accountId) {
+    const a = act || defaultRuleAction();
+    const spec = ruleActionSpec(a.type);
+    const typeOpts = RULE_ACTION_SPECS.map((s) => '<option value="' + s.type + '"' + (s.type === spec.type ? ' selected' : '') + '>' + esc(s.label) + '</option>').join('');
+    return '<div class="rule-act-row" data-rule-act data-last-type="' + spec.type + '">' +
+      '<select class="input rule-act-type" aria-label="动作类型">' + typeOpts + '</select>' +
+      '<span class="rule-act-value-wrap">' + ruleActValueHtml(spec.type, accountId, a.value) + '</span>' +
+      '<button type="button" class="icon-btn rule-row-del" data-settings-action="rule-act-remove" aria-label="删除动作" title="删除动作">' + I('x', 'ic-sm') + '</button>' +
+      '</div>';
+  }
+
+  function currentRuleAccountId() {
+    return Number(ruleVal('rule-account') || 0) || 0;
+  }
+
+  function refreshRuleActRow(row) {
+    if (!row) return;
+    const typeSel = row.querySelector('.rule-act-type');
+    const wrap = row.querySelector('.rule-act-value-wrap');
+    if (!typeSel || !wrap) return;
+    row.dataset.lastType = typeSel.value;
+    wrap.innerHTML = ruleActValueHtml(typeSel.value, currentRuleAccountId(), undefined);
+  }
+
   function ruleFormHtml(rule) {
     const r = Object.assign({
-      id: 0, name: '', account_id: 0, match_from: '', match_subject: '', match_to: '',
-      match_has_attachment: 0, match_category: '', action_category: '', action_star: 0, action_seen: 0, action_move: '',
+      id: 0, name: '', account_id: 0, conditions: [defaultRuleCond()], match: 'all',
+      actions: [defaultRuleAction()], stop_processing: true,
     }, rule || {});
+    const conds = Array.isArray(r.conditions) && r.conditions.length ? r.conditions : [defaultRuleCond()];
+    const acts = Array.isArray(r.actions) && r.actions.length ? r.actions : [defaultRuleAction()];
     const sel = (a, b) => (String(a) === String(b) ? ' selected' : '');
     const accId = Number(r.account_id) || 0;
     let accOpts = '<option value="0"' + sel(accId, 0) + '>全部账户</option>';
     (S.overview.accounts || []).forEach((a) => {
       accOpts += '<option value="' + a.id + '"' + sel(accId, a.id) + '>' + esc(a.display_name || a.email) + '（' + esc(a.email) + '）</option>';
     });
-    let matchCat = '<option value=""' + sel(r.match_category, '') + '>不限</option>';
-    let actCat = '<option value=""' + sel(r.action_category, '') + '>不修改</option>';
-    CATS.forEach((c) => {
-      matchCat += '<option value="' + c.key + '"' + sel(r.match_category, c.key) + '>' + esc(c.label) + '</option>';
-      actCat += '<option value="' + c.key + '"' + sel(r.action_category, c.key) + '>' + esc(c.label) + '</option>';
-    });
     return '<form class="rule-form" id="rule-form" novalidate>' +
       '<h5>' + (r.id ? '编辑规则' : '新建规则') + '</h5>' +
       '<div class="form-grid-2">' +
-      '<label class="field-stack"><span>规则名称</span><input class="input" id="rule-name" type="text" maxlength="80" placeholder="例如：GitHub 通知归档" value="' + esc(r.name) + '" autocomplete="off"></label>' +
+      '<label class="field-stack"><span>规则名称</span><input class="input" id="rule-name" type="text" maxlength="80" placeholder="例如：GitHub 通知归档" value="' + esc(r.name || '') + '" autocomplete="off"></label>' +
       '<label class="field-stack"><span>适用账户</span><select class="input" id="rule-account">' + accOpts + '</select></label>' +
       '</div>' +
-      '<div class="rule-form-section">匹配条件（全部满足）</div>' +
-      '<div class="rule-grid-3">' +
-      '<label class="field-stack"><span>发件人包含</span><input class="input" id="rule-match-from" type="text" maxlength="200" placeholder="例如：github.com" value="' + esc(r.match_from) + '" autocomplete="off"></label>' +
-      '<label class="field-stack"><span>主题包含</span><input class="input" id="rule-match-subject" type="text" maxlength="200" placeholder="例如：invoice" value="' + esc(r.match_subject) + '" autocomplete="off"></label>' +
-      '<label class="field-stack"><span>收件人包含</span><input class="input" id="rule-match-to" type="text" maxlength="200" placeholder="例如：me@example.com" value="' + esc(r.match_to) + '" autocomplete="off"></label>' +
-      '<label class="field-stack"><span>附件条件</span><select class="input" id="rule-match-has-attachment">' +
-      '<option value="0"' + sel(r.match_has_attachment, 0) + '>不限</option><option value="1"' + sel(r.match_has_attachment, 1) + '>含附件</option><option value="2"' + sel(r.match_has_attachment, 2) + '>无附件</option></select></label>' +
-      '<label class="field-stack"><span>当前分类</span><select class="input" id="rule-match-category">' + matchCat + '</select></label>' +
-      '</div>' +
-      '<div class="rule-form-section">执行动作（至少一项）</div>' +
-      '<div class="rule-grid-3">' +
-      '<label class="field-stack"><span>设置分类</span><select class="input" id="rule-action-category">' + actCat + '</select></label>' +
-      '<label class="field-stack"><span>星标</span><select class="input" id="rule-action-star"><option value="0"' + sel(r.action_star, 0) + '>不修改</option><option value="1"' + sel(r.action_star, 1) + '>加星标</option><option value="2"' + sel(r.action_star, 2) + '>取消星标</option></select></label>' +
-      '<label class="field-stack"><span>已读状态</span><select class="input" id="rule-action-seen"><option value="0"' + sel(r.action_seen, 0) + '>不修改</option><option value="1"' + sel(r.action_seen, 1) + '>标为已读</option><option value="2"' + sel(r.action_seen, 2) + '>标为未读</option></select></label>' +
-      '<label class="field-stack"><span>移动到</span><select class="input" id="rule-action-move">' + ruleMoveOptionsHtml(accId, r.action_move) + '</select></label>' +
-      '</div>' +
-      '<p class="helper rule-form-hint">选中「移动到」的账户后，只会处理该账户里存在目标文件夹的邮件；归档在缺少归档文件夹时会自动创建。规则只对收件箱里的邮件生效。</p>' +
+      '<div class="rule-form-section"><span class="rule-section-title">匹配条件</span>' +
+      '<div class="rule-section-tools">' +
+      '<label class="rule-match-mode"><span>关系</span><select class="input rule-match-select" id="rule-match">' +
+      '<option value="all"' + (r.match !== 'any' ? ' selected' : '') + '>全部满足（AND）</option>' +
+      '<option value="any"' + (r.match === 'any' ? ' selected' : '') + '>任一满足（OR）</option>' +
+      '</select></label>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-cond-add">' + I('plus', 'ic-sm') + '添加条件</button>' +
+      '</div></div>' +
+      '<div class="rule-cond-list" id="rule-cond-list">' + conds.map((c) => ruleCondRowHtml(c)).join('') + '</div>' +
+      '<div class="rule-form-section"><span class="rule-section-title">执行动作</span>' +
+      '<div class="rule-section-tools">' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-act-add">' + I('plus', 'ic-sm') + '添加动作</button>' +
+      '</div></div>' +
+      '<div class="rule-act-list" id="rule-act-list">' + acts.map((a) => ruleActRowHtml(a, accId)).join('') + '</div>' +
+      '<label class="check-line rule-stop-line"><input type="checkbox" id="rule-stop"' + (r.stop_processing !== false ? ' checked' : '') + '><span>命中此规则后停止匹配后续规则</span></label>' +
+      '<p class="helper rule-form-hint">规则按从上到下的顺序匹配新到收件箱的邮件；屏蔽名单先于规则生效。同一类动作只能设置一次；移动到账户不存在的自定义文件夹时会跳过。</p>' +
+      '<div class="rule-preview-result" id="rule-preview-result" role="status" hidden></div>' +
       '<p class="form-error" id="rule-form-error" role="alert" hidden></p>' +
       '<div class="settings-actions-row rule-form-actions">' +
       '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="rule-cancel">取消</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-preview">' + I('eye', 'ic-sm') + '预览影响</button>' +
       '<button type="button" class="btn btn-primary btn-sm" data-settings-action="rule-save" data-id="' + (r.id || 0) + '">' + I('check', 'ic-sm') + '保存规则</button>' +
       '</div></form>';
+  }
+
+  function blocksRowsHtml(blocks) {
+    if (blocks === null || blocks === undefined) return '<p class="help">正在加载屏蔽列表…</p>';
+    if (!blocks.length) return '<p class="help block-empty">还没有屏蔽任何发件人。</p>';
+    let html = '';
+    blocks.forEach((b) => {
+      const scope = Number(b.account_id) ? ruleAccountLabel(b.account_id) : '全部账户';
+      html += '<div class="block-row" data-block-id="' + b.id + '">' +
+        '<span class="pill-status block-kind">' + (b.kind === 'domain' ? '域名' : '地址') + '</span>' +
+        '<span class="block-value">' + esc(b.value) + '</span>' +
+        '<span class="block-scope">' + esc(scope) + '</span>' +
+        '<button type="button" class="btn btn-danger-ghost btn-sm" data-settings-action="block-delete" data-id="' + b.id + '">' + I('trash', 'ic-sm') + '解除</button>' +
+        '</div>';
+    });
+    return html;
+  }
+
+  function renderBlocksSectionHtml() {
+    const accounts = S.overview.accounts || [];
+    let accOpts = '<option value="0">全部账户</option>';
+    accounts.forEach((a) => {
+      accOpts += '<option value="' + a.id + '">' + esc(a.display_name || a.email) + '</option>';
+    });
+    return '<section class="blocks-section" aria-labelledby="blocks-title">' +
+      '<div class="settings-head-row"><div><h5 id="blocks-title">发件人屏蔽</h5></div></div>' +
+      '<p class="lead">被屏蔽的发件人之后到达的新邮件会直接进入垃圾邮件且不提醒；屏蔽是本地策略，不会修改邮箱服务商的阻止名单，也不会移动历史邮件。</p>' +
+      '<div class="block-add-form" id="block-form">' +
+      '<select class="input" id="block-kind" aria-label="屏蔽类型"><option value="address">完整邮箱地址</option><option value="domain">整个域名</option></select>' +
+      '<input class="input block-value-input" id="block-value" type="text" maxlength="320" placeholder="name@example.com" autocomplete="off" spellcheck="false" aria-label="要屏蔽的地址或域名">' +
+      '<select class="input" id="block-account" aria-label="生效账户">' + accOpts + '</select>' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="block-add">' + I('plus', 'ic-sm') + '添加屏蔽</button>' +
+      '</div>' +
+      '<p class="form-error" id="block-form-error" role="alert" hidden></p>' +
+      (S.settingsBlocksError ? '<div class="callout error" style="margin-bottom:8px">' + I('alert-circle') + '<div>' + esc(S.settingsBlocksError) + ' <button type="button" class="btn-link" data-settings-action="blocks-reload">重试</button></div></div>' : '') +
+      '<div class="blocks-list" id="settings-blocks-list">' + blocksRowsHtml(S.settingsBlocks) + '</div>' +
+      '</section>';
   }
 
   function renderRulesPane() {
@@ -440,13 +630,14 @@
       const edit = S.settingsRuleEdit;
       const isNew = !!(edit && !edit.id);
       let html = '';
-      if (isNew) html += ruleFormHtml(edit);
+      if (isNew) html += '<div class="rule-card editing-new">' + ruleFormHtml(edit) + '</div>';
       if (!rules.length && !isNew) {
-        html += '<div class="empty-state" style="padding:28px 10px"><h3>还没有过滤规则</h3><p>创建规则后，新到的收件箱邮件会按顺序自动应用第一条命中的规则；也可以一键应用到现有邮件。</p></div>';
+        html += '<div class="empty-state" style="padding:28px 10px"><h3>还没有过滤规则</h3><p>创建规则后，新到的收件箱邮件会按顺序自动匹配；可以设置全部/任一条件、多个动作与命中后是否继续匹配，也可以先预览再应用到现有邮件。</p></div>';
       }
-      rules.forEach((rule) => {
+      rules.forEach((rule, idx) => {
         const editing = !!(edit && Number(edit.id) === Number(rule.id));
         const applying = S.settingsRuleProgress === ('apply:' + rule.id);
+        const busy = !!S.settingsRuleProgress;
         html += '<div class="rule-card' + (rule.enabled ? '' : ' disabled') + '" data-rule-id="' + rule.id + '">' +
           '<div class="rule-head">' +
           '<strong class="rule-name">' + esc(rule.name || '未命名规则') + '</strong>' +
@@ -455,10 +646,15 @@
           '<label class="switch rule-switch" title="' + (rule.enabled ? '点击停用' : '点击启用') + '"><input type="checkbox" data-settings-action="rule-toggle" data-id="' + rule.id + '"' + (rule.enabled ? ' checked' : '') + '><span class="switch-track" aria-hidden="true"></span><span class="sr-only">启用规则</span></label>' +
           '</div>' +
           '<div class="rule-summary">' + esc(rule.summary || '') + '</div>' +
+          '<div class="rule-stop-note">' + (rule.stop_processing !== false ? '命中后停止匹配后续规则' : '命中后继续匹配后续规则') + '</div>' +
           '<div class="rule-actions">' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-edit" data-id="' + rule.id + '"' + (S.settingsRuleProgress ? ' disabled' : '') + '>' + I('edit', 'ic-sm') + '编辑</button>' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-apply" data-id="' + rule.id + '"' + (S.settingsRuleProgress ? ' disabled' : '') + '>' + I('play', 'ic-sm') + (applying ? '正在应用…' : '应用到现有邮件') + '</button>' +
-          '<button type="button" class="btn btn-danger-ghost btn-sm" data-settings-action="rule-delete" data-id="' + rule.id + '"' + (S.settingsRuleProgress ? ' disabled' : '') + '>' + I('trash', 'ic-sm') + '删除</button>' +
+          '<div class="rule-order-btns">' +
+          '<button type="button" class="icon-btn" data-settings-action="rule-priority-up" data-id="' + rule.id + '" aria-label="上移规则" title="上移规则"' + (idx === 0 || busy ? ' disabled' : '') + '>' + I('chevron-up', 'ic-sm') + '</button>' +
+          '<button type="button" class="icon-btn" data-settings-action="rule-priority-down" data-id="' + rule.id + '" aria-label="下移规则" title="下移规则"' + (idx === rules.length - 1 || busy ? ' disabled' : '') + '>' + I('chevron-down', 'ic-sm') + '</button>' +
+          '</div>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-edit" data-id="' + rule.id + '"' + (busy ? ' disabled' : '') + '>' + I('edit', 'ic-sm') + '编辑</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-settings-action="rule-apply" data-id="' + rule.id + '"' + (busy ? ' disabled' : '') + '>' + I('play', 'ic-sm') + (applying ? '正在应用…' : '应用到现有邮件') + '</button>' +
+          '<button type="button" class="btn btn-danger-ghost btn-sm" data-settings-action="rule-delete" data-id="' + rule.id + '"' + (busy ? ' disabled' : '') + '>' + I('trash', 'ic-sm') + '删除</button>' +
           '</div>' +
           (editing ? ruleFormHtml(rule) : '') +
           '</div>';
@@ -471,9 +667,11 @@
     return '<div class="settings-pane">' +
       '<div class="settings-head-row"><div><h4>过滤规则</h4></div>' +
       '<button type="button" class="btn btn-primary btn-sm" data-settings-action="rule-new"' + (S.settingsRuleEdit || S.settingsRuleProgress ? ' disabled' : '') + '>' + I('plus', 'ic-sm') + '新建规则</button></div>' +
-      '<p class="lead">新邮件进入收件箱时，按从上到下的顺序应用第一条命中的启用规则，可自动分类、加星标、标为已读或移动到文件夹。「应用到现有邮件」只处理收件箱里的邮件，每批最多 200 封，可重复执行直到完成。</p>' +
+      '<p class="lead">新邮件进入收件箱时，按从上到下的顺序匹配启用规则。每条规则可设置全部/任一条件，并组合分类、星标、已读、标签、不提醒与移动等动作；默认命中第一条后停止。「应用到现有邮件」只处理收件箱里的邮件，每批最多 200 封，可重复执行直到完成。</p>' +
       (S.settingsRulesError && S.settingsRules ? '<div class="callout error" style="margin-bottom:10px">' + I('alert-circle') + '<div>' + esc(S.settingsRulesError) + '</div></div>' : '') +
-      body + '</div>';
+      body +
+      renderBlocksSectionHtml() +
+      '</div>';
   }
 
   function ruleVal(id) {
@@ -482,19 +680,63 @@
   }
 
   function collectRuleForm() {
+    const conditions = [];
+    document.querySelectorAll('#rule-cond-list [data-rule-cond]').forEach((row) => {
+      const field = row.querySelector('.rule-cond-field') ? row.querySelector('.rule-cond-field').value : 'subject';
+      const op = row.querySelector('.rule-cond-op') ? row.querySelector('.rule-cond-op').value : 'contains';
+      const ctrl = row.querySelector('.rule-cond-value');
+      let value;
+      if (field === 'has_attachment') value = ctrl ? ctrl.value === '1' : true;
+      else value = ctrl ? String(ctrl.value || '').trim() : '';
+      conditions.push({ field, op, value });
+    });
+    const actions = [];
+    document.querySelectorAll('#rule-act-list [data-rule-act]').forEach((row) => {
+      const typeSel = row.querySelector('.rule-act-type');
+      const type = typeSel ? typeSel.value : 'category';
+      const ctrl = row.querySelector('.rule-act-value');
+      const act = { type };
+      if (type === 'mute') { actions.push(act); return; }
+      if (type === 'star' || type === 'seen' || type === 'label') {
+        act.value = Number(ctrl ? ctrl.value : 0) || 0;
+      } else {
+        act.value = ctrl ? String(ctrl.value || '').trim() : '';
+      }
+      actions.push(act);
+    });
+    const matchEl = $id('rule-match');
+    const stopEl = $id('rule-stop');
     return {
       name: ruleVal('rule-name'),
       account_id: Number(ruleVal('rule-account') || 0),
-      match_from: ruleVal('rule-match-from'),
-      match_subject: ruleVal('rule-match-subject'),
-      match_to: ruleVal('rule-match-to'),
-      match_has_attachment: Number(ruleVal('rule-match-has-attachment') || 0),
-      match_category: ruleVal('rule-match-category'),
-      action_category: ruleVal('rule-action-category'),
-      action_star: Number(ruleVal('rule-action-star') || 0),
-      action_seen: Number(ruleVal('rule-action-seen') || 0),
-      action_move: ruleVal('rule-action-move'),
+      conditions,
+      match: matchEl && matchEl.value === 'any' ? 'any' : 'all',
+      actions,
+      stop_processing: !!(stopEl && stopEl.checked),
     };
+  }
+
+  function validateRulePayload(payload) {
+    if (!payload.conditions.length) return '至少设置一个匹配条件';
+    if (payload.conditions.length > 10) return '最多设置 10 个匹配条件';
+    for (let i = 0; i < payload.conditions.length; i++) {
+      const c = payload.conditions[i];
+      const def = ruleFieldDef(c.field);
+      if (def.kind === 'text' && !String(c.value || '').trim()) return '第 ' + (i + 1) + ' 个条件缺少匹配内容';
+    }
+    if (!payload.actions.length) return '至少设置一个执行动作';
+    if (payload.actions.length > 10) return '最多设置 10 个执行动作';
+    const seen = new Set();
+    for (const a of payload.actions) {
+      if (a.type === 'label' && !a.value) return '请选择要添加的标签，或先创建标签';
+      if (a.type === 'move' && !a.value) return '请选择移动目标';
+      if (a.type === 'category' && !a.value) return '请选择动作分类';
+      if (['category', 'star', 'seen', 'move'].includes(a.type)) {
+        if (seen.has(a.type)) return '同一类动作只能设置一次';
+        seen.add(a.type);
+      }
+    }
+    return '';
   }
 
   function showRuleError(msg) {
@@ -509,13 +751,103 @@
     if (el) { el.hidden = true; el.textContent = ''; }
   }
 
+  function clearRulePreview() {
+    const el = $id('rule-preview-result');
+    if (el) { el.hidden = true; el.innerHTML = ''; }
+  }
+
+  function showBlockError(msg) {
+    const el = $id('block-form-error');
+    if (!el) { toast(msg, 'error', 3600); return; }
+    el.textContent = msg;
+    el.hidden = !msg;
+  }
+
+  function refreshBlocksDom() {
+    const box = $id('settings-blocks-list');
+    if (box) box.innerHTML = blocksRowsHtml(S.settingsBlocks);
+    if (S.settingsBlocksError) {
+      const errBox = document.querySelector('.blocks-section');
+      if (errBox && XM.renderSettings && !S.settingsRuleEdit) renderSettings();
+    }
+  }
+
+  function addRuleCondRow() {
+    const list = $id('rule-cond-list');
+    if (!list) return;
+    if (list.querySelectorAll('[data-rule-cond]').length >= 10) { showRuleError('最多设置 10 个匹配条件'); return; }
+    hideRuleError();
+    clearRulePreview();
+    list.insertAdjacentHTML('beforeend', ruleCondRowHtml(defaultRuleCond()));
+    const rows = list.querySelectorAll('[data-rule-cond]');
+    const last = rows[rows.length - 1];
+    const inp = last ? last.querySelector('.rule-cond-value') : null;
+    if (inp) { try { inp.focus(); } catch (e) { /* ignore */ } }
+  }
+
+  function addRuleActRow() {
+    const list = $id('rule-act-list');
+    if (!list) return;
+    if (list.querySelectorAll('[data-rule-act]').length >= 10) { showRuleError('最多设置 10 个执行动作'); return; }
+    hideRuleError();
+    clearRulePreview();
+    list.insertAdjacentHTML('beforeend', ruleActRowHtml(defaultRuleAction(), currentRuleAccountId()));
+    const rows = list.querySelectorAll('[data-rule-act]');
+    const last = rows[rows.length - 1];
+    const sel = last ? last.querySelector('.rule-act-type') : null;
+    if (sel) { try { sel.focus(); } catch (e) { /* ignore */ } }
+  }
+
+  function removeRuleRow(btn, kind) {
+    const selector = kind === 'cond' ? '[data-rule-cond]' : '[data-rule-act]';
+    const row = btn.closest(selector);
+    const list = row ? row.parentElement : null;
+    if (!row || !list) return;
+    if (list.querySelectorAll(selector).length <= 1) {
+      toast(kind === 'cond' ? '至少保留一个匹配条件' : '至少保留一个执行动作', 'info', 2200);
+      return;
+    }
+    row.remove();
+    hideRuleError();
+    clearRulePreview();
+  }
+
+  async function previewRule(btn) {
+    if (btn.disabled) return;
+    hideRuleError();
+    clearRulePreview();
+    const payload = collectRuleForm();
+    const bad = validateRulePayload(payload);
+    if (bad) { showRuleError(bad); return; }
+    btn.disabled = true;
+    try {
+      const res = await api('/api/rules/preview', { method: 'POST', body: payload });
+      const el = $id('rule-preview-result');
+      if (el) {
+        const matched = Number(res && res.matched) || 0;
+        const pending = Number(res && res.pending) || 0;
+        el.innerHTML = '<strong>预览结果</strong>收件箱中有 ' + matched + ' 封邮件符合条件，其中 ' + pending + ' 封需要更新。' +
+          (res && res.truncated ? '（仅扫描前 5000 封候选邮件）' : '');
+        el.hidden = false;
+      }
+    } catch (e) {
+      if (e.status !== 401) showRuleError(e.message || '预览失败');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function saveRule(btn, ruleId) {
     if (btn.disabled) return;
+    hideRuleError();
     const payload = collectRuleForm();
+    const bad = validateRulePayload(payload);
+    if (bad) { showRuleError(bad); return; }
     btn.disabled = true;
     try {
       if (ruleId) await api('/api/rules/' + ruleId, { method: 'PATCH', body: payload });
       else await api('/api/rules', { method: 'POST', body: payload });
+      markLocalChange();
       S.settingsRuleEdit = null;
       toast(ruleId ? '规则已更新' : '规则已创建', 'success', 2200);
       await loadRules({ force: true });
@@ -529,6 +861,7 @@
     const rule = (S.settingsRules || []).find((r) => Number(r.id) === Number(ruleId));
     if (!rule) return;
     try {
+      markLocalChange();
       await api('/api/rules/' + ruleId, { method: 'PATCH', body: { enabled: on } });
       rule.enabled = on;
       const card = document.querySelector('.rule-card[data-rule-id="' + Number(ruleId) + '"]');
@@ -557,6 +890,7 @@
     });
     if (!ok) return;
     try {
+      markLocalChange();
       await api('/api/rules/' + ruleId, { method: 'DELETE' });
       if (S.settingsRuleEdit && Number(S.settingsRuleEdit.id) === Number(ruleId)) S.settingsRuleEdit = null;
       toast('已删除规则', 'success', 2000);
@@ -569,7 +903,18 @@
   function editRule(ruleId) {
     const rule = (S.settingsRules || []).find((r) => Number(r.id) === Number(ruleId));
     if (!rule) return;
-    S.settingsRuleEdit = Object.assign({}, rule);
+    S.settingsRuleEdit = {
+      id: rule.id,
+      name: rule.name || '',
+      account_id: Number(rule.account_id) || 0,
+      conditions: (Array.isArray(rule.conditions) ? rule.conditions : []).map((c) => Object.assign({}, c)),
+      match: rule.match === 'any' ? 'any' : 'all',
+      actions: (Array.isArray(rule.actions) ? rule.actions : []).map((a) => Object.assign({}, a)),
+      stop_processing: rule.stop_processing !== false,
+      enabled: !!rule.enabled,
+    };
+    if (!S.settingsRuleEdit.conditions.length) S.settingsRuleEdit.conditions = [defaultRuleCond()];
+    if (!S.settingsRuleEdit.actions.length) S.settingsRuleEdit.actions = [defaultRuleAction()];
     renderSettings();
     setTimeout(() => {
       const el = $id('rule-name');
@@ -580,8 +925,7 @@
   function newRule() {
     S.settingsRuleEdit = {
       id: 0, name: '', account_id: S.accountId != null ? Number(S.accountId) : 0,
-      match_from: '', match_subject: '', match_to: '', match_has_attachment: 0, match_category: '',
-      action_category: '', action_star: 0, action_seen: 0, action_move: '',
+      conditions: [defaultRuleCond()], match: 'all', actions: [defaultRuleAction()], stop_processing: true,
     };
     renderSettings();
     setTimeout(() => {
@@ -591,12 +935,35 @@
   }
 
   function onRuleAccountChange() {
-    const accEl = $id('rule-account');
-    const moveEl = $id('rule-action-move');
-    if (!accEl || !moveEl) return;
-    const current = moveEl.value;
-    moveEl.innerHTML = ruleMoveOptionsHtml(Number(accEl.value || 0), current);
-    moveEl.value = current;
+    const accId = currentRuleAccountId();
+    document.querySelectorAll('#rule-act-list [data-rule-act]').forEach((row) => {
+      const typeSel = row.querySelector('.rule-act-type');
+      const wrap = row.querySelector('.rule-act-value-wrap');
+      if (!typeSel || !wrap || typeSel.value !== 'move') return;
+      const cur = wrap.querySelector('.rule-act-value');
+      wrap.innerHTML = ruleActValueHtml('move', accId, cur ? cur.value : '');
+    });
+    clearRulePreview();
+  }
+
+  async function moveRule(ruleId, delta) {
+    if (S.settingsRuleProgress) return;
+    const list = (S.settingsRules || []).slice();
+    const idx = list.findIndex((r) => Number(r.id) === Number(ruleId));
+    const swap = idx + delta;
+    if (idx < 0 || swap < 0 || swap >= list.length) return;
+    const tmp = list[idx];
+    list[idx] = list[swap];
+    list[swap] = tmp;
+    try {
+      markLocalChange();
+      const res = await api('/api/rules/reorder', { method: 'POST', body: { ids: list.map((r) => r.id) } });
+      S.settingsRules = (res && res.rules) || list;
+      toast('规则顺序已更新', 'success', 1800);
+      if (S.settingsOpen && S.settingsTab === 'rules') renderSettings();
+    } catch (e) {
+      if (e.status !== 401) toast(e.message || '调整规则顺序失败', 'error', 3500);
+    }
   }
 
   async function applyRule(ruleId) {
@@ -605,38 +972,107 @@
     S.settingsRuleProgressText = '正在应用规则…';
     renderSettings();
     let updated = 0;
+    let failed = 0;
     let complete = false;
-    let failed = '';
+    let errorMsg = '';
     try {
       for (let round = 0; round < 50; round++) {
         markLocalChange();
         const res = await api('/api/rules/' + ruleId + '/apply', { method: 'POST', body: {}, timeout: 120000 });
         const n = Number(res.updated) || 0;
+        const f = Number(res.failed) || 0;
         updated += n;
+        failed += f;
         const remaining = Number(res.remaining) || 0;
-        S.settingsRuleProgressText = '已更新 ' + updated + ' 封' + (remaining > 0 ? ('，剩余 ' + remaining + ' 封…') : '');
+        S.settingsRuleProgressText = '已更新 ' + updated + ' 封' +
+          (failed ? ('，' + failed + ' 封失败') : '') +
+          (remaining > 0 ? ('，剩余 ' + remaining + ' 封…') : '');
         const el = document.querySelector('.rule-progress');
         if (el) el.textContent = S.settingsRuleProgressText;
         if (remaining <= 0) { complete = true; break; }
         if (n <= 0) break;
       }
     } catch (e) {
-      failed = e.message || '应用失败';
-      if (e.status !== 401) toast(failed, 'error', 5000);
+      errorMsg = e.message || '应用失败';
+      if (e.status !== 401) toast(errorMsg, 'error', 5000);
     }
     markLocalChange();
     S.settingsRuleProgress = '';
     S.settingsRuleProgressText = '';
-    if (updated) {
+    if (updated || failed) {
       if (XM.refreshOverviewOnly) await XM.refreshOverviewOnly();
       if (XM.refreshLoaded) await XM.refreshLoaded();
     }
     if (S.settingsOpen && S.settingsTab === 'rules') renderSettings();
-    if (!failed) {
-      toast(updated
-        ? ('已把规则应用到 ' + updated + ' 封现有邮件' + (complete ? '' : '（未全部完成）'))
-        : '没有需要更新的现有邮件', updated ? 'success' : 'info', 3000);
+    if (!errorMsg) {
+      if (updated || failed) {
+        let msg;
+        if (failed) msg = '已更新 ' + updated + ' 封，' + failed + ' 封因远端文件夹或网络问题失败';
+        else msg = '已把规则应用到 ' + updated + ' 封现有邮件';
+        if (!complete) msg += failed ? '（部分未完成）' : '（未全部完成）';
+        toast(msg, failed ? 'info' : 'success', failed ? 4200 : 3000);
+      } else {
+        toast('没有需要更新的现有邮件', 'info', 2800);
+      }
     }
+  }
+
+  async function addBlock(btn) {
+    if (btn.disabled) return;
+    const kindEl = $id('block-kind');
+    const valEl = $id('block-value');
+    const accEl = $id('block-account');
+    const kind = kindEl ? kindEl.value : 'address';
+    const value = valEl ? valEl.value.trim() : '';
+    const accountId = Number(accEl ? accEl.value : 0) || 0;
+    showBlockError('');
+    if (!value) {
+      showBlockError(kind === 'domain' ? '请输入要屏蔽的域名' : '请输入要屏蔽的邮箱地址');
+      if (valEl) valEl.focus();
+      return;
+    }
+    btn.disabled = true;
+    try {
+      markLocalChange();
+      S.localBlocksAt = Date.now();
+      await api('/api/blocks', { method: 'POST', body: { kind, value, account_id: accountId } });
+      toast('已添加屏蔽：' + value, 'success', 2400);
+      if (valEl) valEl.value = '';
+      if (XM.loadBlocks) await XM.loadBlocks();
+      refreshBlocksDom();
+    } catch (e) {
+      if (e.status !== 401) showBlockError(e.message || '添加屏蔽失败');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function deleteBlock(btn, id) {
+    const block = (S.settingsBlocks || []).find((b) => Number(b.id) === Number(id));
+    if (!block) return;
+    const ok = await confirmDialog({
+      title: '解除屏蔽？',
+      message: '将解除对「' + block.value + '」的屏蔽，之后到达的新邮件会恢复正常处理。已移入垃圾邮件的邮件不会自动移回。',
+      confirmText: '解除屏蔽',
+    });
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+      markLocalChange();
+      S.localBlocksAt = Date.now();
+      await api('/api/blocks/' + Number(id), { method: 'DELETE' });
+      toast('已解除屏蔽', 'success', 2000);
+      if (XM.loadBlocks) await XM.loadBlocks();
+      refreshBlocksDom();
+    } catch (e) {
+      btn.disabled = false;
+      if (e.status !== 401) toast(e.message || '解除屏蔽失败', 'error', 3500);
+    }
+  }
+
+  async function reloadBlocks() {
+    if (XM.loadBlocks) await XM.loadBlocks();
+    if (S.settingsOpen && S.settingsTab === 'rules') renderSettings();
   }
 
   /* ---------- 授权登录 ---------- */
@@ -764,6 +1200,200 @@
   }
 
   /* ---------- 外观与偏好 ---------- */
+  function privacyPolicyLabel(policy) {
+    return policy === 'block' ? '全部阻止' : (policy === 'prompt' ? '询问' : '始终加载');
+  }
+
+  function renderPrivacyCardHtml() {
+    if (S.settingsPrefsError && !S.settingsPrefs) {
+      return '<section class="pref-card" id="privacy-card">' +
+        '<div class="pref-row"><div><div class="pref-title">远程图片隐私</div><div class="pref-desc">决定阅读邮件时是否自动加载外部图片。默认始终加载。</div></div><span class="pill-status err">加载失败</span></div>' +
+        '<p class="form-error" role="alert">' + esc(S.settingsPrefsError) + '</p>' +
+        '<div class="pref-actions"><button type="button" class="btn btn-secondary btn-sm" data-settings-action="privacy-reload">' + I('rotate-ccw', 'ic-sm') + '重试</button></div></section>';
+    }
+    if (!S.settingsPrefs) {
+      return '<section class="pref-card" id="privacy-card">' +
+        '<div class="pref-row"><div><div class="pref-title">远程图片隐私</div><div class="pref-desc">正在加载服务器端的图片加载策略…</div></div></div>' +
+        '<div class="reader-loading" style="padding:2px 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:60%"></div></div></section>';
+    }
+    const prefs = S.settingsPrefs;
+    const policy = prefs.privacy_images === 'prompt' || prefs.privacy_images === 'block' ? prefs.privacy_images : 'load';
+    const allow = Array.isArray(prefs.image_allowlist) ? prefs.image_allowlist : [];
+    const segs = [
+      ['load', '始终加载', '图片自动加载，与旧版行为一致'],
+      ['prompt', '询问', '阻止外部图片，并在邮件顶部提示选择是否显示'],
+      ['block', '全部阻止', '始终阻止外部图片，可单次显示或加入发件人白名单'],
+    ];
+    let segHtml = '';
+    segs.forEach((item) => {
+      const on = policy === item[0];
+      segHtml += '<button type="button" class="seg-btn' + (on ? ' active' : '') + '" data-settings-action="privacy-policy" data-policy="' + item[0] + '" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + esc(item[2]) + '">' + esc(item[1]) + '</button>';
+    });
+    let chips;
+    if (!allow.length) {
+      chips = '<p class="help allowlist-empty">白名单为空。在阅读邮件时可将具体发件地址加入白名单。</p>';
+    } else {
+      chips = '<div class="allowlist-chips">' + allow.map((email) =>
+        '<span class="allowlist-chip"><span>' + esc(email) + '</span>' +
+        '<button type="button" data-settings-action="allowlist-remove" data-email="' + esc(email) + '" aria-label="将 ' + esc(email) + ' 移出图片白名单" title="移出白名单">' + I('x', 'ic-sm') + '</button></span>'
+      ).join('') + '</div>';
+    }
+    return '<section class="pref-card" id="privacy-card">' +
+      '<div class="pref-row"><div><div class="pref-title">远程图片隐私</div><div class="pref-desc">服务器在输出阅读与打印内容时执行此策略，所有设备共享。询问或阻止模式下，被拦截的图片不会留下自动加载地址。</div></div>' +
+      '<span class="pill-status' + (policy === 'load' ? ' ok' : '') + '">' + privacyPolicyLabel(policy) + '</span></div>' +
+      '<div class="seg pref-seg" role="group" aria-label="远程图片加载策略">' + segHtml + '</div>' +
+      '<div class="allowlist-block"><div class="allowlist-head"><span>始终允许的发件地址</span><span class="help">精确匹配邮箱地址，不按域名或显示名匹配；修改后新打开的邮件生效。</span></div>' +
+      chips +
+      '<div class="allowlist-add-row"><input class="input" id="allowlist-email" type="email" maxlength="320" placeholder="name@example.com" autocomplete="off" spellcheck="false" aria-label="添加到图片白名单的邮箱地址">' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="allowlist-add">' + I('plus', 'ic-sm') + '添加</button></div>' +
+      '<p class="form-error" id="allowlist-error" role="alert" hidden></p></div></section>';
+  }
+
+  function searchStatusMeta(cap) {
+    const s = (cap && cap.search) || {};
+    const status = s.status || (s.available ? 'ready' : 'unavailable');
+    const map = {
+      ready: { label: '就绪', cls: ' ok', desc: '' },
+      building: { label: '正在建立索引', cls: ' warn', desc: '索引建立期间搜索会自动使用旧匹配逻辑，完成后恢复全文检索。' },
+      unavailable: { label: '未启用 FTS5', cls: '', desc: '当前 SQLite 不支持 FTS5 或所需分词器，搜索仍可使用但会回退为较慢的 LIKE 匹配。' },
+      error: { label: '索引异常', cls: ' err', desc: '全文索引不可用，搜索已回退为 LIKE 匹配；可尝试重建索引。' },
+    };
+    return Object.assign({}, s, map[status] || map.unavailable);
+  }
+
+  function renderSearchCardHtml() {
+    if (S.settingsCapsError && !S.settingsCaps) {
+      return '<section class="pref-card" id="search-index-card">' +
+        '<div class="pref-row"><div><div class="pref-title">全文搜索索引</div><div class="pref-desc">索引保存在本机 SQLite 中，可由邮件数据随时重建。</div></div><span class="pill-status err">加载失败</span></div>' +
+        '<p class="form-error" role="alert">' + esc(S.settingsCapsError) + '</p>' +
+        '<div class="pref-actions"><button type="button" class="btn btn-secondary btn-sm" data-settings-action="search-reload">' + I('rotate-ccw', 'ic-sm') + '重试</button></div></section>';
+    }
+    if (!S.settingsCaps) {
+      return '<section class="pref-card" id="search-index-card">' +
+        '<div class="pref-row"><div><div class="pref-title">全文搜索索引</div><div class="pref-desc">正在读取搜索索引状态…</div></div></div>' +
+        '<div class="reader-loading" style="padding:2px 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:60%"></div></div></section>';
+    }
+    const s = searchStatusMeta(S.settingsCaps);
+    const modeText = s.mode === 'fts5' ? 'FTS5 全文索引' : 'LIKE 回退匹配';
+    const tok = s.tokenizer ? (' · 分词器 ' + s.tokenizer) : '';
+    const rebuilding = !!S.searchRebuilding;
+    return '<section class="pref-card" id="search-index-card">' +
+      '<div class="pref-row"><div><div class="pref-title">全文搜索索引</div><div class="pref-desc">索引保存在本机 SQLite 中，可由邮件数据随时重建；重建期间不影响收信与阅读。当前模式：' + esc(modeText) + esc(tok) + '。</div></div>' +
+      '<span class="pill-status' + esc(s.cls) + '">' + esc(rebuilding ? '重建中' : s.label) + '</span></div>' +
+      (s.desc ? '<p class="help search-status-desc">' + esc(s.desc) + '</p>' : '') +
+      (s.error ? '<p class="form-error search-error" role="alert">' + esc(String(s.error)) + '</p>' : '') +
+      '<div class="pref-actions"><span class="help">中文短词或索引不可用时会自动使用参数化 LIKE 搜索。</span>' +
+      '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="search-rebuild"' + (rebuilding ? ' disabled' : '') + '>' + I('refresh', rebuilding ? 'spin' : 'ic-sm') + (rebuilding ? '正在重建…' : '重建索引') + '</button></div></section>';
+  }
+
+  function updatePrivacyCardDom() {
+    const el = $id('privacy-card');
+    if (el) el.outerHTML = renderPrivacyCardHtml();
+  }
+
+  function updateSearchCardDom() {
+    const el = $id('search-index-card');
+    if (el) el.outerHTML = renderSearchCardHtml();
+  }
+
+  function showAllowlistError(msg) {
+    const el = $id('allowlist-error');
+    if (!el) { toast(msg, 'error', 3600); return; }
+    el.textContent = msg || '';
+    el.hidden = !msg;
+  }
+
+  async function setPrivacyPolicy(btn, policy) {
+    if (!['load', 'prompt', 'block'].includes(policy) || !XM.savePreferences) return;
+    if (S.settingsPrefs && S.settingsPrefs.privacy_images === policy) return;
+    btn.disabled = true;
+    try {
+      await XM.savePreferences({ privacy_images: policy });
+      toast('远程图片策略已更新为「' + privacyPolicyLabel(policy) + '」', 'success', 2400);
+      updatePrivacyCardDom();
+    } catch (e) {
+      btn.disabled = false;
+      if (e.status !== 401) toast(e.message || '保存图片策略失败', 'error', 4000);
+    }
+  }
+
+  async function addAllowlistEmail(btn) {
+    if (!XM.savePreferences || btn.disabled) return;
+    const inp = $id('allowlist-email');
+    const raw = inp ? inp.value.trim().toLowerCase() : '';
+    showAllowlistError('');
+    if (!raw) {
+      showAllowlistError('请输入要允许的邮箱地址');
+      if (inp) inp.focus();
+      return;
+    }
+    if (!/^[^@\s<>]+@[^@\s<>]+$/.test(raw)) {
+      showAllowlistError('请输入完整的邮箱地址，例如 name@example.com');
+      if (inp) inp.focus();
+      return;
+    }
+    const cur = Array.isArray(S.settingsPrefs && S.settingsPrefs.image_allowlist) ? S.settingsPrefs.image_allowlist : [];
+    if (cur.includes(raw)) {
+      showAllowlistError('该地址已在白名单中');
+      return;
+    }
+    btn.disabled = true;
+    try {
+      await XM.savePreferences({ image_allowlist: cur.concat([raw]) });
+      toast('已将 ' + raw + ' 加入图片白名单', 'success', 2600);
+      updatePrivacyCardDom();
+    } catch (e) {
+      btn.disabled = false;
+      if (e.status !== 401) showAllowlistError(e.message || '添加白名单失败');
+    }
+  }
+
+  async function removeAllowlistEmail(btn, email) {
+    if (!XM.savePreferences) return;
+    const cur = Array.isArray(S.settingsPrefs && S.settingsPrefs.image_allowlist) ? S.settingsPrefs.image_allowlist : [];
+    const target = String(email || '').toLowerCase();
+    if (!cur.includes(target)) return;
+    btn.disabled = true;
+    try {
+      await XM.savePreferences({ image_allowlist: cur.filter((x) => x !== target) });
+      toast('已移出图片白名单', 'success', 2200);
+      updatePrivacyCardDom();
+    } catch (e) {
+      btn.disabled = false;
+      if (e.status !== 401) toast(e.message || '移出白名单失败', 'error', 3500);
+    }
+  }
+
+  async function reloadPrivacyCard() {
+    if (XM.loadPreferences) await XM.loadPreferences();
+    if (S.settingsOpen && S.settingsTab === 'appearance') updatePrivacyCardDom();
+  }
+
+  async function reloadSearchCard() {
+    if (XM.loadCapabilities) await XM.loadCapabilities();
+    if (S.settingsOpen && S.settingsTab === 'appearance') updateSearchCardDom();
+  }
+
+  async function rebuildIndex(btn) {
+    if (S.searchRebuilding || !XM.rebuildSearchIndex) return;
+    S.searchRebuilding = true;
+    if (S.settingsOpen && S.settingsTab === 'appearance') updateSearchCardDom();
+    try {
+      const status = await XM.rebuildSearchIndex();
+      const st = status && status.status;
+      let msg = '搜索索引已重建';
+      if (st === 'building') msg = '正在后台重建搜索索引';
+      else if (!(status && status.available) && st !== 'ready') msg = '已请求重建搜索索引，当前仍使用回退搜索';
+      toast(msg, status && status.available ? 'success' : 'info', 3200);
+      if (XM.loadCapabilities) await XM.loadCapabilities();
+    } catch (e) {
+      if (e.status !== 401) toast(e.message || '重建搜索索引失败', 'error', 4000);
+    } finally {
+      S.searchRebuilding = false;
+      if (S.settingsOpen && S.settingsTab === 'appearance') updateSearchCardDom();
+    }
+  }
+
   function renderAppearancePane() {
     const pref = XM.getThemePref();
     const segs = [['auto', '跟随系统', 'monitor'], ['light', '浅色', 'sun'], ['dark', '深色', 'moon']];
@@ -791,7 +1421,7 @@
     const threadsOn = XM.threadsEnabled ? XM.threadsEnabled() : true;
     return '<div class="settings-pane">' +
       '<h4>外观与偏好</h4>' +
-      '<p class="lead">以下偏好保存在当前浏览器中，不会上传到服务器。</p>' +
+      '<p class="lead">主题、签名、通知与会话聚合保存在当前浏览器；远程图片隐私与全文搜索索引保存在服务器，所有设备共享。</p>' +
       '<section class="pref-card"><div class="pref-row"><div><div class="pref-title">主题</div><div class="pref-desc">跟随系统会自动匹配操作系统的深浅色设置。</div></div>' +
       '<div class="seg" role="group" aria-label="主题">' + segHtml + '</div></div></section>' +
       '<section class="pref-card"><div class="pref-row"><div><div class="pref-title">邮件签名</div><div class="pref-desc">纯文本，最多 2000 字。写新邮件、回复或转发时自动插入到引用上方。</div></div></div>' +
@@ -800,6 +1430,8 @@
       '<section class="pref-card">' + notifyHtml + '</section>' +
       '<section class="pref-card"><div class="pref-row"><div><div class="pref-title">会话聚合</div><div class="pref-desc">把同一主题的往来邮件合并为一个会话；关闭后按单封显示。也可在列表上方随时切换。</div></div>' +
       '<label class="switch"><input type="checkbox" id="pref-threads"' + (threadsOn ? ' checked' : '') + '><span class="switch-track" aria-hidden="true"></span><span class="sr-only">开启会话聚合</span></label></div></section>' +
+      renderPrivacyCardHtml() +
+      renderSearchCardHtml() +
       '</div>';
   }
 
@@ -873,15 +1505,18 @@
       '<button type="button" class="modal-close" data-help-action="close" aria-label="关闭">' + I('x') + '</button></div>' +
       '<div class="modal-body">' +
       '<h5 class="help-h">键盘快捷键</h5><div class="kbd-list">' + kbd + '</div>' +
-      '<h5 class="help-h">高级搜索</h5><p class="help-p">在搜索框输入关键词，可组合多个条件（最多 8 个），例如 <code>from:github is:unread has:attachment</code>。未识别的操作符按普通关键词处理。</p>' +
+      '<h5 class="help-h">高级搜索</h5><p class="help-p">在搜索框输入关键词，可组合多个条件（最多 8 个），例如 <code>from:github is:unread has:attachment</code>。未识别的操作符按普通关键词处理；点击搜索框右侧的筛选按钮可组合发件人、收件人、主题、正文、日期、大小、附件、标签、已读与星标等结构化条件，并保存为智能视图。</p>' +
       '<div class="syntax-list">' + syn + '</div>' +
       '<h5 class="help-h">使用提示</h5><ul class="help-tips">' +
-      '<li>侧栏可在收件箱、已发送、归档、垃圾邮件、废纸篓和自定义文件夹之间切换；移动端右滑加星标、左滑归档。</li>' +
-      '<li>过滤规则在「设置 → 过滤规则」中创建，自动分类、加星标、标为已读或移动到文件夹。</li>' +
-      '<li>列表上方「全部已读」会按当前视图、搜索、分类、账户或文件夹范围标记全部未读；会话聚合默认开启，勾选后可「选择全部 N 封」跨页批量处理。</li>' +
+      '<li>侧栏可在收件箱、已发送、归档、垃圾邮件、废纸篓、稍后提醒和自定义文件夹之间切换；移动端右滑加星标、左滑归档。</li>' +
+      '<li>标签与智能视图在「设置 → 标签与视图」中管理；可在阅读器、批量操作栏为邮件添加或移除标签，保存的筛选条件会出现在侧栏。</li>' +
+      '<li>过滤规则在「设置 → 过滤规则」中创建：支持全部/任一条件、多个动作、顺序调整、命中后停止、预览影响与批量应用；同页可管理发件人屏蔽名单。</li>' +
+      '<li>阅读器菜单可屏蔽发件人、静音会话、稍后提醒与退订；带退订头的邮件会显示单独的退订入口，一键退订需确认后由服务器提交固定请求。</li>' +
+      '<li>列表上方「全部已读」会按当前视图、搜索、分类、账户、文件夹或筛选条件范围标记全部未读；会话聚合默认开启，勾选后可「选择全部 N 封」跨页批量处理。</li>' +
       '<li>在废纸篓里再次删除会彻底清除邮件；阅读窗支持附件预览、打包下载 ZIP、导出 .eml 与打印。</li>' +
       '<li>写信后 5 秒内可撤销发送；关闭写信窗会自动保存草稿到本机浏览器。</li>' +
-      '<li>页面在后台且开启通知时，新邮件到达会弹出桌面通知。</li>' +
+      '<li>远程图片策略在「设置 → 外观与偏好」中配置：始终加载、询问或全部阻止，并可维护按发件地址精确匹配的白名单。</li>' +
+      '<li>页面在后台且开启通知时，新邮件到达会弹出桌面通知；被屏蔽或静音的会话不会提醒。</li>' +
       '</ul></div></div></div>';
     openModal(html, 'help');
   }
@@ -896,13 +1531,15 @@
     S.settingsRules = S.settingsRules || [];
     S.settingsRuleEdit = {
       id: 0, name: '来自 ' + addr, account_id: S.accountId != null ? Number(S.accountId) : 0,
-      match_from: addr, match_subject: '', match_to: '', match_has_attachment: 0, match_category: '',
-      action_category: '', action_star: 0, action_seen: 0, action_move: '',
+      conditions: [{ field: 'from', op: 'contains', value: addr }],
+      match: 'all',
+      actions: [{ type: 'category', value: (CATS[0] && CATS[0].key) || 'important' }],
+      stop_processing: true,
     };
     renderSettings();
     const focusField = () => {
       if (!S.settingsOpen || S.settingsTab !== 'rules' || !S.settingsRuleEdit || S.settingsRuleEdit.id) return;
-      const el = $id('rule-match-from');
+      const el = document.querySelector('#rule-cond-list .rule-cond-value');
       if (el) { try { el.focus(); el.select(); } catch (e) { /* ignore */ } }
     };
     setTimeout(focusField, 30);
@@ -924,11 +1561,12 @@
       '<div class="about-list">' +
       '<div class="about-item">' + I('inbox', 'ic-sm') + '<div><b>多账户统一收件箱</b> · 支持 QQ、163、126、Yeah、企业邮箱、Gmail、Outlook、iCloud、Yahoo、阿里邮箱、新浪邮箱以及任意自定义 IMAP/SMTP 服务器。</div></div>' +
       '<div class="about-item">' + I('sparkles', 'ic-sm') + '<div><b>智能整理</b> · 自动识别重要、验证码、账单、通知、推广与社交邮件，并提取验证码一键复制；同一主题的往来按会话聚合。</div></div>' +
-      '<div class="about-item">' + I('shield', 'ic-sm') + '<div><b>安全渲染</b> · 邮件正文经过白名单清洗后放在沙箱 iframe 中显示；远程图片默认加载，支持浅色与深色主题。</div></div>' +
-      '<div class="about-item">' + I('lock', 'ic-sm') + '<div><b>本地优先</b> · 授权码与 OAuth 令牌使用 AES-256-GCM 加密保存；邮件缓存在本机 SQLite 与 .eml 文件中，不经过任何第三方。草稿、签名与偏好只保存在当前浏览器。</div></div>' +
+      '<div class="about-item">' + I('shield', 'ic-sm') + '<div><b>安全渲染</b> · 邮件正文经过白名单清洗后放在沙箱 iframe 中显示；远程图片可选始终加载、询问或全部阻止，并支持按发件地址精确白名单。</div></div>' +
+      '<div class="about-item">' + I('lock', 'ic-sm') + '<div><b>本地优先</b> · 授权码与 OAuth 令牌使用 AES-256-GCM 加密保存；邮件缓存在本机 SQLite 与 .eml 文件中，不经过任何第三方。草稿、签名与浏览器偏好只保存在当前浏览器；图片隐私策略由服务器保存，所有设备共享。</div></div>' +
       '<div class="about-item">' + I('send', 'ic-sm') + '<div><b>多账户发信</b> · 支持回复、回复全部、转发原附件与 5 秒撤销发送；发出的邮件会保存到已发送文件夹，并在下次同步时与服务器合并去重。</div></div>' +
       '<div class="about-item">' + I('folder', 'ic-sm') + '<div><b>文件夹与归档</b> · 同步已发送、归档、垃圾邮件、废纸篓与各账户自定义文件夹，支持归档、移动、标为垃圾/非垃圾；附件可在线预览、打包下载 ZIP，邮件可导出 .eml 或打印。</div></div>' +
-      '<div class="about-item">' + I('filter', 'ic-sm') + '<div><b>过滤规则与实时提醒</b> · 按发件人、主题、收件人、附件与分类自动整理新邮件，也可一键应用到现有邮件；同步完成时通过 SSE 即时刷新界面。</div></div>' +
+      '<div class="about-item">' + I('filter', 'ic-sm') + '<div><b>过滤规则与收件箱治理</b> · 规则支持全部/任一条件、顺序匹配、多个动作、预览与批量应用；可屏蔽发件人、静音会话、稍后提醒、从退订头一键退订，并用标签与智能视图整理邮件。</div></div>' +
+      '<div class="about-item">' + I('search', 'ic-sm') + '<div><b>高级检索与实时同步</b> · 结构化筛选与全文搜索索引（不可用时自动回退 LIKE）；同步完成时通过 SSE 即时刷新界面。</div></div>' +
       '</div>' +
       '<h5 style="margin:16px 0 6px;font-size:13px">键盘快捷键</h5>' +
       '<div class="kbd-list">' + kbd + '</div>' +
@@ -956,16 +1594,24 @@
         S.settingsSig = '';
         S.settingsRuleEdit = null;
         S.settingsRulesError = '';
+        S.settingsRuleProgressText = '';
+        S.organizeError = '';
         renderSettings();
         if (tab === 'oauth' && !S.settingsData.oauth) loadOAuth();
         if (tab === 'accounts') refreshSettingsAccounts();
-        if (tab === 'rules') loadRules();
+        if (tab === 'rules') { loadRules(); loadBlocksForPane(); }
+        if (tab === 'organize' && XM.refreshLabelsViews) XM.refreshLabelsViews();
+        if (tab === 'appearance') loadPrefsAndCapsForPane();
         return;
       }
       const btn = e.target.closest('[data-settings-action]');
       if (!btn) return;
       const action = btn.dataset.settingsAction;
       if (action === 'rule-toggle') return;
+      if (action && action.startsWith('org-')) {
+        if (XM.handleOrganizeAction) XM.handleOrganizeAction(btn);
+        return;
+      }
       const id = Number(btn.dataset.id || 0);
       if (action === 'rule-new') { newRule(); return; }
       if (action === 'rule-edit') { editRule(id); return; }
@@ -973,6 +1619,22 @@
       if (action === 'rule-save') { saveRule(btn, id); return; }
       if (action === 'rule-delete') { deleteRule(id); return; }
       if (action === 'rule-apply') { applyRule(id); return; }
+      if (action === 'rule-cond-add') { addRuleCondRow(); return; }
+      if (action === 'rule-cond-remove') { removeRuleRow(btn, 'cond'); return; }
+      if (action === 'rule-act-add') { addRuleActRow(); return; }
+      if (action === 'rule-act-remove') { removeRuleRow(btn, 'act'); return; }
+      if (action === 'rule-preview') { previewRule(btn); return; }
+      if (action === 'rule-priority-up') { moveRule(id, -1); return; }
+      if (action === 'rule-priority-down') { moveRule(id, 1); return; }
+      if (action === 'block-add') { addBlock(btn); return; }
+      if (action === 'block-delete') { deleteBlock(btn, id); return; }
+      if (action === 'blocks-reload') { reloadBlocks(); return; }
+      if (action === 'privacy-policy') { setPrivacyPolicy(btn, btn.dataset.policy || ''); return; }
+      if (action === 'allowlist-add') { addAllowlistEmail(btn); return; }
+      if (action === 'allowlist-remove') { removeAllowlistEmail(btn, btn.dataset.email || ''); return; }
+      if (action === 'privacy-reload') { reloadPrivacyCard(); return; }
+      if (action === 'search-reload') { reloadSearchCard(); return; }
+      if (action === 'search-rebuild') { rebuildIndex(btn); return; }
       if (action === 'close') { closeSettings(); return; }
       if (action === 'add') { S.settingsOpen = false; XM.openWizard(); return; }
       if (action === 'sync') { settingsSync(btn, id); return; }
@@ -994,7 +1656,14 @@
     });
     root.addEventListener('input', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
-      if (S.settingsTab === 'rules' && e.target.closest && e.target.closest('#rule-form')) hideRuleError();
+      if (S.settingsTab === 'rules') {
+        if (e.target.closest && e.target.closest('#rule-form')) {
+          hideRuleError();
+          clearRulePreview();
+        }
+        if (e.target.closest && e.target.closest('#block-form')) showBlockError('');
+      }
+      if (e.target.id === 'allowlist-email') showAllowlistError('');
       if (e.target.id !== 'pref-signature') return;
       const val = e.target.value.slice(0, 2000);
       const hint = $id('pref-sig-hint');
@@ -1003,16 +1672,48 @@
       clearTimeout(sigTimer);
       sigTimer = setTimeout(flushSignatureSave, 450);
     });
+    root.addEventListener('keydown', (e) => {
+      if (S.modalType !== 'settings' || !e.target) return;
+      if (e.key !== 'Enter') return;
+      if (e.target.id === 'block-value') {
+        e.preventDefault();
+        const btn = root.querySelector('[data-settings-action="block-add"]');
+        if (btn) addBlock(btn);
+        return;
+      }
+      if (e.target.id === 'allowlist-email') {
+        e.preventDefault();
+        const btn = root.querySelector('[data-settings-action="allowlist-add"]');
+        if (btn) addAllowlistEmail(btn);
+      }
+    });
     window.addEventListener('beforeunload', flushSignatureSave);
     root.addEventListener('change', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
       if (S.settingsTab === 'rules') {
-        if (e.target.closest && e.target.closest('#rule-form')) hideRuleError();
+        if (e.target.closest && e.target.closest('#rule-form')) {
+          hideRuleError();
+          clearRulePreview();
+        }
         if (e.target.dataset && e.target.dataset.settingsAction === 'rule-toggle') {
           toggleRule(Number(e.target.dataset.id), e.target.checked);
           return;
         }
         if (e.target.id === 'rule-account') { onRuleAccountChange(); return; }
+        if (e.target.classList && e.target.classList.contains('rule-cond-field')) {
+          refreshRuleCondRow(e.target.closest('[data-rule-cond]'));
+          return;
+        }
+        if (e.target.classList && e.target.classList.contains('rule-act-type')) {
+          refreshRuleActRow(e.target.closest('[data-rule-act]'));
+          return;
+        }
+        if (e.target.id === 'block-kind') {
+          const valEl = $id('block-value');
+          if (valEl) valEl.placeholder = e.target.value === 'domain' ? 'example.com' : 'name@example.com';
+          showBlockError('');
+          return;
+        }
       }
       if (e.target.id === 'pref-notify') {
         const on = e.target.checked;

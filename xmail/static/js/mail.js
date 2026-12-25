@@ -19,6 +19,7 @@
     { key: 'trash', label: '废纸篓', icon: 'trash' },
   ];
   const STRUCTURAL_ACTIONS = new Set(['delete', 'archive', 'junk', 'notjunk', 'move']);
+  const LABEL_ACTIONS = new Set(['add_label', 'remove_label']);
   const ACTION_DONE = { read: '已标为已读', unread: '已标为未读', star: '已加星标', unstar: '已取消星标' };
   const CAT_EXTRA = { sent: '已发送', archive: '归档', junk: '垃圾邮件', trash: '废纸篓' };
 
@@ -40,6 +41,8 @@
     if (action === 'junk') return '已标为垃圾邮件 ' + n + ' 封';
     if (action === 'notjunk') return '已移回收件箱 ' + n + ' 封';
     if (action === 'move') return '已移动 ' + n + ' 封邮件到「' + folderLeaf(folder || '文件夹') + '」';
+    if (action === 'add_label') return '已为 ' + n + ' 封邮件添加标签';
+    if (action === 'remove_label') return '已从 ' + n + ' 封邮件移除标签';
     return (ACTION_DONE[action] || '操作完成') + ' ' + n + ' 封';
   }
 
@@ -100,6 +103,24 @@
   function setThreadsEnabled(on) {
     try { localStorage.setItem(THREADS_KEY, on ? '1' : '0'); } catch (e) { /* ignore */ }
   }
+  function effectiveThreads() {
+    return S.threadsOverride != null ? !!S.threadsOverride : threadsEnabled();
+  }
+  function detailImageSuffix(id) {
+    return (S.sessionImages && S.sessionImages.has(Number(id))) ? '&images=1' : '';
+  }
+  function detailFetchUrl(id, theme) {
+    return '/api/messages/' + Number(id) + '?compact=1&theme=' + encodeURIComponent(theme) + detailImageSuffix(id);
+  }
+  function printUrl(d, theme) {
+    if (!d) return '#';
+    return '/api/messages/' + Number(d.id) + '/print?theme=' + encodeURIComponent(theme || XM.effectiveTheme()) + detailImageSuffix(d.id);
+  }
+  function readerMuteChipHtml(d) {
+    if (!d || !d.thread_muted) return '';
+    return '<span class="thread-mute-chip" role="status">' + I('bell', 'ic-sm') + '此会话已静音新邮件提醒' +
+      '<button type="button" class="btn-link" data-reader-action="toggle-mute">取消静音</button></span>';
+  }
   function isThreadItem(item) {
     return !!(S.threaded && item && item.thread_key);
   }
@@ -130,7 +151,10 @@
       (ov.accounts || []).map((a) => [a.id, a.display_name, a.email, a.color, a.unread, a.syncing, a.last_error, a.last_sync_at, a.enabled]),
       ov.counts || {}, (ov.sync && ov.sync.syncing) || [],
       ov.folders || [],
-      S.view, S.folder, S.category, S.accountId, ov.demo ? 1 : 0,
+      ov.snoozed || null,
+      (S.labels || []).map((l) => [l.id, l.name, l.color, l.count, l.unread]),
+      (S.views || []).map((v) => [v.id, v.name, v.icon, v.valid]),
+      S.view, S.folder, S.category, S.accountId, S.labelId, S.viewId, ov.demo ? 1 : 0,
       S.customFoldersOpen ? 1 : 0, S.accountsExpanded ? 1 : 0,
       (S.auth && S.auth.required) ? 1 : 0,
       XM.effectiveTheme(), XM.getThemePref(),
@@ -172,11 +196,12 @@
     html += '<button type="button" class="compose-btn" data-side-action="compose">' + I('compose') + '<span>写邮件</span></button>';
 
     html += '<nav class="side-nav" aria-label="邮件视图">';
-    ['inbox', 'unread', 'starred', 'attachments'].forEach((key) => {
+    ['inbox', 'unread', 'starred', 'attachments', 'snoozed'].forEach((key) => {
       const v = VIEWS[key];
-      const n = counts[key] || 0;
-      const active = S.view === key;
-      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + '>' +
+      const n = key === 'snoozed' ? Number((ov.snoozed && ov.snoozed.count) || 0) : (counts[key] || 0);
+      const active = S.view === key && !S.viewId;
+      const snoozeTitle = key === 'snoozed' && ov.snoozed && ov.snoozed.unread ? ' title="' + esc(ov.snoozed.unread + ' 封未读') + '"' : '';
+      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + snoozeTitle + '>' +
         I(v.icon) + '<span>' + v.label + '</span><span class="count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
     });
     html += '</nav>';
@@ -185,7 +210,7 @@
     html += '<nav class="side-nav side-nav-folders" aria-label="邮件文件夹">';
     FOLDER_VIEWS.forEach((f) => {
       const n = counts[f.key] || 0;
-      const active = S.view === f.key;
+      const active = S.view === f.key && !S.viewId;
       html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + f.key + '"' + (active ? ' aria-current="page"' : '') + '>' +
         I(f.icon) + '<span>' + f.label + '</span><span class="count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
     });
@@ -200,7 +225,7 @@
         html += '<div class="folder-list" id="custom-folder-list">';
         customFolders.forEach((f) => {
           const acc = accountById(f.account_id);
-          const active = S.view === 'folder' && S.folder === f.name && Number(S.accountId) === Number(f.account_id);
+          const active = S.view === 'folder' && S.folder === f.name && Number(S.accountId) === Number(f.account_id) && !S.viewId;
           const full = (acc ? ((acc.display_name || acc.email) + ' · ') : '') + f.name;
           html += '<button type="button" class="side-item folder-item' + (active ? ' active' : '') + '" data-side-action="folder" data-id="' + f.account_id + '" data-name="' + esc(f.name) + '" title="' + esc(full) + '"' + (active ? ' aria-current="page"' : '') + '>' +
             '<span class="folder-dot" style="background:' + esc(acc ? acc.color : '#7e8277') + '"></span>' +
@@ -210,6 +235,8 @@
       }
     }
     html += '</nav>';
+
+    if (XM.labelSidebarHtml) html += XM.labelSidebarHtml();
 
     const accountsMany = accounts.length > 4;
     const accountsOpen = !accountsMany || !!S.accountsExpanded;
@@ -223,7 +250,7 @@
     }
     html += '<div class="side-section"><span>邮箱账户</span></div>';
     html += '<div class="acct-list" id="acct-list">';
-    html += '<button type="button" class="acct-item' + (S.accountId == null ? ' active' : '') + '" data-side-action="all-accounts">' +
+    html += '<button type="button" class="acct-item' + (S.accountId == null && !S.labelId && !S.viewId ? ' active' : '') + '" data-side-action="all-accounts">' +
       '<span class="acct-avatar" style="background:#2a3a33;color:#e6b27a">' + I('inbox', 'ic-sm') + '</span>' +
       '<span class="acct-text"><span class="acct-name">所有邮箱</span><span class="acct-mail">' + accounts.length + ' 个账户</span></span>' +
       (totalUnread ? '<span class="acct-badge"><span class="acct-unread">' + totalUnread + '</span></span>' : '') +
@@ -351,6 +378,7 @@
     if (action === 'help') { closeSidebar(); if (XM.openHelp) XM.openHelp(); return; }
     if (action === 'view') {
       closeSidebar();
+      if (XM.resetFilterState) XM.resetFilterState();
       S.view = el.dataset.view || 'inbox';
       S.folder = '';
       S.category = '';
@@ -359,8 +387,39 @@
       loadMessages();
       return;
     }
+    if (action === 'label') {
+      closeSidebar();
+      const id = Number(el.dataset.id);
+      if (!id) return;
+      clearSearchSilent();
+      if (XM.resetFilterState) XM.resetFilterState();
+      S.view = 'all';
+      S.folder = '';
+      S.category = '';
+      S.accountId = null;
+      S.labelId = id;
+      S.filters = [{ field: 'label', op: 'eq', value: id }];
+      S.filterMatch = 'all';
+      S.filterSort = 'date';
+      resetSelection();
+      loadMessages();
+      return;
+    }
+    if (action === 'saved-view') {
+      closeSidebar();
+      const id = Number(el.dataset.id);
+      const view = (S.views || []).find((v) => Number(v.id) === id);
+      if (view && XM.applySavedView) XM.applySavedView(view);
+      return;
+    }
+    if (action === 'manage-labels' || action === 'manage-views') {
+      closeSidebar();
+      if (XM.openSettings) XM.openSettings('organize');
+      return;
+    }
     if (action === 'folder') {
       closeSidebar();
+      if (XM.resetFilterState) XM.resetFilterState();
       S.view = 'folder';
       S.folder = el.dataset.name || '';
       S.accountId = Number(el.dataset.id);
@@ -383,6 +442,7 @@
     }
     if (action === 'all-accounts') {
       closeSidebar();
+      if (XM.resetFilterState) XM.resetFilterState();
       S.accountId = null;
       if (S.view === 'folder') { S.view = 'inbox'; S.folder = ''; }
       resetSelection();
@@ -392,6 +452,7 @@
     }
     if (action === 'account') {
       closeSidebar();
+      if (XM.resetFilterState) XM.resetFilterState();
       const id = Number(el.dataset.id);
       const wasFolder = S.view === 'folder';
       if (wasFolder) { S.view = 'inbox'; S.folder = ''; S.category = ''; }
@@ -433,7 +494,11 @@
     const acc = accountById(S.accountId);
     const counts = S.overview.counts || {};
     const v = VIEWS[S.view] || VIEWS.inbox;
-    const title = S.view === 'folder' ? (S.folder || v.label) : (acc ? (acc.display_name || acc.email) : v.label);
+    const activeLabel = S.labelId ? (S.labels || []).find((l) => Number(l.id) === Number(S.labelId)) : null;
+    const activeView = S.viewId ? (S.views || []).find((x) => Number(x.id) === Number(S.viewId)) : null;
+    const title = activeLabel
+      ? activeLabel.name
+      : (activeView ? activeView.name : (S.view === 'folder' ? (S.folder || v.label) : (acc ? (acc.display_name || acc.email) : v.label)));
     titleEl.textContent = title;
     titleEl.title = title;
 
@@ -441,9 +506,15 @@
     if (accounts.length === 0) {
       bits.push('连接你的第一个邮箱');
     } else {
-      if (acc) bits.push(S.view === 'folder' ? shortAccount(acc) : v.label);
+      if (activeLabel) bits.push('标签');
+      else if (activeView) {
+        bits.push('智能视图');
+        if (activeView.valid === false) bits.push('条件失效');
+        else if (S.filters && S.filters.length) bits.push(S.filters.length + ' 个条件');
+      }
+      if (!activeLabel && !activeView && acc) bits.push(S.view === 'folder' ? shortAccount(acc) : v.label);
       if (S.category && CAT_MAP[S.category] && INBOX_VIEWS.has(S.view)) bits.push(CAT_MAP[S.category].label);
-      const grouped = S.threaded && S.messageTotal > S.total;
+      const grouped = effectiveThreads() && S.messageTotal > S.total;
       if (S.q) {
         bits.push('搜索「' + S.q + '」');
         bits.push(grouped ? ('找到 ' + S.total + ' 个会话 · ' + S.messageTotal + ' 封') : ('找到 ' + S.total + ' 封'));
@@ -520,8 +591,10 @@
     const chips = [];
     if (acc) chips.push('<span class="filter-chip">' + I('user', 'ic-sm') + esc(shortAccount(acc)) + '<button type="button" data-clear-account aria-label="清除账户筛选">' + I('x', 'ic-sm') + '</button></span>');
     if (S.q) chips.push('<span class="filter-chip">搜索：' + esc(S.q) + '<button type="button" data-clear-search aria-label="清除搜索">' + I('x', 'ic-sm') + '</button></span>');
-    filtersEl.innerHTML = chips.join('');
-    filtersEl.hidden = chips.length === 0;
+    const adv = XM.filterChipsHtml ? XM.filterChipsHtml() : '';
+    filtersEl.innerHTML = chips.join('') + adv;
+    filtersEl.hidden = chips.length === 0 && !adv;
+    if (XM.renderFilterUi) XM.renderFilterUi();
   }
 
   function isSelected(id) {
@@ -560,7 +633,7 @@
     ids.forEach((id) => {
       if (isSelected(id)) some = true; else all = false;
     });
-    const on = threadsEnabled();
+    const on = effectiveThreads();
     const unread = Math.max(0, Number(S.unreadTotal) || 0);
     const loading = !!S.listLoading;
     const readTitle = S.bulkBusy ? '正在处理当前范围的邮件…' : (loading ? '正在加载当前范围的邮件…' : (unread > 0 ? ('将当前范围的 ' + unread + ' 封未读邮件全部标为已读') : '当前范围没有未读邮件'));
@@ -596,7 +669,7 @@
     const canSelectAll = !S.scopeAll && loadedAllSelected && S.messageTotal > loaded.length;
     const targets = moveFolderTargets();
     const inJunk = S.view === 'junk';
-    let menu = '<div class="bulk-menu" role="menu" hidden>' +
+    let menu = '<div class="bulk-menu" role="menu" data-bulk-menu-panel="move" hidden>' +
       '<div class="menu-label">移动到</div>' +
       (S.view !== 'archive' ? '<button type="button" class="menu-item" role="menuitem" data-bulk="archive">' + I('archive', 'ic-sm') + '归档</button>' : '') +
       (inJunk
@@ -607,13 +680,26 @@
           targets.map((name) => '<button type="button" class="menu-item" role="menuitem" data-bulk="move" data-folder="' + esc(name) + '">' + I('folder', 'ic-sm') + '<span>' + esc(folderLeaf(name)) + '</span></button>').join('')
         : '') +
       '</div>';
+    const labels = S.labels || [];
+    const labelMenu = '<div class="bulk-menu bulk-menu-labels" role="menu" data-bulk-menu-panel="label" hidden>' +
+      (labels.length
+        ? '<div class="menu-label">添加标签</div>' +
+          labels.map((l) => '<button type="button" class="menu-item" role="menuitem" data-bulk="add_label" data-label-id="' + l.id + '"><span class="label-dot" style="background:' + esc(l.color) + '"></span><span>' + esc(l.name) + '</span></button>').join('') +
+          '<div class="menu-sep"></div><div class="menu-label">移除标签</div>' +
+          labels.map((l) => '<button type="button" class="menu-item" role="menuitem" data-bulk="remove_label" data-label-id="' + l.id + '"><span class="label-dot" style="background:' + esc(l.color) + '"></span><span>' + esc(l.name) + '</span></button>').join('')
+        : '<div class="menu-empty">还没有标签</div>') +
+      '<div class="menu-sep"></div><button type="button" class="menu-item" role="menuitem" data-bulk="manage-labels">' + I('tag', 'ic-sm') + '<span>管理标签…</span></button>' +
+      '</div>';
+    const snoozeTitle = S.scopeAll ? '全选范围不支持稍后提醒，请取消全选后选择具体邮件' : '设置稍后提醒';
     let html = '<span class="bulk-count">' + (S.scopeAll ? ('已选全部 ' + nSel + ' 封') : ('已选 ' + nSel + ' 封')) + '</span>' +
       '<button type="button" class="bulk-btn" data-bulk="read">' + I('check', 'ic-sm') + '标为已读</button>' +
       '<button type="button" class="bulk-btn" data-bulk="unread">' + I('mail', 'ic-sm') + '标为未读</button>' +
       '<button type="button" class="bulk-btn" data-bulk="star">' + I('star', 'ic-sm') + '加星标</button>' +
+      '<button type="button" class="bulk-btn" data-bulk="snooze" title="' + esc(snoozeTitle) + '"' + (S.scopeAll ? ' aria-disabled="true"' : '') + '>' + I('clock', 'ic-sm') + '稍后</button>' +
+      '<button type="button" class="bulk-btn bulk-label-btn" data-bulk-menu="label" aria-haspopup="menu" aria-expanded="false">' + I('tag', 'ic-sm') + '标签 ▾</button>' +
       (S.view !== 'archive' ? '<button type="button" class="bulk-btn" data-bulk="archive">' + I('archive', 'ic-sm') + '归档</button>' : '') +
       '<button type="button" class="bulk-btn bulk-move-btn" data-bulk-menu="move" aria-haspopup="menu" aria-expanded="false">' + I('folder', 'ic-sm') + '移动到 ▾</button>' +
-      menu;
+      menu + labelMenu;
     if (canSelectAll) html += '<button type="button" class="bulk-btn bulk-scope" data-bulk="select-all-scope">选择全部 ' + S.messageTotal + ' 封</button>';
     html += '<span class="bulk-spacer"></span>' +
       '<button type="button" class="bulk-btn danger" data-bulk="delete">' + I('trash', 'ic-sm') + (isTrash ? '永久删除' : '删除') + '</button>' +
@@ -635,21 +721,22 @@
   function hideBulkMenu() {
     const bar = $id('bulk-bar');
     if (!bar) return;
-    const m = bar.querySelector('.bulk-menu');
-    if (m) m.hidden = true;
-    const b = bar.querySelector('[data-bulk-menu]');
-    if (b) b.setAttribute('aria-expanded', 'false');
+    bar.querySelectorAll('.bulk-menu').forEach((m) => { m.hidden = true; });
+    bar.querySelectorAll('[data-bulk-menu]').forEach((b) => b.setAttribute('aria-expanded', 'false'));
   }
   XM.hideBulkMenu = hideBulkMenu;
 
   function toggleBulkMenu(btn) {
     const bar = $id('bulk-bar');
-    const m = bar ? bar.querySelector('.bulk-menu') : null;
+    if (!bar) return;
+    const which = btn.dataset.bulkMenu || '';
+    const m = bar.querySelector('.bulk-menu[data-bulk-menu-panel="' + which + '"]');
     if (!m) return;
     const open = m.hidden;
-    m.hidden = !open;
-    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    hideBulkMenu();
     if (open) {
+      m.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
       const first = m.querySelector('.menu-item');
       if (first) setTimeout(() => { try { first.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 0);
     }
@@ -757,16 +844,19 @@
     restoreAnchor(listEl, anchor);
   }
 
-  function listParams(offset, limit) {
+  function listParams(offset, limit, opts) {
+    opts = opts || {};
     const params = new URLSearchParams();
     params.set('view', S.view);
     params.set('limit', String(limit));
-    params.set('offset', String(offset));
+    if (opts.cursor) params.set('cursor', opts.cursor);
+    else params.set('offset', String(offset));
     if (S.view === 'folder' && S.folder) params.set('folder', S.folder);
     if (S.category) params.set('category', S.category);
     if (S.accountId != null) params.set('account_id', String(S.accountId));
     if (S.q) params.set('q', S.q);
-    if (threadsEnabled()) params.set('threads', '1');
+    if (effectiveThreads()) params.set('threads', '1');
+    if (XM.decorateFilterParams) XM.decorateFilterParams(params, opts);
     return params;
   }
 
@@ -796,6 +886,8 @@
       S.unreadTotal = 0;
       S.threaded = false;
       S.categoryCounts = {};
+      S.asOfId = 0;
+      S.nextCursor = '';
       S.listLoading = false;
       S.appending = false;
       resetSelection();
@@ -809,7 +901,7 @@
       const ver = stateVersion;
       const appendSeq = ++S.appendSeq;
       S.appending = true;
-      const params = listParams(S.items.length, S.limit);
+      const params = listParams(S.items.length, S.limit, { asOfId: S.asOfId || undefined, cursor: S.nextCursor || undefined });
       try {
         const res = await api('/api/messages?' + params.toString());
         if (seq !== S.listSeq) return false;
@@ -822,6 +914,8 @@
         S.unreadTotal = res.unread_total != null ? (Number(res.unread_total) || 0) : 0;
         S.threaded = !!res.threaded;
         S.categoryCounts = res.category_counts || {};
+        if (res.as_of_id) S.asOfId = Number(res.as_of_id);
+        S.nextCursor = res.next_cursor || '';
         S.appending = false;
         pruneSelection();
         renderListHeader();
@@ -866,15 +960,21 @@
       let items = [];
       let res = null;
       let offset = 0;
+      let asOf = 0;
+      let cursor = '';
       while (offset < target) {
         const chunk = Math.min(100, target - offset);
-        const params = listParams(offset, chunk);
+        const params = listParams(offset, chunk, { asOfId: asOf || undefined, cursor: cursor || undefined });
         res = await api('/api/messages?' + params.toString(), { signal: ctrl.signal });
         if (seq !== S.listSeq) return false;
+        if (!asOf && res.as_of_id) asOf = Number(res.as_of_id) || 0;
         const batch = res.items || [];
         items = items.concat(batch);
         offset += batch.length;
-        if (batch.length < chunk || offset >= (res.total || 0)) break;
+        const nextCursor = res.next_cursor || '';
+        if (batch.length < chunk || offset >= (res.total || 0)) { cursor = nextCursor; break; }
+        if (!nextCursor) { cursor = ''; break; }
+        cursor = nextCursor;
       }
       if (seq !== S.listSeq) return false;
       if ((opts.silent || keepCount) && ver !== stateVersion) return false;
@@ -884,6 +984,8 @@
       S.unreadTotal = res && res.unread_total != null ? (Number(res.unread_total) || 0) : 0;
       S.threaded = !!(res && res.threaded);
       S.categoryCounts = (res && res.category_counts) || {};
+      S.asOfId = asOf || (res && res.as_of_id ? Number(res.as_of_id) : 0);
+      S.nextCursor = cursor || '';
       S.listLoading = false;
       pruneSelection();
       const keys = new Set(S.items.map((i) => i.thread_key).filter(Boolean));
@@ -972,6 +1074,33 @@
         '</p><div class="empty-actions">' + (hiddenPromo ? showPromoButton(hiddenPromo) : '') +
         '<button type="button" class="btn btn-secondary" data-list-action="clear-search">清除搜索</button></div></div>';
     }
+    const activeLabel = S.labelId ? (S.labels || []).find((l) => Number(l.id) === Number(S.labelId)) : null;
+    if (S.labelId && !activeLabel) {
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
+        '<h3>标签不存在</h3><p>这个标签可能已被删除。可以回到收件箱继续查看邮件。</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+    }
+    if (activeLabel) {
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
+        '<h3>标签「' + esc(activeLabel.name) + '」里还没有邮件</h3><p>在邮件阅读器或列表中为邮件添加这个标签，它们会汇总到这里。</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-secondary" data-list-action="clear-filters">查看全部邮件</button></div></div>';
+    }
+    if (S.filters && S.filters.length) {
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
+        '<h3>没有符合筛选条件的邮件</h3><p>当前范围里没有匹配这些条件的邮件。可以调整条件、放宽匹配方式，或清除筛选。</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-open-filters>' + I('edit', 'ic-sm') + '编辑筛选</button>' +
+        '<button type="button" class="btn btn-secondary" data-list-action="clear-filters">清除筛选</button></div></div>';
+    }
+    if (S.view === 'snoozed') {
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('done') + '</div>' +
+        '<h3>没有稍后提醒的邮件</h3><p>在邮件阅读器或批量操作里选择「稍后提醒」，到点后邮件会回到收件箱并提醒你。</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+    }
+    if (S.view === 'all') {
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
+        '<h3>还没有任何邮件</h3><p>同步邮箱后，所有账户的邮件会汇总显示在这里。</p>' +
+        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button></div></div>';
+    }
     if (S.view === 'unread') {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('done') + '</div>' +
         '<h3>未读邮件清零了</h3><p>' +
@@ -1040,6 +1169,8 @@
     if (thread) bits.push('会话 ' + item.thread_count + ' 封');
     if (acc) bits.push(shortAccount(acc));
     if (item.has_attachments) bits.push('含附件');
+    if (item.snoozed_until) bits.push('稍后提醒：' + fmtFull(item.snoozed_until));
+    if (Array.isArray(item.labels) && item.labels.length) bits.push('标签：' + item.labels.map((l) => l.name).join('、'));
     const cat = catInfo(item.category);
     if (cat && cat.label) bits.push(cat.label);
     const when = fmtTime(item.date_ts);
@@ -1076,6 +1207,8 @@
       '</div>';
     html += '<div class="msg-snippet">' + esc(item.snippet || '（无正文预览）') + '</div>';
     html += '<div class="msg-foot"><span class="cat-badge cat-' + esc(item.category) + '"><span class="dot"></span>' + esc(cat.label) + '</span>' +
+      (XM.itemLabelsHtml ? XM.itemLabelsHtml(item) : '') +
+      (item.snoozed_until ? '<span class="snooze-badge" title="稍后提醒：' + esc(fmtFull(item.snoozed_until)) + '">' + I('clock', 'ic-sm') + '<span>' + esc(fmtTime(item.snoozed_until)) + '</span></span>' : '') +
       '<span class="spacer"></span>' +
       (item.has_attachments ? '<span class="foot-ic" title="含附件">' + I('paperclip', 'ic-sm') + '</span>' : '') +
       '<button type="button" class="star-btn' + (flagged ? ' on' : '') + '" data-row-star="' + item.id + '" aria-label="' + (flagged ? '取消星标' : '加星标') + '" aria-pressed="' + (flagged ? 'true' : 'false') + '" title="' + (flagged ? '取消星标' : '加星标') + '">' + I(flagged ? 'star-filled' : 'star', 'ic-sm') + '</button>' +
@@ -1233,10 +1366,13 @@
     }
     else if (action === 'clear-filters') clearFilters();
     else if (action === 'back-inbox') {
+      if (XM.resetFilterState) XM.resetFilterState();
       S.view = 'inbox';
       S.folder = '';
       S.category = '';
+      S.accountId = null;
       resetSelection();
+      clearSearchSilent();
       loadMessages();
     }
     else if (action === 'sync') manualSync();
@@ -1258,8 +1394,13 @@
   XM.clearSearch = clearSearch;
 
   function clearFilters() {
+    if (XM.resetFilterState) XM.resetFilterState();
     S.accountId = null;
     S.category = '';
+    S.labelId = null;
+    S.viewId = null;
+    S.filters = [];
+    S.filterSort = 'date';
     if (!INBOX_VIEWS.has(S.view)) { S.view = 'inbox'; S.folder = ''; }
     clearSearchSilent();
     resetSelection();
@@ -1327,7 +1468,7 @@
   }
 
   function threadFilterSig() {
-    return JSON.stringify([S.view || 'inbox', S.view === 'folder' ? (S.folder || '') : '', S.category || '', S.accountId != null ? Number(S.accountId) : null, S.q || '']);
+    return JSON.stringify([S.view || 'inbox', S.view === 'folder' ? (S.folder || '') : '', S.category || '', S.accountId != null ? Number(S.accountId) : null, S.q || '', S.filters || [], S.filterMatch || 'all', S.filterSort || 'date']);
   }
 
   async function loadThreadChildren(key) {
@@ -1349,6 +1490,7 @@
       if (S.category) params.set('category', S.category);
       if (S.accountId != null) params.set('account_id', String(S.accountId));
       if (S.q) params.set('q', S.q);
+      if (XM.decorateFilterParams) XM.decorateFilterParams(params, { asOfId: S.asOfId || undefined });
       res = await api('/api/messages?' + params.toString());
     } catch (e) {
       err = e;
@@ -1464,6 +1606,8 @@
 
   function applyThreadsPref(on) {
     setThreadsEnabled(!!on);
+    S.viewId = null;
+    S.threadsOverride = null;
     resetSelection();
     S.expandedThreads.clear();
     S.threadChildren = {};
@@ -1475,7 +1619,7 @@
   XM.threadsEnabled = threadsEnabled;
 
   function toggleThreadsPref() {
-    const next = !threadsEnabled();
+    const next = !effectiveThreads();
     applyThreadsPref(next);
     toast(next ? '已开启会话聚合' : '已切换为单封显示', 'info', 1800);
     if (XM.announce) XM.announce(next ? '已开启会话聚合' : '已切换为单封显示');
@@ -1824,13 +1968,20 @@
         html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="move" data-folder="' + esc(name) + '">' + I('folder', 'ic-sm') + '<span>' + esc(folderLeaf(name)) + '</span></button>';
       });
     }
+    html += '<div class="menu-sep"></div>' +
+      '<button type="button" class="menu-item" role="menuitem" data-reader-action="snooze-one">' + I('clock', 'ic-sm') + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '</button>' +
+      '<button type="button" class="menu-item" role="menuitem" data-reader-action="edit-labels">' + I('tag', 'ic-sm') + '编辑标签</button>';
     if (d.sender_email) {
       html += '<div class="menu-sep"></div>' +
-        '<button type="button" class="menu-item" role="menuitem" data-reader-action="rule-sender">' + I('filter', 'ic-sm') + '按此发件人建规则</button>';
+        '<button type="button" class="menu-item" role="menuitem" data-reader-action="rule-sender">' + I('filter', 'ic-sm') + '按此发件人建规则</button>' +
+        '<button type="button" class="menu-item" role="menuitem" data-reader-action="block-sender">' + I('shield', 'ic-sm') + '屏蔽发件人…</button>';
+    }
+    if (d.thread_key) {
+      html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="toggle-mute">' + I('bell', 'ic-sm') + (d.thread_muted ? '取消会话静音' : '静音此会话') + '</button>';
     }
     html += '<div class="menu-sep"></div>' +
       '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/raw" download>' + I('download', 'ic-sm') + '导出 .eml</a>' +
-      '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/print?images=1&theme=' + encodeURIComponent(XM.effectiveTheme()) + '" target="_blank" rel="noopener">' + I('printer', 'ic-sm') + '打印</a>';
+      '<a class="menu-item" role="menuitem" href="' + esc(printUrl(d, XM.effectiveTheme())) + '" target="_blank" rel="noopener">' + I('printer', 'ic-sm') + '打印</a>';
     if (attachments.length > 1) {
       html += '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/attachments.zip" download>' + I('paperclip', 'ic-sm') + '全部附件（ZIP）</a>';
     }
@@ -1884,6 +2035,7 @@
       '<span class="tb-sep"></span>' +
       '<button type="button" class="icon-btn' + (d.flagged ? ' active' : '') + '" data-reader-action="toggle-star" aria-label="' + (d.flagged ? '取消星标' : '加星标') + '" aria-pressed="' + (d.flagged ? 'true' : 'false') + '" title="' + (d.flagged ? '取消星标' : '加星标') + '">' + I(d.flagged ? 'star-filled' : 'star') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-read" aria-label="' + (d.seen ? '标为未读' : '标为已读') + '" aria-pressed="' + (d.seen ? 'true' : 'false') + '" title="' + (d.seen ? '标为未读' : '标为已读') + '">' + I(d.seen ? 'mail-open' : 'mail') + '</button>' +
+      '<button type="button" class="icon-btn' + (d.snoozed_until ? ' active' : '') + '" data-reader-action="snooze-one" aria-label="' + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '" title="' + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '">' + I('clock') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="archive" aria-label="归档" title="归档"' + ((d.folder_role || 'inbox') === 'archive' ? ' disabled' : '') + '>' + I('archive') + '</button>' +
       '<span class="tb-more-wrap">' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-more" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" title="更多操作">' + I('more-horizontal') + '</button>' +
@@ -1906,6 +2058,12 @@
       '</div></div>' +
       '<span class="reader-date" title="' + esc(d.date_raw || '') + '">' + esc(fmtFull(d.date_ts)) + '</span>' +
       '</div>';
+
+    if (XM.readerLabelsHtml) html += XM.readerLabelsHtml(d);
+    html += '<div class="reader-snooze-slot">' + (XM.snoozeBannerHtml ? XM.snoozeBannerHtml(d) : '') + '</div>';
+    html += '<div class="reader-mute-slot">' + readerMuteChipHtml(d) + '</div>';
+    if (XM.privacyBannerHtml) html += XM.privacyBannerHtml(d);
+    if (XM.unsubscribeBarHtml) html += XM.unsubscribeBarHtml(d);
 
     if (d.code_value) {
       html += '<div class="code-callout"><div><div class="cc-label">验证码</div><div class="cc-value">' + esc(d.code_value) + '</div></div>' +
@@ -2017,7 +2175,9 @@
   }
   XM.closeReader = closeReader;
 
-  async function loadDetail(id) {
+  async function loadDetail(id, opts) {
+    opts = opts || {};
+    const silent = !!opts.silent && !!(S.detail && Number(S.detail.id) === Number(id)) && Number(S.selectedId) === Number(id);
     const seq = ++S.detailSeq;
     if (S.detailAbort) {
       try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
@@ -2025,26 +2185,33 @@
     }
     const ctrl = new AbortController();
     S.detailAbort = ctrl;
-    S.readerLoading = true;
-    S.readerError = '';
-    S.detail = null;
-    renderReader();
+    if (!silent) {
+      S.readerLoading = true;
+      S.readerError = '';
+      S.detail = null;
+      renderReader();
+    }
     try {
       const theme = XM.effectiveTheme();
-      const detail = await api('/api/messages/' + id + '?images=1&compact=1&theme=' + encodeURIComponent(theme), { signal: ctrl.signal });
+      const detail = await api(detailFetchUrl(id, theme), { signal: ctrl.signal });
       if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
       if (theme !== XM.effectiveTheme()) {
-        loadDetail(id);
+        loadDetail(id, opts);
         return;
       }
       S.detail = detail;
       S.readerLoading = false;
+      S.readerError = '';
       renderReader();
-      markReadOnOpen(id);
+      if (!silent) markReadOnOpen(id);
     } catch (e) {
       if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
+      if (silent) {
+        if (e.status !== 401 && !e.canceled) toast(e.message || '刷新邮件失败', 'error', 3500);
+        return;
+      }
       S.readerLoading = false;
       if (e.status === 401 || e.canceled) return;
       S.readerError = e.message || '加载失败';
@@ -2180,8 +2347,13 @@
       return false;
     }
     const structural = STRUCTURAL_ACTIONS.has(action);
+    const isLabel = LABEL_ACTIONS.has(action);
     const permanent = action === 'delete' && S.view === 'trash';
-    if (!structural) {
+    if (isLabel && !opts.labelId) {
+      toast('请选择标签', 'info', 2200);
+      return false;
+    }
+    if (!structural && !isLabel) {
       applyOptimistic(ids, action);
       renderSidebar();
       renderListHeader();
@@ -2192,6 +2364,7 @@
     try {
       const body = { ids, action };
       if (action === 'move') body.folder = opts.folder || '';
+      if (isLabel) body.label_id = Number(opts.labelId);
       markLocalChange();
       const res = await api('/api/messages/action', { method: 'POST', body });
       if (res && res.updated != null && Number.isFinite(Number(res.updated))) updated = Number(res.updated);
@@ -2216,6 +2389,13 @@
     if (!opts.silent) {
       toast(actionDoneText(action, updated, opts.folder, permanent), 'success', 2200);
     }
+    if (isLabel) {
+      ids.forEach((id) => { S.selectedIds.delete(id); S.excludedIds.delete(id); });
+      await refreshLoaded();
+      await refreshOverviewOnly();
+      if (S.detail && ids.includes(Number(S.detail.id))) await loadDetail(S.detail.id, { silent: true });
+      return true;
+    }
     if (structural) {
       if (ids.includes(Number(S.selectedId))) closeReader({ skipHistory: true });
       ids.forEach((id) => { S.selectedIds.delete(id); S.excludedIds.delete(id); });
@@ -2236,7 +2416,10 @@
       && (S.view === 'folder' ? (S.folder || '') : '') === (scope.folder || '')
       && (S.category || '') === (scope.category || '')
       && (S.accountId != null ? Number(S.accountId) : null) === (scope.account_id != null ? Number(scope.account_id) : null)
-      && (S.q || '') === (scope.q || '');
+      && (S.q || '') === (scope.q || '')
+      && JSON.stringify(S.filters || []) === JSON.stringify(scope.filters || [])
+      && (S.filterMatch || 'all') === (scope.match || 'all')
+      && (S.filterSort || 'date') === (scope.sort || 'date');
   }
 
   function detailMatchesScope(d, scope) {
@@ -2262,6 +2445,11 @@
 
   async function runScopeAction(action, folder, opts) {
     opts = opts || {};
+    const isLabel = LABEL_ACTIONS.has(action);
+    if (isLabel && !opts.labelId) {
+      toast('请选择标签', 'info', 2200);
+      return;
+    }
     const initial = opts.total != null ? opts.total : selectedCount();
     const detailId = S.detail ? Number(S.detail.id) : null;
     S.bulkBusy = true;
@@ -2273,6 +2461,10 @@
       category: S.category || '',
       account_id: S.accountId != null ? S.accountId : null,
       q: S.q || '',
+      filters: S.filters && S.filters.length ? S.filters : undefined,
+      match: S.filterMatch || 'all',
+      sort: S.filterSort || 'date',
+      as_of_id: S.asOfId || undefined,
       exclude_ids: opts.markAll ? [] : Array.from(S.excludedIds),
     };
     let updated = 0;
@@ -2282,6 +2474,7 @@
       for (let round = 0; round < 100; round++) {
         const body = { action, scope };
         if (action === 'move') body.folder = folder || '';
+        if (isLabel) body.label_id = Number(opts.labelId);
         markLocalChange();
         const res = await api('/api/messages/action', { method: 'POST', body, timeout: 120000 });
         const n = Number(res.updated) || 0;
@@ -2325,6 +2518,9 @@
         else if (action === 'unread') S.unreadTotal = Math.max(0, (Number(S.unreadTotal) || 0) + updated);
         renderListHeader();
       }
+      if (isLabel && updated > 0 && S.detail) {
+        await loadDetail(S.detail.id, { silent: true });
+      }
       if (detailId != null && S.detail && Number(S.detail.id) === detailId) {
         const inScope = currentScopeMatches(scope) && detailMatchesScope(S.detail, scope);
         if (STRUCTURAL_ACTIONS.has(action)) {
@@ -2354,12 +2550,18 @@
     await runScopeAction('read', '', { total, markAll: true });
   }
 
-  async function runBulk(action, folder) {
+  async function runBulk(action, folder, labelId) {
     if (S.bulkBusy) return;
     const count = selectedCount();
     if (!count) return;
     if (action === 'move' && !folder) {
       toast('请选择目标文件夹', 'info', 2200);
+      return;
+    }
+    const isLabel = LABEL_ACTIONS.has(action);
+    const lid = labelId != null ? Number(labelId) : 0;
+    if (isLabel && !lid) {
+      toast('请选择标签', 'info', 2200);
       return;
     }
     if (S.scopeAll) {
@@ -2375,7 +2577,7 @@
         });
         if (!ok) return;
       }
-      await runScopeAction(action, folder);
+      await runScopeAction(action, folder, isLabel ? { labelId: lid } : undefined);
       return;
     }
     const ids = Array.from(S.selectedIds);
@@ -2385,7 +2587,9 @@
       renderListHeader();
       return;
     }
-    const ok = await doAction(ids, action, { folder });
+    const opts = { folder };
+    if (isLabel) opts.labelId = lid;
+    const ok = await doAction(ids, action, opts);
     if (ok) clearSelection();
   }
 
@@ -2523,14 +2727,15 @@
       const ctrl = new AbortController();
       themeAbort = ctrl;
       try {
-        const detail = await api('/api/messages/' + id + '?images=1&compact=1&theme=' + encodeURIComponent(XM.effectiveTheme()), { signal: ctrl.signal });
+        const theme = XM.effectiveTheme();
+        const detail = await api(detailFetchUrl(id, theme), { signal: ctrl.signal });
         if (themeAbort === ctrl) themeAbort = null;
         if (seq !== themeRefetchSeq || !S.detail || Number(S.detail.id) !== id) return;
         S.detail = detail;
         const frame = document.querySelector('#reader-pane iframe.email-frame');
         if (frame) frame.srcdoc = detail.html_images || detail.html || '';
         const printLink = document.querySelector('#reader-pane .reader-menu a[href*="/print"]');
-        if (printLink) printLink.href = '/api/messages/' + id + '/print?images=1&theme=' + encodeURIComponent(XM.effectiveTheme());
+        if (printLink) printLink.href = printUrl(detail, theme);
       } catch (e) {
         if (themeAbort === ctrl) themeAbort = null;
       }
@@ -2544,7 +2749,7 @@
   }
   XM.onThemeChanged = onThemeChanged;
 
-  function handleReaderAction(action, el) {
+  async function handleReaderAction(action, el) {
     const d = S.detail;
     if (action === 'open-wizard') { XM.openWizard(); return; }
     if (action === 'close-reader') { closeReader(); return; }
@@ -2571,6 +2776,126 @@
     if (action === 'rule-sender') {
       closeReaderMenu();
       if (XM.openRuleForSender && d.sender_email) XM.openRuleForSender(d.sender_email);
+      return;
+    }
+    if (action === 'edit-labels') {
+      closeReaderMenu();
+      if (XM.openLabelPicker) XM.openLabelPicker([d.id], { onDone: async () => { await refreshLoaded(); } });
+      return;
+    }
+    if (action === 'remove-label') {
+      const labelId = Number(el && el.dataset ? el.dataset.labelId : 0);
+      if (!labelId) return;
+      const removed = (d.labels || []).find((l) => Number(l.id) === labelId);
+      markLocalChange();
+      try {
+        await api('/api/messages/action', { method: 'POST', body: { ids: [d.id], action: 'remove_label', label_id: labelId } });
+        d.labels = (d.labels || []).filter((l) => Number(l.id) !== labelId);
+        if (XM.updateReaderLabelDom) XM.updateReaderLabelDom(d);
+        toast('已移除标签' + (removed && removed.name ? '「' + removed.name + '」' : ''), 'success', 2000);
+        await refreshAfterMutation();
+      } catch (e) {
+        if (e.status !== 401) toast(e.message || '移除标签失败', 'error', 3500);
+      }
+      return;
+    }
+    if (action === 'snooze-one') {
+      closeReaderMenu();
+      if (!XM.openSnoozePicker) return;
+      XM.openSnoozePicker([d.id], {
+        onDone: async (until) => {
+          d.snoozed_until = until;
+          await refreshAfterMutation();
+          if (S.detail && Number(S.detail.id) === Number(d.id)) loadDetail(d.id, { silent: true });
+        },
+      });
+      return;
+    }
+    if (action === 'unsnooze') {
+      markLocalChange();
+      try {
+        await api('/api/messages/unsnooze', { method: 'POST', body: { ids: [d.id] } });
+        d.snoozed_until = null;
+        toast('已取消稍后提醒', 'success', 2200);
+        await refreshAfterMutation();
+        if (S.detail && Number(S.detail.id) === Number(d.id)) loadDetail(d.id, { silent: true });
+      } catch (e) {
+        if (e.status !== 401) toast(e.message || '取消稍后提醒失败', 'error', 3500);
+      }
+      return;
+    }
+    if (action === 'block-sender') {
+      closeReaderMenu();
+      if (XM.openBlockSenderModal) XM.openBlockSenderModal(d);
+      return;
+    }
+    if (action === 'toggle-mute') {
+      closeReaderMenu();
+      if (!d.thread_key) { toast('这封邮件没有会话信息', 'info', 2400); return; }
+      const next = !d.thread_muted;
+      markLocalChange();
+      try {
+        await api('/api/threads/' + encodeURIComponent(d.thread_key) + '/mute', {
+          method: 'POST',
+          body: { muted: next, account_id: Number(d.account_id) },
+        });
+        d.thread_muted = next;
+        d.notify_suppressed = next;
+        toast(next ? '已静音此会话的新邮件提醒' : '已取消此会话的静音', 'success', 2600);
+        const menuItem = document.querySelector('#reader-pane .reader-menu [data-reader-action="toggle-mute"]');
+        if (menuItem) menuItem.innerHTML = I('bell', 'ic-sm') + (next ? '取消会话静音' : '静音此会话');
+        const slot = document.querySelector('#reader-pane .reader-mute-slot');
+        if (slot) slot.innerHTML = readerMuteChipHtml(d);
+        await refreshOverviewOnly();
+      } catch (e) {
+        if (e.status !== 401) toast(e.message || '更新会话静音失败', 'error', 3500);
+      }
+      return;
+    }
+    if (action === 'show-images-once') {
+      closeReaderMenu();
+      S.sessionImages.add(Number(d.id));
+      loadDetail(d.id, { silent: true });
+      return;
+    }
+    if (action === 'allow-sender-images') {
+      closeReaderMenu();
+      if (!XM.setSenderImagesAllowed) return;
+      try {
+        await XM.setSenderImagesAllowed(d, true);
+        S.sessionImages.delete(Number(d.id));
+        toast('已始终允许此发件地址的远程图片', 'success', 2800);
+        loadDetail(d.id, { silent: true });
+      } catch (e) {
+        if (e.status !== 401) toast(e.message || '保存图片白名单失败', 'error', 3500);
+      }
+      return;
+    }
+    if (action === 'block-sender-images') {
+      closeReaderMenu();
+      if (!XM.setSenderImagesAllowed) return;
+      try {
+        await XM.setSenderImagesAllowed(d, false);
+        S.sessionImages.delete(Number(d.id));
+        toast('已将此发件地址移出图片白名单', 'success', 2600);
+        loadDetail(d.id, { silent: true });
+      } catch (e) {
+        if (e.status !== 401) toast(e.message || '移出图片白名单失败', 'error', 3500);
+      }
+      return;
+    }
+    if (action === 'open-privacy-settings') {
+      if (XM.openSettings) XM.openSettings('appearance');
+      return;
+    }
+    if (action === 'unsubscribe-mailto') {
+      closeReaderMenu();
+      if (XM.handleUnsubscribeAction) XM.handleUnsubscribeAction(d, 'mailto');
+      return;
+    }
+    if (action === 'unsubscribe-oneclick') {
+      closeReaderMenu();
+      if (XM.handleUnsubscribeAction) XM.handleUnsubscribeAction(d, 'one_click');
       return;
     }
     if (action === 'copy-code') { copyText(d.code_value, '验证码已复制'); return; }
@@ -2649,12 +2974,15 @@
       });
     }
 
+    if (XM.bindSearchUi) XM.bindSearchUi();
     const listHead = document.querySelector('.list-head');
     if (listHead) {
       listHead.addEventListener('click', async (e) => {
         const tab = e.target.closest('.cat-tab');
         if (tab) {
           const cat = tab.dataset.cat || '';
+          S.viewId = null;
+          S.threadsOverride = null;
           S.category = (S.category === cat) ? '' : cat;
           resetSelection();
           loadMessages();
@@ -2689,7 +3017,28 @@
             return;
           }
           hideBulkMenu();
-          await runBulk(action, bulkBtn.dataset.folder || '');
+          if (action === 'manage-labels') {
+            if (XM.openSettings) XM.openSettings('organize');
+            return;
+          }
+          if (action === 'snooze') {
+            if (S.scopeAll) {
+              toast('全选范围不支持稍后提醒，请取消全选后选择具体邮件', 'info', 3200);
+              return;
+            }
+            const ids = Array.from(S.selectedIds);
+            if (!ids.length || !XM.openSnoozePicker) return;
+            XM.openSnoozePicker(ids, {
+              onDone: async () => {
+                clearSelection();
+                await refreshAfterMutation();
+                if (S.detail && ids.includes(Number(S.detail.id))) loadDetail(S.detail.id, { silent: true });
+              },
+            });
+            return;
+          }
+          const labelId = bulkBtn.dataset.labelId ? Number(bulkBtn.dataset.labelId) : null;
+          await runBulk(action, bulkBtn.dataset.folder || '', labelId);
         }
       });
       listHead.addEventListener('change', (e) => {
@@ -2942,6 +3291,23 @@
       const inp = $id('search-input');
       if (inp) inp.value = S.q;
     }
+    const labelParam = p.get('label');
+    if (labelParam && /^\d+$/.test(labelParam)) {
+      const lid = Number(labelParam);
+      if ((S.labels || []).some((l) => Number(l.id) === lid)) {
+        S.view = 'all';
+        S.folder = '';
+        S.category = '';
+        S.accountId = null;
+        S.q = '';
+        const inp = $id('search-input');
+        if (inp) inp.value = '';
+        S.labelId = lid;
+        S.filters = [{ field: 'label', op: 'eq', value: lid }];
+        S.filterMatch = 'all';
+        S.filterSort = 'date';
+      }
+    }
     const m = p.get('m');
     if (m && /^\d+$/.test(m)) S.initialMessageId = Number(m);
   }
@@ -2956,6 +3322,8 @@
       if (S.view === 'folder' && S.folder) p.set('folder', S.folder);
       if (S.category) p.set('category', S.category);
       if (S.q) p.set('q', S.q);
+      if (S.viewId) p.set('vid', String(S.viewId));
+      else if (S.labelId) p.set('label', String(S.labelId));
       if (S.selectedId != null && !mobileReading()) p.set('m', String(S.selectedId));
       const qs = p.toString();
       const next = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
@@ -2966,11 +3334,15 @@
   XM.syncUrlState = syncUrlState;
 
   XM.onAppReady = async function () {
+    if (XM.syncLabelsFromOverview) XM.syncLabelsFromOverview(S.overview);
     applyUrlState();
+    if (XM.restoreSavedViewFromUrl) XM.restoreSavedViewFromUrl();
     syncSidebarA11y();
     renderSidebar();
     renderListHeader();
     renderReader();
+    if (XM.loadPreferences) XM.loadPreferences().catch(() => {});
+    if (XM.loadCapabilities) XM.loadCapabilities().catch(() => {});
     await loadMessages();
     if (S.initialMessageId != null) {
       const mid = S.initialMessageId;
@@ -2980,10 +3352,29 @@
   };
 
   XM.onOverviewUpdated = async function (info) {
+    if (info && info.ov && XM.syncLabelsFromOverview) XM.syncLabelsFromOverview(info.ov);
+    let needReload = false;
+    const oldLabelId = S.labelId != null ? Number(S.labelId) : null;
+    if (oldLabelId != null && !(S.labels || []).some((l) => Number(l.id) === oldLabelId)) {
+      S.labelId = null;
+      S.filters = (S.filters || []).filter((f) => !(f.field === 'label' && Number(f.value) === oldLabelId));
+      if (!S.filters.length) S.filterSort = 'date';
+      if (S.view === 'all') S.view = 'inbox';
+      needReload = true;
+    }
+    if (S.viewId != null && !(S.views || []).some((v) => Number(v.id) === Number(S.viewId))) {
+      S.viewId = null;
+      S.threadsOverride = null;
+      if (S.view === 'all' && !S.labelId && !(S.filters && S.filters.length)) S.view = 'inbox';
+      needReload = true;
+    }
+    if (needReload) resetSelection();
     renderSidebar();
     if (info && info.listChanged) {
       if (document.hidden) S.pendingListRefresh = true;
       else await refreshLoaded();
+    } else if (needReload) {
+      await refreshLoaded();
     }
     renderListHeader();
     if (S.settingsOpen && S.settingsTab === 'accounts' && XM.refreshSettingsAccounts) XM.refreshSettingsAccounts();

@@ -6,6 +6,7 @@ import email.policy
 import html as html_lib
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -20,19 +21,28 @@ from email.utils import formataddr, formatdate, getaddresses, make_msgid
 from pathlib import Path
 from typing import Any
 
-from . import imap_client, smtp_client
+import unicodedata
+from urllib.parse import urlsplit
+
+from . import imap_client, net_guard, query as querymod, smtp_client
 from .classifier import CATEGORIES, CATEGORY_LABELS
 from .config import Config
 from .crypto import Crypto
 from .db import Database
 from .events import EventBus
 from .imap_client import MailError, describe_error
+from .meta import message_meta
 from .oauth import PROVIDERS as OAUTH_PROVIDERS, GraphError, OAuthError, OAuthManager, graph_send_mail
-from .parser import extract_attachment, extract_attachments, force_img_no_referrer, render_email_document, sanitize_email_html, strip_html, text_to_html
+from .parser import (
+    extract_attachment, extract_attachments, force_img_no_referrer, harden_blocked_fragment,
+    remote_resource_count, render_email_document, sanitize_email_html, strip_html, text_to_html,
+)
 from .providers import ACCOUNT_COLORS, PROVIDERS, detect_provider, provider_public
 from .rules import RuleEngine, RuleNotFound
+from .search import SearchIndex
 from .store import _remove_raw, delete_message_rows, ingest_message, raw_abs
 from .sync import SyncManager
+from .worker import JobRunner, cancel_job, cancel_jobs, enqueue as enqueue_job
 
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_TOTAL_ATTACHMENTS = 25 * 1024 * 1024
@@ -65,9 +75,23 @@ class MailService:
         self.sync = SyncManager(self.db, self.crypto, self.oauth, self.data_dir, config)
         self.sync.rules = self.rules
         self.sync.events = self.events
+        self.clock = time.time
+        self.worker = JobRunner(self.db, clock=self._now)
+        self.worker.register("snooze", self._handle_snooze_due)
+        self.search = SearchIndex(self.db, clock=self._now)
+        self._unsub_hits: dict[str, list[float]] = {}
+        self._unsub_lock = threading.Lock()
+        self.net_resolver = None
+        self.net_connector = None
         self._contacts_lock = threading.Lock()
         self._contacts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.cleanup_uploads()
+
+    def _now(self) -> int:
+        try:
+            return int(self.clock())
+        except Exception:  # noqa: BLE001
+            return int(time.time())
 
     # ---------- 账户 ----------
     def _account_row(self, account_id: int) -> Any:
@@ -109,11 +133,14 @@ class MailService:
 
     def list_accounts(self) -> list[dict[str, Any]]:
         rows = self.db.query("SELECT * FROM accounts ORDER BY id")
+        now = self._now()
         counts = {
             int(r["account_id"]): (int(r["total"]), int(r["unread"]))
             for r in self.db.query(
                 "SELECT account_id, COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread "
-                "FROM messages WHERE folder_role='inbox' AND category<>'promo' GROUP BY account_id"
+                "FROM messages WHERE folder_role='inbox' AND category<>'promo' "
+                "AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY account_id",
+                (now,),
             )
         }
         out = []
@@ -124,13 +151,20 @@ class MailService:
 
     def overview(self) -> dict[str, Any]:
         accounts = self.list_accounts()
+        now = self._now()
         inbox_counts = self.db.query_one(
             "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS unread, "
             "COALESCE(SUM(CASE WHEN flagged=1 THEN 1 ELSE 0 END),0) AS starred, "
             "COALESCE(SUM(CASE WHEN has_attachments=1 THEN 1 ELSE 0 END),0) AS attachments "
-            "FROM messages WHERE folder_role='inbox' AND category<>'promo'"
+            "FROM messages WHERE folder_role='inbox' AND category<>'promo' "
+            "AND (snoozed_until IS NULL OR snoozed_until <= ?)",
+            (now,),
         )
-        cat_rows = self.db.query("SELECT category, COUNT(*) AS c FROM messages WHERE folder_role='inbox' GROUP BY category")
+        cat_rows = self.db.query(
+            "SELECT category, COUNT(*) AS c FROM messages WHERE folder_role='inbox' "
+            "AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY category",
+            (now,),
+        )
         categories = {c: 0 for c in CATEGORIES}
         for r in cat_rows:
             categories[r["category"]] = int(r["c"])
@@ -140,11 +174,20 @@ class MailService:
             "SELECT af.account_id, af.name, af.role, COUNT(m.id) AS total, "
             "COALESCE(SUM(CASE WHEN m.seen=0 THEN 1 ELSE 0 END),0) AS unread "
             "FROM account_folders af LEFT JOIN messages m ON m.account_id=af.account_id AND m.folder=af.name "
-            "WHERE af.synced=1 GROUP BY af.account_id, af.name ORDER BY af.account_id, af.name"
+            "AND (af.role<>'inbox' OR m.snoozed_until IS NULL OR m.snoozed_until <= ?) "
+            "WHERE af.synced=1 GROUP BY af.account_id, af.name ORDER BY af.account_id, af.name",
+            (now,),
         )
         latest = self.db.query_one(
-            "SELECT id, subject, sender_name, sender_email, date_ts, seen FROM messages "
-            "WHERE folder_role='inbox' AND category<>'promo' ORDER BY id DESC LIMIT 1"
+            "SELECT id, subject, sender_name, sender_email, date_ts, seen, notify_suppressed FROM messages "
+            "WHERE folder_role='inbox' AND category<>'promo' "
+            "AND (snoozed_until IS NULL OR snoozed_until <= ?) ORDER BY id DESC LIMIT 1",
+            (now,),
+        )
+        snooze_row = self.db.query_one(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END),0) AS u "
+            "FROM messages WHERE snoozed_until IS NOT NULL AND snoozed_until > ?",
+            (now,),
         )
         latest_inbox = None if latest is None else {
             "id": int(latest["id"]),
@@ -153,6 +196,7 @@ class MailService:
             "sender_email": latest["sender_email"],
             "date_ts": int(latest["date_ts"]),
             "seen": bool(latest["seen"]),
+            "notify_suppressed": bool(latest["notify_suppressed"]),
         }
         return {
             "accounts": accounts,
@@ -178,10 +222,352 @@ class MailService:
             ],
             "categories": categories,
             "sync": self.sync.status(),
-            "server_time": int(time.time()),
+            "server_time": self._now(),
             "demo": self.config.demo,
             "latest_inbox": latest_inbox,
+            "labels": self.list_labels()["labels"],
+            "views": self.list_views()["views"],
+            "snoozed": {"count": int(snooze_row["c"] or 0), "unread": int(snooze_row["u"] or 0)},
         }
+
+    def _setting_row(self, key: str) -> Any:
+        return self.db.query_one("SELECT value_json FROM settings WHERE key=?", (key,))
+
+    def get_preference(self, key: str, default: Any = None) -> Any:
+        row = self._setting_row(key)
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except Exception:  # noqa: BLE001
+            return default
+
+    def _set_preference_raw(self, key: str, value: Any) -> None:
+        self.db.execute(
+            "INSERT INTO settings(key, value_json, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+            (key, json.dumps(value, ensure_ascii=False), self._now()),
+        )
+
+    def privacy_policy(self) -> str:
+        policy = str(self.get_preference("privacy_images", "load") or "load")
+        return policy if policy in ("load", "prompt", "block") else "load"
+
+    def image_allowlist(self) -> list[str]:
+        raw = self.get_preference("image_allowlist", [])
+        if not isinstance(raw, list):
+            return []
+        return [str(v).strip().lower() for v in raw if isinstance(v, str) and EMAIL_RE.match(str(v).strip())][:200]
+
+    def preferences_public(self) -> dict[str, Any]:
+        return {
+            "privacy_images": self.privacy_policy(),
+            "image_allowlist": self.image_allowlist(),
+        }
+
+    def update_preferences(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ApiError("请求内容格式错误")
+        policy: str | None = None
+        if "privacy_images" in data:
+            policy = str(data.get("privacy_images") or "").strip().lower()
+            if policy not in ("load", "prompt", "block"):
+                raise ApiError("无效的图片加载策略")
+        clean: list[str] | None = None
+        if "image_allowlist" in data:
+            raw = data.get("image_allowlist")
+            if not isinstance(raw, list):
+                raise ApiError("图片白名单格式错误")
+            clean = []
+            for item in raw:
+                addr = str(item or "").strip().lower()
+                if not addr or not EMAIL_RE.match(addr):
+                    raise ApiError("图片白名单包含无效邮箱地址")
+                if addr not in clean:
+                    clean.append(addr)
+            if len(clean) > 200:
+                raise ApiError("图片白名单最多 200 个地址")
+        if policy is not None:
+            self._set_preference_raw("privacy_images", policy)
+        if clean is not None:
+            self._set_preference_raw("image_allowlist", clean)
+        self.events.publish("change", {"scope": "preferences"})
+        return self.preferences_public()
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "search": self.search.status_public(),
+            "features": {
+                "labels": True,
+                "views": True,
+                "rules_v2": True,
+                "sender_blocks": True,
+                "unsubscribe": True,
+                "snooze": True,
+                "privacy_images": True,
+            },
+            "privacy_images": self.privacy_policy(),
+        }
+
+    def rebuild_search_index(self) -> dict[str, Any]:
+        status = self.search.rebuild()
+        self.events.publish("change", {"scope": "search"})
+        return status
+
+    # ---------- 标签 ----------
+    LABEL_COLORS = ("#5d7a6c", "#3b7dd8", "#d98b2b", "#c94f4f", "#8a63d2", "#2f9e8f", "#6c7a89", "#b85c9e")
+    MAX_LABELS = 100
+
+    @staticmethod
+    def _label_fold(name: str) -> str:
+        return unicodedata.normalize("NFKC", name or "").casefold()
+
+    def _label_row(self, label_id: int) -> Any:
+        row = self.db.query_one("SELECT * FROM labels WHERE id=?", (int(label_id),))
+        if row is None:
+            raise ApiError("标签不存在", 404)
+        return row
+
+    def _label_public(self, row: Any) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "name": row["name"],
+            "color": row["color"],
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def list_labels(self) -> dict[str, Any]:
+        rows = self.db.query(
+            "SELECT l.*, "
+            "(SELECT COUNT(*) FROM message_labels ml JOIN messages m ON m.id=ml.message_id "
+            " WHERE ml.label_id=l.id AND m.folder_role<>'trash') AS total, "
+            "(SELECT COUNT(*) FROM message_labels ml JOIN messages m ON m.id=ml.message_id "
+            " WHERE ml.label_id=l.id AND m.folder_role<>'trash' AND m.seen=0) AS unread "
+            "FROM labels l ORDER BY lower(l.name), l.id"
+        )
+        out = []
+        for r in rows:
+            item = self._label_public(r)
+            item["count"] = int(r["total"] or 0)
+            item["unread"] = int(r["unread"] or 0)
+            out.append(item)
+        return {"labels": out}
+
+    def _validate_label_fields(self, data: dict[str, Any], existing: Any = None) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ApiError("请求内容格式错误")
+        name = existing["name"] if existing is not None else ""
+        if "name" in data or existing is None:
+            raw = data.get("name")
+            name = unicodedata.normalize("NFC", str(raw or "").strip())
+            if not name or len(name) > 40:
+                raise ApiError("标签名称需为 1–40 个字符")
+            if any(ord(c) < 32 or ord(c) == 127 for c in name):
+                raise ApiError("标签名称包含无效字符")
+        color = existing["color"] if existing is not None else self.LABEL_COLORS[0]
+        if "color" in data or existing is None:
+            raw_color = str(data.get("color") or color).strip()
+            if not COLOR_RE.match(raw_color):
+                if existing is None and "color" not in data:
+                    color = self.LABEL_COLORS[0]
+                else:
+                    raise ApiError("标签颜色格式无效")
+            else:
+                color = raw_color.lower()
+        folded = self._label_fold(name)
+        dup = self.db.query_one("SELECT id FROM labels WHERE name_folded=?", (folded,))
+        if dup is not None and (existing is None or int(dup["id"]) != int(existing["id"])):
+            raise ApiError("标签已存在", 409)
+        return {"name": name, "name_folded": folded, "color": color}
+
+    def create_label(self, data: dict[str, Any]) -> dict[str, Any]:
+        if int(self.db.scalar("SELECT COUNT(*) FROM labels", default=0)) >= self.MAX_LABELS:
+            raise ApiError("标签数量已达上限")
+        vals = self._validate_label_fields(data)
+        now = self._now()
+        cur = self.db.execute(
+            "INSERT INTO labels(name, name_folded, color, created_at, updated_at) VALUES(?,?,?,?,?)",
+            (vals["name"], vals["name_folded"], vals["color"], now, now),
+        )
+        item = self._label_public(self._label_row(int(cur.lastrowid)))
+        item["count"] = 0
+        item["unread"] = 0
+        self.events.publish("change", {"scope": "labels"})
+        return item
+
+    def update_label(self, label_id: int, data: dict[str, Any]) -> dict[str, Any]:
+        row = self._label_row(label_id)
+        vals = self._validate_label_fields(data, row)
+        self.db.execute(
+            "UPDATE labels SET name=?, name_folded=?, color=?, updated_at=? WHERE id=?",
+            (vals["name"], vals["name_folded"], vals["color"], self._now(), int(label_id)),
+        )
+        self.events.publish("change", {"scope": "labels"})
+        return self._label_public(self._label_row(label_id))
+
+    def delete_label(self, label_id: int) -> None:
+        self._label_row(label_id)
+        self.db.execute("DELETE FROM labels WHERE id=?", (int(label_id),))
+        self.events.publish("change", {"scope": "labels"})
+
+    # ---------- 智能视图 ----------
+    VIEW_SCOPES = {"inbox", "unread", "starred", "attachments", "sent", "archive", "junk", "trash", "snoozed", "all"}
+    MAX_VIEWS = 50
+    _ICON_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+    def _view_public(self, row: Any) -> dict[str, Any]:
+        try:
+            raw = json.loads(row["filters_json"] or "{}")
+            norm = querymod.normalize_filters(raw)
+            valid_filters = True
+        except Exception:  # noqa: BLE001
+            norm = {"filters": [], "match": "all", "sort": "date"}
+            valid_filters = False
+        label_ids: list[int] = []
+        for item in norm["filters"]:
+            if item["field"] == "label":
+                vals = item["value"] if isinstance(item["value"], list) else [item["value"]]
+                for v in vals:
+                    if int(v) not in label_ids:
+                        label_ids.append(int(v))
+        missing: list[int] = []
+        if label_ids:
+            marks = ",".join("?" for _ in label_ids)
+            found = {int(r["id"]) for r in self.db.query(f"SELECT id FROM labels WHERE id IN ({marks})", label_ids)}
+            missing = [i for i in label_ids if i not in found]
+        scope = str(row["scope"] or "inbox")
+        return {
+            "id": int(row["id"]),
+            "name": row["name"],
+            "icon": row["icon"],
+            "scope": scope,
+            "filters": {"filters": norm["filters"], "match": norm["match"]},
+            "sort": row["sort"],
+            "group_by": row["group_by"],
+            "position": int(row["position"] or 0),
+            "valid": bool(valid_filters and not missing),
+            "missing_labels": missing,
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def list_views(self) -> dict[str, Any]:
+        rows = self.db.query("SELECT * FROM views ORDER BY position, id")
+        return {"views": [self._view_public(r) for r in rows]}
+
+    def _view_row(self, view_id: int) -> Any:
+        row = self.db.query_one("SELECT * FROM views WHERE id=?", (int(view_id),))
+        if row is None:
+            raise ApiError("视图不存在", 404)
+        return row
+
+    def _validate_view_fields(self, data: dict[str, Any], existing: Any = None) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ApiError("请求内容格式错误")
+        base = dict(existing) if existing is not None else {}
+        name = str(data.get("name", base.get("name", "")) or "").strip()
+        if not name or len(name) > 60 or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ApiError("视图名称需为 1–60 个字符")
+        icon = str(data.get("icon", base.get("icon", "filter")) or "filter").strip()
+        if not self._ICON_RE.match(icon):
+            raise ApiError("视图图标无效")
+        scope = str(data.get("scope", base.get("scope", "inbox")) or "inbox").strip().lower()
+        if scope not in self.VIEW_SCOPES:
+            raise ApiError("无效的视图范围")
+        group_by = str(data.get("group_by", base.get("group_by", "thread")) or "thread").strip().lower()
+        if group_by not in ("thread", "message"):
+            raise ApiError("无效的分组方式")
+        raw_filters = data.get("filters", base.get("filters_json", "{}"))
+        try:
+            if isinstance(raw_filters, str):
+                saved = json.loads(raw_filters or "{}")
+            else:
+                saved = raw_filters
+            norm = querymod.normalize_filters(saved)
+        except (ValueError, TypeError) as exc:
+            raise ApiError(str(exc) or "筛选条件格式错误") from None
+        sort = str(data.get("sort", base.get("sort", norm.get("sort") or "date")) or "date").strip().lower()
+        if sort not in ("date", "relevance"):
+            raise ApiError("无效的排序方式")
+        label_ids: list[int] = []
+        for item in norm["filters"]:
+            if item["field"] == "label":
+                vals = item["value"] if isinstance(item["value"], list) else [item["value"]]
+                for v in vals:
+                    if int(v) not in label_ids:
+                        label_ids.append(int(v))
+        if label_ids:
+            marks = ",".join("?" for _ in label_ids)
+            found = {int(r["id"]) for r in self.db.query(f"SELECT id FROM labels WHERE id IN ({marks})", label_ids)}
+            missing = [i for i in label_ids if i not in found]
+            if missing:
+                raise ApiError("标签不存在", 404)
+        position = data.get("position", base.get("position", 0))
+        try:
+            position = int(position or 0)
+        except (TypeError, ValueError):
+            raise ApiError("视图排序值无效") from None
+        stored = {"filters": norm["filters"], "match": norm["match"]}
+        return {
+            "name": name, "icon": icon, "scope": scope, "group_by": group_by, "sort": sort,
+            "filters_json": json.dumps(stored, ensure_ascii=False), "position": position,
+        }
+
+    def create_view(self, data: dict[str, Any]) -> dict[str, Any]:
+        if int(self.db.scalar("SELECT COUNT(*) FROM views", default=0)) >= self.MAX_VIEWS:
+            raise ApiError("视图数量已达上限")
+        vals = self._validate_view_fields(data)
+        if "position" not in data or data.get("position") is None:
+            vals["position"] = int(self.db.scalar("SELECT COALESCE(MAX(position), -1)+1 FROM views", default=0))
+        now = self._now()
+        cur = self.db.execute(
+            "INSERT INTO views(name, icon, filters_json, sort, group_by, position, scope, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (vals["name"], vals["icon"], vals["filters_json"], vals["sort"], vals["group_by"],
+             vals["position"], vals["scope"], now, now),
+        )
+        self.events.publish("change", {"scope": "views"})
+        return self._view_public(self._view_row(int(cur.lastrowid)))
+
+    def update_view(self, view_id: int, data: dict[str, Any]) -> dict[str, Any]:
+        row = self._view_row(view_id)
+        vals = self._validate_view_fields(data, row)
+        self.db.execute(
+            "UPDATE views SET name=?, icon=?, filters_json=?, sort=?, group_by=?, position=?, scope=?, updated_at=? "
+            "WHERE id=?",
+            (vals["name"], vals["icon"], vals["filters_json"], vals["sort"], vals["group_by"],
+             vals["position"], vals["scope"], self._now(), int(view_id)),
+        )
+        self.events.publish("change", {"scope": "views"})
+        return self._view_public(self._view_row(view_id))
+
+    def delete_view(self, view_id: int) -> None:
+        self._view_row(view_id)
+        self.db.execute("DELETE FROM views WHERE id=?", (int(view_id),))
+        self.events.publish("change", {"scope": "views"})
+
+    def reorder_views(self, ids: Any) -> dict[str, Any]:
+        if not isinstance(ids, list):
+            raise ApiError("排序参数无效")
+        clean: list[int] = []
+        for raw in ids:
+            try:
+                vid = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError("排序参数无效") from None
+            if vid not in clean:
+                clean.append(vid)
+        if len(clean) > self.MAX_VIEWS:
+            raise ApiError("排序参数无效")
+        with self.db.tx():
+            for pos, vid in enumerate(clean):
+                self.db.execute(
+                    "UPDATE views SET position=?, updated_at=? WHERE id=? AND EXISTS (SELECT 1 FROM views WHERE id=?)",
+                    (pos, self._now(), vid, vid),
+                )
+        self.events.publish("change", {"scope": "views"})
+        return self.list_views()
 
     def _validate_connection_fields(self, data: dict[str, Any]) -> dict[str, Any]:
         def text(key: str, label: str, required: bool = True, limit: int = 255) -> str:
@@ -380,6 +766,10 @@ class MailService:
 
     def delete_account(self, account_id: int) -> None:
         row = self._account_row(account_id)
+        self.db.execute(
+            "DELETE FROM jobs WHERE dedupe_key IN (SELECT 'snooze:' || id FROM messages WHERE account_id=?)",
+            (int(account_id),),
+        )
         self.db.execute("DELETE FROM accounts WHERE id=?", (int(account_id),))
         shutil.rmtree(self.data_dir / "mail" / str(int(account_id)), ignore_errors=True)
         self.oauth.invalidate(int(account_id))
@@ -456,12 +846,60 @@ class MailService:
     VIEW_ROLES = {
         "inbox": "inbox", "unread": "inbox", "starred": "inbox", "attachments": "inbox",
         "sent": "sent", "archive": "archive", "junk": "junk", "trash": "trash",
+        "snoozed": "inbox", "all": "all",
     }
 
     def _promo_hidden(self, view: str, category: str) -> bool:
-        return not category and self.VIEW_ROLES.get(view) == "inbox"
+        return not category and self.VIEW_ROLES.get(view) == "inbox" and view != "snoozed"
 
-    def _message_filter(self, params: dict[str, Any]) -> tuple[list[str], list[Any], str, str, str]:
+    def _resolve_view_params(self, params: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+        raw = params.get("view_id")
+        if raw in (None, "", 0, "0"):
+            return params, None
+        try:
+            view_id = int(raw)
+        except (TypeError, ValueError):
+            raise ApiError("无效的视图") from None
+        row = self.db.query_one("SELECT * FROM views WHERE id=?", (view_id,))
+        if row is None:
+            raise ApiError("视图不存在", 404)
+        p = dict(params)
+        try:
+            saved = json.loads(row["filters_json"] or "{}")
+        except Exception:  # noqa: BLE001
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        if not p.get("filters"):
+            p["filters"] = json.dumps(saved, ensure_ascii=False)
+        p["view"] = str(row["scope"] or "inbox")
+        p["sort"] = str(row["sort"] or saved.get("sort") or "date")
+        if p.get("threads") in (None, ""):
+            p["threads"] = "1" if row["group_by"] == "thread" else "0"
+        return p, row
+
+    def _parse_cursor(self, raw: Any) -> dict[str, Any] | None:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.startswith("r:"):
+            m = re.fullmatch(r"r:([^:]+):(\d+):(\d+)", text)
+            if not m:
+                raise ApiError("无效的分页游标")
+            try:
+                rank = float(m.group(1))
+            except ValueError:
+                raise ApiError("无效的分页游标") from None
+            if not math.isfinite(rank):
+                raise ApiError("无效的分页游标")
+            return {"kind": "relevance", "rank": rank, "date_ts": int(m.group(2)), "id": int(m.group(3))}
+        m = re.fullmatch(r"(\d+):(\d+)", text)
+        if not m:
+            raise ApiError("无效的分页游标")
+        return {"kind": "date", "date_ts": int(m.group(1)), "id": int(m.group(2))}
+
+    def _message_filter_full(self, params: dict[str, Any]) -> dict[str, Any]:
+        params, view_row = self._resolve_view_params(params)
         view = str(params.get("view") or "inbox")
         if view not in (*self.VIEW_ROLES, "folder"):
             raise ApiError("无效的视图")
@@ -470,6 +908,7 @@ class MailService:
             raise ApiError("无效的分类")
         where: list[str] = []
         args: list[Any] = []
+        now = self._now()
         folder = str(params.get("folder") or "").strip()[:255]
         account_raw = params.get("account_id")
         account_id: int | None = None
@@ -487,26 +926,86 @@ class MailService:
             args.append(account_id)
             where.append("m.folder=?")
             args.append(folder)
-        else:
-            where.append("m.folder_role=?")
-            args.append(self.VIEW_ROLES[view])
+        elif view == "all":
+            where.append("m.folder_role<>'trash'")
             if account_id is not None:
                 where.append("m.account_id=?")
                 args.append(account_id)
+        elif view == "snoozed":
+            where.append("m.snoozed_until IS NOT NULL AND m.snoozed_until > ?")
+            args.append(now)
+            if account_id is not None:
+                where.append("m.account_id=?")
+                args.append(account_id)
+        else:
+            role = self.VIEW_ROLES[view]
+            where.append("m.folder_role=?")
+            args.append(role)
+            if account_id is not None:
+                where.append("m.account_id=?")
+                args.append(account_id)
+            if role == "inbox":
+                where.append("(m.snoozed_until IS NULL OR m.snoozed_until <= ?)")
+                args.append(now)
         if view == "unread":
             where.append("m.seen=0")
         elif view == "starred":
             where.append("m.flagged=1")
         elif view == "attachments":
             where.append("m.has_attachments=1")
-        clauses, clause_params = self._search_clauses(params.get("q") or "")
+        # 快照：固定 as_of_id，避免翻页时被新邮件/回填打乱
+        try:
+            requested_snapshot = int(params.get("as_of_id") or 0)
+        except (TypeError, ValueError):
+            raise ApiError("无效的快照标识") from None
+        if requested_snapshot < 0:
+            raise ApiError("无效的快照标识")
+        snapshot_id = requested_snapshot or int(self.db.scalar("SELECT COALESCE(MAX(id),0) FROM messages", default=0))
+        where.append("m.id<=?")
+        args.append(snapshot_id)
+        try:
+            norm = querymod.normalize_filters(params.get("filters"))
+        except querymod.QueryError as exc:
+            raise ApiError(str(exc)) from None
+        raw_match = str(params.get("match") or "").strip().lower()
+        if raw_match:
+            if raw_match not in querymod.MATCHES:
+                raise ApiError("无效的匹配方式")
+            norm["match"] = raw_match
+        sort = str(params.get("sort") or norm.get("sort") or "date").strip().lower()
+        if sort not in ("date", "relevance"):
+            raise ApiError("无效的排序方式")
+        clauses, clause_params = querymod.compile_filters(norm, "m")
         where.extend(clauses)
         args.extend(clause_params)
-        return where, args, view, category, folder
+        q_clauses, q_params = self._search_clauses(params.get("q") or "")
+        where.extend(q_clauses)
+        args.extend(q_params)
+        search_terms: list[tuple[str, str]] = []
+        search_terms.extend(querymod.fts_terms(norm))
+        search_terms.extend(self.search.search_tokens(str(params.get("q") or "")[:200], self._split_search))
+        rank_expr, rank_params = "", []
+        if search_terms and self.search.active:
+            pre = self.search.prefilter(search_terms, alias="m")
+            if pre["clauses"]:
+                where.extend(pre["clauses"])
+                args.extend(pre["params"])
+            rank_expr = pre["rank_expr"]
+            rank_params = list(pre["rank_params"])
+        return {
+            "where": where, "args": args, "view": view, "category": category, "folder": folder,
+            "account_id": account_id, "filters": norm, "sort": sort, "as_of_id": snapshot_id,
+            "rank_expr": rank_expr, "rank_params": rank_params, "view_row": view_row,
+        }
+
+    def _message_filter(self, params: dict[str, Any]) -> tuple[list[str], list[Any], str, str, str]:
+        state = self._message_filter_full(params)
+        return state["where"], state["args"], state["view"], state["category"], state["folder"]
 
     _LIST_COLUMNS = (
         "m.id, m.account_id, m.folder, m.subject, m.sender_name, m.sender_email, m.date_ts, m.snippet, "
-        "m.has_attachments, m.code_value, m.category, m.seen, m.flagged, m.size, m.uid IS NOT NULL AS remote"
+        "m.has_attachments, m.code_value, m.category, m.seen, m.flagged, m.size, m.uid IS NOT NULL AS remote, "
+        "m.snoozed_until, m.notify_suppressed"
     )
 
     def _list_item(self, r: Any) -> dict[str, Any]:
@@ -525,6 +1024,8 @@ class MailService:
             "seen": bool(r["seen"]),
             "flagged": bool(r["flagged"]),
             "size": int(r["size"]),
+            "snoozed_until": int(r["snoozed_until"]) if r["snoozed_until"] is not None else None,
+            "notify_suppressed": bool(r["notify_suppressed"]),
         }
 
     def _page_args(self, params: dict[str, Any]) -> tuple[int, int]:
@@ -559,8 +1060,10 @@ class MailService:
             if not re.fullmatch(r"[0-9a-f]{24}", thread_key):
                 raise ApiError("无效的会话标识")
             return self._list_thread_messages(thread_key, params)
-        where, base_params, view, category, folder = self._message_filter(params)
-        base_sql = " AND ".join(where)
+        state = self._message_filter_full(params)
+        view, category, folder = state["view"], state["category"], state["folder"]
+        base_sql = " AND ".join(state["where"])
+        base_params = list(state["args"])
         category_counts, unread_by_category = self._category_counts(base_sql, base_params)
         total = sum(category_counts.values())
         query_where = base_sql
@@ -577,32 +1080,88 @@ class MailService:
         else:
             unread_total = sum(unread_by_category.values())
         limit, offset = self._page_args(params)
+        cursor = self._parse_cursor(params.get("cursor"))
+        sort = state["sort"]
+        rank_expr = state["rank_expr"] if (sort == "relevance" and state["rank_expr"]) else ""
+        rank_params = state["rank_params"] if rank_expr else []
+        if cursor is not None:
+            if bool(rank_expr) != (cursor["kind"] == "relevance"):
+                raise ApiError("无效的分页游标")
         threaded = str(params.get("threads") or "").lower() in ("1", "true", "yes")
         if threaded:
-            result = self._list_threads(query_where, query_params, view, category, category_counts, total, limit, offset)
+            result = self._list_threads(
+                query_where, query_params, view, category, category_counts, total, limit, offset,
+                rank_expr=rank_expr, rank_params=rank_params, cursor=cursor, snapshot_id=state["as_of_id"],
+                sort=sort if rank_expr else "date",
+            )
             result["folder"] = folder
             result["unread_total"] = unread_total
+            result["as_of_id"] = state["as_of_id"]
+            self._attach_labels(result["items"])
             return result
-        rows = self.db.query(
-            f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {query_where} "
-            "ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
-            [*query_params, limit, offset],
-        )
+        eff_offset = offset
+        if cursor is not None:
+            eff_offset = 0
+        if rank_expr:
+            inner = f"SELECT {self._LIST_COLUMNS}, {rank_expr} AS xmail_rank FROM messages m WHERE {query_where}"
+            params_all: list[Any] = [*rank_params, *query_params]
+            outer_where = "1=1"
+            if cursor is not None:
+                outer_where = (
+                    "(xmail_rank > ? OR (xmail_rank = ? AND (date_ts < ? OR (date_ts = ? AND id < ?))))"
+                )
+                params_all.extend([
+                    cursor["rank"], cursor["rank"], cursor["date_ts"], cursor["date_ts"], cursor["id"],
+                ])
+            rows = self.db.query(
+                f"SELECT * FROM ({inner}) WHERE {outer_where} "
+                "ORDER BY xmail_rank ASC, date_ts DESC, id DESC LIMIT ? OFFSET ?",
+                [*params_all, limit, eff_offset],
+            )
+        else:
+            page_where = query_where
+            page_params = list(query_params)
+            if cursor is not None:
+                page_where += " AND (m.date_ts < ? OR (m.date_ts = ? AND m.id < ?))"
+                page_params.extend([cursor["date_ts"], cursor["date_ts"], cursor["id"]])
+            rows = self.db.query(
+                f"SELECT {self._LIST_COLUMNS} FROM messages m WHERE {page_where} "
+                "ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
+                [*page_params, limit, eff_offset],
+            )
+        items = [self._list_item(r) for r in rows]
+        self._attach_labels(items)
+        last = rows[-1] if rows else None
+        next_cursor = ""
+        if last is not None and len(rows) == limit:
+            if rank_expr:
+                next_cursor = f"r:{repr(float(last['xmail_rank']))}:{int(last['date_ts'])}:{int(last['id'])}"
+            else:
+                next_cursor = f"{int(last['date_ts'])}:{int(last['id'])}"
         return {
-            "items": [self._list_item(r) for r in rows],
+            "items": items,
             "total": total,
             "unread_total": unread_total,
-            "offset": offset,
+            "offset": eff_offset,
             "limit": limit,
             "category_counts": category_counts,
             "view": view,
             "category": category,
             "folder": folder,
+            "sort": sort if rank_expr else "date",
+            "as_of_id": state["as_of_id"],
+            "next_cursor": next_cursor,
         }
 
     def _list_thread_messages(self, thread_key: str, params: dict[str, Any]) -> dict[str, Any]:
-        scope = {k: params.get(k) for k in ("view", "account_id", "folder", "q", "category")}
-        where, base_params, view, category, folder = self._message_filter(scope)
+        scope = {
+            k: params.get(k)
+            for k in ("view", "account_id", "folder", "q", "category", "filters", "match", "as_of_id", "view_id")
+        }
+        state = self._message_filter_full(scope)
+        where = list(state["where"])
+        base_params = list(state["args"])
+        view, category, folder = state["view"], state["category"], state["folder"]
         if category:
             where.append("m.category=?")
             base_params.append(category)
@@ -619,8 +1178,10 @@ class MailService:
             "ORDER BY m.date_ts DESC, m.id DESC LIMIT ? OFFSET ?",
             [*base_params, limit, offset],
         )
+        items = [self._list_item(r) for r in rows]
+        self._attach_labels(items)
         return {
-            "items": [self._list_item(r) for r in rows],
+            "items": items,
             "total": sum(category_counts.values()),
             "unread_total": unread_total,
             "offset": offset,
@@ -629,26 +1190,52 @@ class MailService:
             "view": view,
             "category": category,
             "folder": folder,
+            "as_of_id": state["as_of_id"],
         }
 
     def _list_threads(
         self, query_where: str, query_params: list[Any], view: str, category: str,
         category_counts: dict[str, int], message_total: int, limit: int, offset: int,
+        *, rank_expr: str = "", rank_params: list[Any] | None = None,
+        cursor: dict[str, Any] | None = None, snapshot_id: int = 0, sort: str = "date",
     ) -> dict[str, Any]:
         gkey = "(CASE WHEN thread_key<>'' THEN thread_key ELSE 'id:'||id END)"
         thread_total = int(self.db.scalar(
             f"SELECT COUNT(DISTINCT {gkey}) FROM messages m WHERE {query_where}", query_params, default=0,
         ))
+        rparams = list(rank_params or [])
+        filtered = f"filtered AS (SELECT m.*" + (f", {rank_expr} AS xmail_rank" if rank_expr else "") + f" FROM messages m WHERE {query_where})"
+        ranked_extra = ""
+        if rank_expr:
+            ranked_extra = f", MIN(xmail_rank) OVER (PARTITION BY {gkey}) AS thread_rank"
+        outer_where = "rn=1"
+        cursor_params: list[Any] = []
+        if cursor is not None:
+            if rank_expr:
+                outer_where += (
+                    " AND (thread_rank > ? OR (thread_rank = ? AND "
+                    "(date_ts < ? OR (date_ts = ? AND id < ?))))"
+                )
+                cursor_params = [
+                    cursor["rank"], cursor["rank"], cursor["date_ts"], cursor["date_ts"], cursor["id"],
+                ]
+            else:
+                outer_where += " AND (date_ts < ? OR (date_ts = ? AND id < ?))"
+                cursor_params = [cursor["date_ts"], cursor["date_ts"], cursor["id"]]
+        outer_order = "date_ts DESC, id DESC"
+        if rank_expr:
+            outer_order = "thread_rank ASC, date_ts DESC, id DESC"
+        eff_offset = 0 if cursor is not None else offset
         rows = self.db.query(
-            f"WITH filtered AS (SELECT m.* FROM messages m WHERE {query_where}), "
+            f"WITH {filtered}, "
             f"ranked AS (SELECT filtered.*, "
             f"COUNT(*) OVER (PARTITION BY {gkey}) AS thread_count, "
             f"SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END) OVER (PARTITION BY {gkey}) AS thread_unread, "
             f"MAX(CASE WHEN flagged=1 THEN 1 ELSE 0 END) OVER (PARTITION BY {gkey}) AS thread_flagged, "
-            f"ROW_NUMBER() OVER (PARTITION BY {gkey} ORDER BY date_ts DESC, id DESC) AS rn "
+            f"ROW_NUMBER() OVER (PARTITION BY {gkey} ORDER BY date_ts DESC, id DESC) AS rn{ranked_extra} "
             "FROM filtered) "
-            "SELECT * FROM ranked WHERE rn=1 ORDER BY date_ts DESC, id DESC LIMIT ? OFFSET ?",
-            [*query_params, limit, offset],
+            f"SELECT * FROM ranked WHERE {outer_where} ORDER BY {outer_order} LIMIT ? OFFSET ?",
+            [*rparams, *query_params, *cursor_params, limit, eff_offset],
         )
         keys = [str(r["thread_key"]) for r in rows if r["thread_key"]]
         ids_by_key: dict[str, list[int]] = {}
@@ -676,33 +1263,90 @@ class MailService:
             item["thread_ids"] = ids_by_key.get(tk, [int(r["id"])]) if tk else [int(r["id"])]
             item["thread_unread_ids"] = unread_by_key.get(tk, []) if tk else ([] if r["seen"] else [int(r["id"])])
             items.append(item)
+        last = rows[-1] if rows else None
+        next_cursor = ""
+        if last is not None and len(rows) == limit:
+            if rank_expr:
+                next_cursor = f"r:{repr(float(last['thread_rank']))}:{int(last['date_ts'])}:{int(last['id'])}"
+            else:
+                next_cursor = f"{int(last['date_ts'])}:{int(last['id'])}"
         return {
             "items": items,
             "total": thread_total,
             "message_total": message_total,
             "threaded": True,
-            "offset": offset,
+            "offset": eff_offset,
             "limit": limit,
             "category_counts": category_counts,
             "view": view,
             "category": category,
+            "sort": sort,
+            "as_of_id": snapshot_id,
+            "next_cursor": next_cursor,
         }
 
-    def get_message(self, message_id: int, *, images: bool = True, theme: str = "light", compact: bool = False) -> dict[str, Any]:
+    def _attach_labels(self, items: list[dict[str, Any]]) -> None:
+        ids = [int(it["id"]) for it in items if it.get("id")]
+        by_msg: dict[int, list[dict[str, Any]]] = {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.db.query(
+                f"SELECT ml.message_id, l.id, l.name, l.color FROM message_labels ml "
+                f"JOIN labels l ON l.id=ml.label_id WHERE ml.message_id IN ({marks}) ORDER BY l.name",
+                chunk,
+            )
+            for r in rows:
+                by_msg.setdefault(int(r["message_id"]), []).append(
+                    {"id": int(r["id"]), "name": r["name"], "color": r["color"]}
+                )
+        for it in items:
+            it["labels"] = by_msg.get(int(it.get("id") or 0), [])
+
+    def _image_loading(self, row: Any, images: bool | None) -> tuple[bool, dict[str, Any]]:
+        policy = self.privacy_policy()
+        sender = str(row["sender_email"] or "").strip().lower()
+        sender_allowed = bool(sender) and sender in self.image_allowlist()
+        if images is None:
+            allow = policy == "load" or sender_allowed
+        else:
+            allow = bool(images)
+        return allow, {
+            "policy": policy,
+            "sender_allowed": sender_allowed,
+            "sender_email": sender,
+        }
+
+    def get_message(
+        self, message_id: int, *, images: bool | None = None, theme: str = "light", compact: bool = False,
+    ) -> dict[str, Any]:
         if theme not in ("light", "dark"):
             raise ApiError("无效的主题")
         row = self.db.query_one("SELECT * FROM messages WHERE id=?", (int(message_id),))
         if row is None:
             raise ApiError("邮件不存在", 404)
         account = self.db.query_one("SELECT * FROM accounts WHERE id=?", (row["account_id"],))
-        fragment = row["body_html"] or text_to_html(row["body_text"])
-        fragment_images = row["body_html_images"] or fragment
+        raw_blocked = row["body_html"] or text_to_html(row["body_text"])
+        blocked_fragment = harden_blocked_fragment(raw_blocked)
+        allowed_fragment = row["body_html_images"] or blocked_fragment
+        fragment_images = allowed_fragment
+        remote_count = remote_resource_count(raw_blocked, row["body_html_images"] or allowed_fragment)
+        should_load, image_state = self._image_loading(row, images)
         try:
             to_list = json.loads(row["recipients_to"] or "[]")
             cc_list = json.loads(row["recipients_cc"] or "[]")
             attachments = json.loads(row["attachments_json"] or "[]")
         except Exception:  # noqa: BLE001
             to_list, cc_list, attachments = [], [], []
+        meta = message_meta(self.db, self.data_dir, row)
+        labels = [
+            {"id": int(r["id"]), "name": r["name"], "color": r["color"]}
+            for r in self.db.query(
+                "SELECT l.id, l.name, l.color FROM message_labels ml JOIN labels l ON l.id=ml.label_id "
+                "WHERE ml.message_id=? ORDER BY l.name",
+                (int(row["id"]),),
+            )
+        ]
         out = {
             "id": int(row["id"]),
             "account_id": int(row["account_id"]),
@@ -716,17 +1360,25 @@ class MailService:
             "sender_email": row["sender_email"],
             "to": to_list,
             "cc": cc_list,
+            "reply_to": meta["reply_to"],
+            "unsubscribe": meta["unsubscribe"],
             "date_ts": int(row["date_ts"]),
             "date_raw": row["date_raw"],
             "snippet": row["snippet"],
+            "labels": labels,
         }
         if not compact:
             out["body_text"] = row["body_text"]
         out["plain_text"] = row["body_text"] or strip_html(row["body_html"] or "")[:20000]
-        if not compact or not images:
-            out["html"] = render_email_document(fragment, allow_remote=False, theme=theme)
+        if not compact or not should_load:
+            out["html"] = render_email_document(blocked_fragment, allow_remote=False, theme=theme)
+        blocked = bool(not should_load and remote_count > 0)
         out.update({
-            "has_remote_images": 'data-xmail-src="' in (row["body_html"] or ""),
+            "has_remote_images": remote_count > 0,
+            "remote_image_count": remote_count,
+            "remote_images_blocked": blocked,
+            "images_loaded": should_load,
+            "image_loading": image_state,
             "has_attachments": bool(row["has_attachments"]),
             "attachments": [a for a in attachments if not a.get("inline")],
             "code_value": row["code_value"],
@@ -734,12 +1386,132 @@ class MailService:
             "category_label": CATEGORY_LABELS.get(row["category"], row["category"]),
             "seen": bool(row["seen"]),
             "flagged": bool(row["flagged"]),
+            "snoozed_until": int(row["snoozed_until"]) if row["snoozed_until"] is not None else None,
+            "notify_suppressed": bool(row["notify_suppressed"]),
+            "thread_key": row["thread_key"] or "",
+            "thread_muted": self.rules.is_thread_muted(int(row["account_id"]), row["thread_key"] or ""),
             "size": int(row["size"]),
             "account": self.account_public(account) if account else None,
         })
-        if images:
+        if should_load:
             out["html_images"] = render_email_document(fragment_images, allow_remote=True, theme=theme)
         return out
+
+    def set_sender_images_allowed(self, message_id: int, allow: Any = True) -> dict[str, Any]:
+        row = self._message_row(message_id)
+        sender = str(row["sender_email"] or "").strip().lower()
+        if not sender or not EMAIL_RE.match(sender):
+            raise ApiError("该邮件没有有效的发件地址")
+        current = self.image_allowlist()
+        if allow:
+            if sender not in current:
+                current.append(sender)
+        else:
+            current = [v for v in current if v != sender]
+        if len(current) > 200:
+            raise ApiError("图片白名单最多 200 个地址")
+        self._set_preference_raw("image_allowlist", current)
+        self.events.publish("change", {"scope": "preferences"})
+        return {"ok": True, "sender_email": sender, "allowed": bool(allow), "image_allowlist": current}
+
+    # ---------- 退订 ----------
+    def _unsubscribe_host(self, url: str) -> str:
+        try:
+            return (urlsplit(url).hostname or "").lower()[:255]
+        except ValueError:
+            return ""
+
+    def _audit_unsubscribe(self, message_id: int, host: str, method: str, status: int, success: bool, error: str = "") -> None:
+        try:
+            self.db.execute(
+                "INSERT INTO unsubscribe_log(message_id, host, method, status, success, error, created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (int(message_id), host[:255], method[:20], int(status), 1 if success else 0, error[:200], self._now()),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _check_unsubscribe_rate(self, message_id: int) -> None:
+        now = float(self.clock())
+        cutoff = now - 3600
+        with self._unsub_lock:
+            msg_key = f"m:{int(message_id)}"
+            for key in list(self._unsub_hits.keys()):
+                hits = [t for t in self._unsub_hits[key] if t > cutoff]
+                if hits:
+                    self._unsub_hits[key] = hits
+                else:
+                    self._unsub_hits.pop(key, None)
+            if len(self._unsub_hits.get(msg_key, [])) >= 3 or len(self._unsub_hits.get("all", [])) >= 20:
+                raise ApiError("退订请求过于频繁，请稍后再试", 429)
+            self._unsub_hits.setdefault(msg_key, []).append(now)
+            self._unsub_hits.setdefault("all", []).append(now)
+
+    def unsubscribe_message(self, message_id: int, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ApiError("请求内容格式错误")
+        row = self._message_row(message_id)
+        method = str(data.get("method") or "").strip().lower()
+        if method not in ("mailto", "link", "one_click"):
+            raise ApiError("不支持的退订方式")
+        meta = message_meta(self.db, self.data_dir, row)
+        unsub = meta["unsubscribe"]
+        if method == "mailto":
+            items = unsub.get("mailto") or []
+            if not items:
+                raise ApiError("该邮件没有可用的退订邮箱", 400)
+            item = items[0]
+            url = str(item.get("url") or "")
+            address = str(item.get("address") or "")
+            if not url.lower().startswith("mailto:") or "@" not in address:
+                raise ApiError("该邮件没有可用的退订邮箱", 400)
+            host = address.rsplit("@", 1)[1].lower()[:255]
+            return {"ok": True, "method": "mailto", "action": "mailto", "url": url, "address": address, "host": host}
+        if method == "link":
+            links = unsub.get("links") or []
+            if not links:
+                raise ApiError("该邮件没有可用的退订链接", 400)
+            url = ""
+            for item in links:
+                try:
+                    parts = urlsplit(item)
+                except ValueError:
+                    continue
+                if parts.scheme.lower() in ("http", "https") and parts.netloc:
+                    url = item
+                    break
+            if not url:
+                raise ApiError("该邮件没有可用的退订链接", 400)
+            host = self._unsubscribe_host(url)
+            return {"ok": True, "method": "link", "action": "link", "url": url, "host": host}
+        # one_click
+        if not unsub.get("one_click") or not unsub.get("one_click_url"):
+            raise ApiError("该邮件不支持一键退订", 400)
+        url = str(unsub["one_click_url"])
+        self._check_unsubscribe_rate(int(row["id"]))
+        host = self._unsubscribe_host(url)
+        body = b"List-Unsubscribe=One-Click"
+        try:
+            resp = net_guard.safe_request(
+                "POST", url,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=body, timeout=10.0, max_bytes=16384,
+                resolver=self.net_resolver, connector=self.net_connector,
+                require_https=True, allowed_ports={443}, allowed_methods=("POST",),
+            )
+        except net_guard.NetGuardError as exc:
+            self._audit_unsubscribe(int(row["id"]), host, "one_click", 0, False, str(exc))
+            raise ApiError(str(exc), 400) from None
+        except net_guard.NetRequestError as exc:
+            self._audit_unsubscribe(int(row["id"]), host, "one_click", 0, False, str(exc))
+            raise ApiError(str(exc), 502) from None
+        success = 200 <= int(resp.status) < 300
+        if not success:
+            msg = "退订服务返回重定向，未跟随" if 300 <= int(resp.status) < 400 else f"退订服务返回 HTTP {int(resp.status)}"
+            self._audit_unsubscribe(int(row["id"]), resp.host or host, "one_click", int(resp.status), False, msg)
+            raise ApiError(msg, 502)
+        self._audit_unsubscribe(int(row["id"]), resp.host or host, "one_click", int(resp.status), True)
+        return {"ok": True, "method": "one_click", "success": True, "status": int(resp.status), "host": resp.host or host}
 
     # ---------- 邮件操作 ----------
     def _action_auth(self, account: Any) -> tuple[str, str]:
@@ -750,7 +1522,10 @@ class MailService:
             raise MailError("邮箱凭据为空")
         return secret, ""
 
-    ACTIONS = ("read", "unread", "star", "unstar", "delete", "archive", "junk", "notjunk", "move")
+    ACTIONS = (
+        "read", "unread", "star", "unstar", "delete", "archive", "junk", "notjunk", "move",
+        "add_label", "remove_label",
+    )
 
     def _eligible_accounts(self, action: str, target: str) -> list[int]:
         accounts = self.db.query("SELECT * FROM accounts ORDER BY id")
@@ -761,18 +1536,35 @@ class MailService:
             return [int(a["id"]) for a in accounts]
         return [int(a["id"]) for a in accounts]
 
-    def bulk_action(self, ids: Any, action: str, scope: Any = None, folder: Any = None) -> dict[str, Any]:
+    def bulk_action(
+        self, ids: Any, action: str, scope: Any = None, folder: Any = None, label_id: Any = None,
+    ) -> dict[str, Any]:
         if action not in self.ACTIONS:
             raise ApiError("无效的操作")
         target_name = str(folder or "").strip()[:255]
         if action == "move" and not target_name:
             raise ApiError("请选择目标文件夹")
+        label_row = None
+        if action in ("add_label", "remove_label"):
+            try:
+                lid = int(label_id or 0)
+            except (TypeError, ValueError):
+                raise ApiError("请选择标签") from None
+            if lid <= 0:
+                raise ApiError("请选择标签")
+            label_row = self._label_row(lid)
         remaining: int | None = None
         if scope is not None:
             if not isinstance(scope, dict):
                 raise ApiError("无效的操作范围")
-            scope_params = {k: scope.get(k) for k in ("view", "category", "account_id", "q", "folder")}
-            where, where_args, scope_view, scope_category, _ = self._message_filter(scope_params)
+            scope_params = {
+                k: scope.get(k)
+                for k in ("view", "category", "account_id", "q", "folder", "filters", "match", "as_of_id", "view_id", "sort")
+            }
+            state = self._message_filter_full(scope_params)
+            where = list(state["where"])
+            where_args = list(state["args"])
+            scope_view, scope_category = state["view"], state["category"]
             if scope_category:
                 where.append("m.category=?")
                 where_args.append(scope_category)
@@ -787,6 +1579,8 @@ class MailService:
                 "junk": "m.folder_role<>'junk'",
                 "notjunk": "m.folder_role<>'inbox'",
                 "move": "m.folder<>?",
+                "add_label": "m.id NOT IN (SELECT message_id FROM message_labels WHERE label_id=?)",
+                "remove_label": "m.id IN (SELECT message_id FROM message_labels WHERE label_id=?)",
             }.get(action)
             if action in ("archive", "junk", "notjunk", "move"):
                 eligible = self._eligible_accounts(action, target_name)
@@ -798,6 +1592,8 @@ class MailService:
                 where.append(need)
                 if action == "move":
                     where_args.append(target_name)
+                elif action in ("add_label", "remove_label"):
+                    where_args.append(int(label_row["id"]))
             excludes = scope.get("exclude_ids") or []
             clean_ex: list[int] = []
             seen_ex: set[int] = set()
@@ -850,9 +1646,14 @@ class MailService:
                 rows.extend(self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", chunk))
             if not rows:
                 raise ApiError("邮件不存在", 404)
-        updated, skipped = self._apply_action_rows(rows, action, target_name)
+        if action in ("add_label", "remove_label"):
+            updated, skipped = self._apply_label_action(rows, action, int(label_row["id"]))
+        else:
+            updated, skipped = self._apply_action_rows(rows, action, target_name)
         if updated:
             self.events.publish("change", {"scope": "messages", "action": action})
+            if action in ("add_label", "remove_label"):
+                self.events.publish("change", {"scope": "labels"})
         if scope is not None:
             result: dict[str, Any] = {"ok": True, "updated": updated, "remaining": remaining}
         else:
@@ -861,22 +1662,47 @@ class MailService:
             result["skipped"] = skipped
         return result
 
+    def _apply_label_action(self, rows: list[Any], action: str, label_id: int) -> tuple[int, int]:
+        now = self._now()
+        ids = [(int(r["id"]),) for r in rows]
+        if not ids:
+            return 0, 0
+        with self.db.tx():
+            if action == "add_label":
+                before = self.db.scalar("SELECT COUNT(*) FROM message_labels WHERE label_id=? AND message_id IN (" + ",".join("?" for _ in ids) + ")", [label_id, *[i[0] for i in ids]], default=0)
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO message_labels(message_id, label_id, created_at) VALUES(?,?,?)",
+                    [(row_id, label_id, now) for (row_id,) in ids],
+                )
+                return len(ids) - int(before or 0), 0
+            cur = self.db.execute(
+                "DELETE FROM message_labels WHERE label_id=? AND message_id IN (" + ",".join("?" for _ in ids) + ")",
+                [label_id, *[i[0] for i in ids]],
+            )
+            return int(cur.rowcount or 0), 0
+
     def _move_local_row(self, m: Any, dest: str, dest_role: str, located: tuple[int, int] | None = None) -> None:
         now = self.db.now()
+        clear_snooze = dest_role != "inbox"
+        snooze_sql = ", snoozed_until=NULL" if clear_snooze else ""
         if located is not None:
             validity, uid = located
             self.db.execute(
-                "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=? WHERE id=?",
+                f"UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=?{snooze_sql} WHERE id=?",
                 (dest, dest_role, int(uid), int(validity), now, m["id"]),
             )
-            return
-        if (m["folder"] or "").lower() == dest.lower():
-            self.db.execute("UPDATE messages SET folder_role=?, updated_at=? WHERE id=?", (dest_role, now, m["id"]))
-            return
-        self.db.execute(
-            "UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=? WHERE id=?",
-            (dest, dest_role, now, m["id"]),
-        )
+        elif (m["folder"] or "").lower() == dest.lower():
+            self.db.execute(
+                f"UPDATE messages SET folder_role=?, updated_at=?{snooze_sql} WHERE id=?",
+                (dest_role, now, m["id"]),
+            )
+        else:
+            self.db.execute(
+                f"UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=?{snooze_sql} WHERE id=?",
+                (dest, dest_role, now, m["id"]),
+            )
+        if clear_snooze:
+            cancel_job(self.db, f"snooze:{int(m['id'])}")
 
     def _apply_action_rows(self, rows: list[Any], action: str, target_name: str = "") -> tuple[int, int]:
         accounts = {int(r["id"]): r for r in self.db.query("SELECT * FROM accounts")}
@@ -1048,7 +1874,119 @@ class MailService:
 
     def _delete_local_message(self, m: Any) -> None:
         _remove_raw(self.data_dir, m["raw_path"] or "")
+        cancel_job(self.db, f"snooze:{int(m['id'])}")
         self.db.execute("DELETE FROM messages WHERE id=?", (m["id"],))
+
+    # ---------- 稍后提醒 ----------
+    def _normalize_selected_ids(self, ids: Any) -> list[int]:
+        if not isinstance(ids, list) or not ids:
+            raise ApiError("请选择邮件")
+        clean: list[int] = []
+        seen: set[int] = set()
+        for v in ids:
+            try:
+                nid = int(v)
+            except (TypeError, ValueError):
+                continue
+            if nid in seen:
+                continue
+            seen.add(nid)
+            clean.append(nid)
+            if len(clean) > 5000:
+                raise ApiError("一次最多操作 5000 封邮件")
+        if not clean:
+            raise ApiError("请选择邮件")
+        return clean
+
+    def _rows_for_ids(self, clean_ids: list[int]) -> list[Any]:
+        rows: list[Any] = []
+        for i in range(0, len(clean_ids), 200):
+            chunk = clean_ids[i:i + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(self.db.query(f"SELECT * FROM messages WHERE id IN ({placeholders})", chunk))
+        if not rows:
+            raise ApiError("邮件不存在", 404)
+        return rows
+
+    def _parse_snooze_until(self, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ApiError("无效的稍后提醒时间")
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ApiError("无效的稍后提醒时间")
+            until = int(value)
+        elif isinstance(value, int):
+            until = value
+        elif isinstance(value, str) and re.fullmatch(r"-?\d{1,15}", value.strip()):
+            until = int(value.strip())
+        else:
+            raise ApiError("无效的稍后提醒时间")
+        now = self._now()
+        if until <= now:
+            raise ApiError("稍后提醒时间必须晚于当前时间")
+        if until > now + 10 * 366 * 86400:
+            raise ApiError("稍后提醒时间过于遥远")
+        return until
+
+    def snooze_messages(self, ids: Any, until: Any) -> dict[str, Any]:
+        until_ts = self._parse_snooze_until(until)
+        rows = self._rows_for_ids(self._normalize_selected_ids(ids))
+        now = self._now()
+        row_ids = sorted({int(r["id"]) for r in rows})
+        with self.db.tx() as conn:
+            for mid in row_ids:
+                conn.execute(
+                    "UPDATE messages SET snoozed_until=?, updated_at=? WHERE id=?", (until_ts, now, mid)
+                )
+                enqueue_job(
+                    self.db, "snooze", {"message_id": mid, "until": until_ts},
+                    run_at=until_ts, dedupe_key=f"snooze:{mid}", now=now, conn=conn,
+                )
+        self.events.publish("change", {"scope": "messages", "action": "snooze", "ids": row_ids, "until": until_ts})
+        self.worker.wake()
+        return {"ok": True, "updated": len(row_ids), "until": until_ts}
+
+    def unsnooze_messages(self, ids: Any) -> dict[str, Any]:
+        rows = self._rows_for_ids(self._normalize_selected_ids(ids))
+        now = self._now()
+        row_ids = sorted({int(r["id"]) for r in rows})
+        with self.db.tx() as conn:
+            for mid in row_ids:
+                conn.execute(
+                    "UPDATE messages SET snoozed_until=NULL, updated_at=? WHERE id=?", (now, mid)
+                )
+            cancel_jobs(self.db, [f"snooze:{mid}" for mid in row_ids])
+        self.events.publish("change", {"scope": "messages", "action": "unsnooze", "ids": row_ids})
+        return {"ok": True, "updated": len(row_ids)}
+
+    def _handle_snooze_due(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            mid = int(payload.get("message_id"))
+            until = int(payload.get("until"))
+        except (TypeError, ValueError):
+            return {"skipped": True}
+        now = self._now()
+        if until > now:
+            raise RuntimeError("尚未到稍后提醒时间")
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT id, snoozed_until, folder_role, notify_suppressed FROM messages WHERE id=?", (mid,)
+            ).fetchone()
+            if row is None or row["snoozed_until"] is None or int(row["snoozed_until"]) != until:
+                return {"skipped": True}
+            cur = conn.execute(
+                "UPDATE messages SET snoozed_until=NULL, updated_at=? WHERE id=? AND snoozed_until=?",
+                (now, mid, until),
+            )
+            if cur.rowcount != 1:
+                return {"skipped": True}
+        notify = not bool(row["notify_suppressed"])
+        self.events.publish(
+            "change", {"scope": "messages", "action": "snooze_due", "ids": [mid], "notify": notify}
+        )
+        if notify:
+            self.events.publish("notify", {"scope": "snooze", "message_id": mid, "ids": [mid]})
+        return {"ok": True}
 
     def get_attachment(self, message_id: int, idx: int) -> tuple[str, str, bytes]:
         row = self.db.query_one("SELECT raw_path FROM messages WHERE id=?", (int(message_id),))
@@ -1107,14 +2045,18 @@ class MailService:
         stem = self._safe_download_stem(row["subject"] or "", f"message-{int(row['id'])}")
         return f"{stem}.eml", raw
 
-    def print_document(self, message_id: int, images: bool, theme: str, nonce: str) -> str:
+    def print_document(self, message_id: int, images: bool | None, theme: str, nonce: str) -> tuple[str, bool]:
         if theme not in ("light", "dark"):
             raise ApiError("无效的主题")
         row = self._message_row(message_id)
-        if images and row["body_html_images"]:
+        allow, _state = self._image_loading(row, images)
+        if allow and row["body_html_images"]:
             fragment = force_img_no_referrer(row["body_html_images"])
         else:
-            fragment = force_img_no_referrer(row["body_html"] or text_to_html(row["body_text"]))
+            fragment = force_img_no_referrer(
+                harden_blocked_fragment(row["body_html"] or text_to_html(row["body_text"]))
+            )
+        allow = bool(allow)
 
         def addrs(raw_json: str) -> str:
             try:
@@ -1138,14 +2080,14 @@ class MailService:
         if cc:
             meta.append(f"抄送：{html_lib.escape(cc)}")
         meta.append(f"时间：{html_lib.escape(when)}")
-        img_src = "data: https: http:" if images else "data:"
+        img_src = "data: https: http:" if allow else "data:"
         csp = (
             f"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; "
             f"script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         )
         theme_attr = ' data-xmail-theme="dark"' if theme == "dark" else ""
         title = html_lib.escape(subject)
-        return (
+        doc = (
             f'<!doctype html><html lang="zh-CN"{theme_attr}><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
@@ -1179,6 +2121,7 @@ class MailService:
             "window.addEventListener('load',function(){setTimeout(function(){window.print();},250);});"
             "</script></body></html>"
         )
+        return doc, allow
 
     # ---------- 过滤规则 ----------
     def list_rules(self) -> dict[str, Any]:
@@ -1216,6 +2159,52 @@ class MailService:
             raise ApiError(str(exc), 404) from None
         if res.get("updated"):
             self.events.publish("change", {"scope": "messages", "action": "rule"})
+        return res
+
+    def preview_rule(self, data: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self.rules.preview_rule(data)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+
+    def reorder_rules(self, ids: Any) -> dict[str, Any]:
+        try:
+            rules = self.rules.reorder_rules(ids)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+        self.events.publish("change", {"scope": "rules"})
+        return {"rules": rules}
+
+    # ---------- 屏蔽发件人与静音 ----------
+    def list_blocks(self) -> dict[str, Any]:
+        return {"blocks": self.rules.list_blocks()}
+
+    def create_block(self, data: dict[str, Any]) -> dict[str, Any]:
+        try:
+            block = self.rules.add_block(data)
+        except ValueError as exc:
+            status = 409 if "已被屏蔽" in str(exc) else 400
+            raise ApiError(str(exc), status) from None
+        self.events.publish("change", {"scope": "blocks"})
+        return block
+
+    def delete_block(self, block_id: int) -> None:
+        try:
+            self.rules.delete_block(block_id)
+        except RuleNotFound as exc:
+            raise ApiError(str(exc), 404) from None
+        self.events.publish("change", {"scope": "blocks"})
+
+    def set_thread_mute(self, thread_key: str, muted: Any, account_id: Any = None) -> dict[str, Any]:
+        try:
+            aid = None if account_id in (None, "", 0, "0") else int(account_id)
+        except (TypeError, ValueError):
+            raise ApiError("账户参数无效") from None
+        try:
+            res = self.rules.set_thread_mute(thread_key, bool(muted), aid)
+        except ValueError as exc:
+            raise ApiError(str(exc)) from None
+        self.events.publish("change", {"scope": "messages", "action": "mute"})
         return res
 
     # ---------- 附件上传 ----------

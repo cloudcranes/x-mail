@@ -6,7 +6,11 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+# 当前程序能理解的最高结构版本。旧版本的 user_version 仅作提示，升级判断以 schema_migrations 为准。
+SCHEMA_VERSION = 7
+SNAPSHOT_KEEP = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -136,6 +140,109 @@ CREATE TABLE IF NOT EXISTS uploads (
 """
 
 
+def _add_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def _migration_v4(conn: sqlite3.Connection) -> None:
+    """基础设置与邮件头元数据。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS settings ("
+        "key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_meta ("
+        "message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, "
+        "reply_to_json TEXT NOT NULL DEFAULT '[]', "
+        "unsubscribe_json TEXT NOT NULL DEFAULT '{}', "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+    )
+
+
+def _migration_v5(conn: sqlite3.Connection) -> None:
+    """标签、智能视图、规则 v2、屏蔽发件人与静音。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS labels ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, name_folded TEXT NOT NULL UNIQUE, "
+        "color TEXT NOT NULL DEFAULT '#5d7a6c', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_labels ("
+        "message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, "
+        "label_id INTEGER NOT NULL REFERENCES labels(id) ON DELETE CASCADE, "
+        "created_at INTEGER NOT NULL, PRIMARY KEY (message_id, label_id))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_message_labels_label ON message_labels(label_id, message_id)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS views ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'filter', "
+        "filters_json TEXT NOT NULL DEFAULT '{}', sort TEXT NOT NULL DEFAULT 'date', "
+        "group_by TEXT NOT NULL DEFAULT 'thread', position INTEGER NOT NULL DEFAULT 0, "
+        "scope TEXT NOT NULL DEFAULT 'inbox', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+    )
+    _add_column(conn, "rules", "conditions_json", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "rules", "actions_json", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "rules", "stop_processing", "INTEGER NOT NULL DEFAULT 1")
+    _add_column(conn, "rules", "priority", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS sender_blocks ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL DEFAULT 0, "
+        "kind TEXT NOT NULL, value TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "UNIQUE(account_id, kind, value))"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS thread_mutes ("
+        "account_id INTEGER NOT NULL, thread_key TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "PRIMARY KEY (account_id, thread_key))"
+    )
+    _add_column(conn, "messages", "notify_suppressed", "INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_notify ON messages(folder_role, notify_suppressed, date_ts DESC)"
+    )
+
+
+def _migration_v6(conn: sqlite3.Connection) -> None:
+    """后台任务与稍后提醒。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS jobs ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', "
+        "dedupe_key TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'pending', run_at INTEGER NOT NULL, "
+        "attempts INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, last_error TEXT NOT NULL DEFAULT '', "
+        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_state_run ON jobs(state, run_at)")
+    _add_column(conn, "messages", "snoozed_until", "INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_snoozed_until "
+        "ON messages(snoozed_until) WHERE snoozed_until IS NOT NULL"
+    )
+
+
+def _migration_v7(conn: sqlite3.Connection) -> None:
+    """退订请求审计（不记录完整目标地址，避免泄露令牌）。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS unsubscribe_log ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, host TEXT NOT NULL, "
+        "method TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 0, success INTEGER NOT NULL DEFAULT 0, "
+        "error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_unsubscribe_log_message ON unsubscribe_log(message_id, created_at)")
+
+
+MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
+    (4, "foundation_settings_meta", _migration_v4),
+    (5, "governance_labels_rules", _migration_v5),
+    (6, "jobs_and_snooze", _migration_v6),
+    (7, "unsubscribe_audit", _migration_v7),
+]
+
+
+def _sql_casefold(value: Any) -> str:
+    return "" if value is None else str(value).casefold()
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -143,6 +250,7 @@ class Database:
         self._local = threading.local()
         self._init_lock = threading.Lock()
         self._initialized = False
+        self._fts_repair: Callable[[sqlite3.Connection], None] | None = None
         self.init()
 
     def init(self) -> None:
@@ -151,10 +259,82 @@ class Database:
                 return
             conn = self.conn()
             conn.executescript(SCHEMA)
-            self._migrate(conn)
+            self._migrate_framework(conn)
             self._initialized = True
 
-    def _migrate(self, conn: sqlite3.Connection) -> None:
+    def _migrate_framework(self, conn: sqlite3.Connection) -> None:
+        """以 schema_migrations 为唯一升级依据，并在结构迁移前生成数据库快照。"""
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)"
+        )
+        rows = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
+        applied = {int(r["version"]) for r in rows}
+        newest = max(applied) if applied else 0
+        if newest > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库结构版本 {newest} 高于当前程序支持的 {SCHEMA_VERSION}，请升级程序后再启动"
+            )
+        # 首次接入迁移框架：先做旧版幂等基线，再登记 1-3。
+        if newest < 3:
+            self._migrate_v3_baseline(conn)
+            now = int(time.time())
+            with self.tx():
+                conn.executemany(
+                    "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
+                    [
+                        (1, "baseline_schema", now),
+                        (2, "thread_columns", now),
+                        (3, "folders_and_roles", now),
+                    ],
+                )
+            applied = {1, 2, 3}
+        pending = [(v, name, fn) for v, name, fn in MIGRATIONS if v not in applied]
+        if not pending:
+            # 用户版本仅作提示；不覆盖已登记的更高版本。
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            return
+        self._snapshot_before_migrations(min(v for v, _, _ in pending))
+        for version, name, fn in pending:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 重新检查，避免多进程同时迁移时重复执行。
+                exists = conn.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version=?", (version,)
+                ).fetchone()
+                if exists is None:
+                    fn(conn)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES(?,?,?)",
+                        (version, name, int(time.time())),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def _snapshot_before_migrations(self, target_version: int) -> None:
+        if not self.path.is_file() or self.path.stat().st_size == 0:
+            return
+        backup_dir = self.path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        dest_path = backup_dir / f"pre-migration-v{target_version}-{stamp}.db"
+        dest = sqlite3.connect(str(dest_path))
+        try:
+            self.conn().backup(dest)
+        finally:
+            dest.close()
+        snapshots = sorted(backup_dir.glob("pre-migration-v*.db"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+        for old in snapshots[:-SNAPSHOT_KEEP]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    def _migrate_v3_baseline(self, conn: sqlite3.Connection) -> None:
         """兼容旧库的轻量迁移：补列、回填 thread_key / folder_role、创建依赖新列的索引。幂等。"""
         from .parser import thread_key_for
 
@@ -235,8 +415,6 @@ class Database:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_acct_role ON messages(account_id, folder_role, date_ts DESC)"
         )
-        conn.execute("PRAGMA user_version=3")
-
     def conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
@@ -245,14 +423,50 @@ class Database:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=20000")
+            conn.create_function("xm_casefold", 1, _sql_casefold)
             self._local.conn = conn
         return conn
 
+    def set_fts_repair(self, repair: Callable[[sqlite3.Connection], None] | None) -> None:
+        self._fts_repair = repair
+
+    def _repair_broken_fts(self, conn: sqlite3.Connection, exc: BaseException) -> bool:
+        """FTS 索引损坏/缺失时移除触发器与坏索引，保证普通读写不受影响。"""
+        msg = str(exc).lower()
+        if "fts" not in msg or self._fts_repair is None:
+            return False
+        for name in ("messages_fts_ai", "messages_fts_ad", "messages_fts_au"):
+            try:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            except sqlite3.Error:
+                pass
+        try:
+            conn.execute("DROP TABLE IF EXISTS messages_fts")
+        except sqlite3.Error:
+            pass
+        try:
+            self._fts_repair(conn)
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> sqlite3.Cursor:
-        return self.conn().execute(sql, params)
+        conn = self.conn()
+        try:
+            return conn.execute(sql, params)
+        except sqlite3.DatabaseError as exc:
+            if not self._repair_broken_fts(conn, exc):
+                raise
+            return conn.execute(sql, params)
 
     def executemany(self, sql: str, seq: list[tuple[Any, ...]]) -> sqlite3.Cursor:
-        return self.conn().executemany(sql, seq)
+        conn = self.conn()
+        try:
+            return conn.executemany(sql, seq)
+        except sqlite3.DatabaseError as exc:
+            if not self._repair_broken_fts(conn, exc):
+                raise
+            return conn.executemany(sql, seq)
 
     def query(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> list[sqlite3.Row]:
         return self.conn().execute(sql, params).fetchall()

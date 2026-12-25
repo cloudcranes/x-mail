@@ -93,6 +93,19 @@
       if (S.modalType === 'settings') { e.preventDefault(); XM.closeSettings(); return; }
       if (S.modalType === 'help') { e.preventDefault(); XM.closeHelp(); return; }
       if (S.modalType === 'preview') { e.preventDefault(); XM.closeAttachmentPreview(); return; }
+      if (['snooze', 'labels', 'view', 'block'].includes(S.modalType)) {
+        e.preventDefault();
+        if (XM.closeModal) XM.closeModal();
+        if (S.settingsOpen && S.settingsTab === 'organize' && XM.renderSettings) XM.renderSettings();
+        return;
+      }
+      if (S.filterPanelOpen && XM.closeFilterPanel) {
+        e.preventDefault();
+        XM.closeFilterPanel();
+        const filterBtn = document.getElementById('search-filter-btn');
+        if (filterBtn) { try { filterBtn.focus(); } catch (err) { /* ignore */ } }
+        return;
+      }
       if (S.sidebarOpen) { e.preventDefault(); XM.closeSidebar(); return; }
       if (document.body.classList.contains('reading')) { e.preventDefault(); XM.closeReader(); return; }
       return;

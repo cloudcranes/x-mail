@@ -103,8 +103,10 @@ class XMailApp:
 
     def start_sync(self) -> None:
         self.service.sync.start()
+        self.service.worker.start()
 
     def stop(self) -> None:
+        self.service.worker.stop()
         self.service.sync.stop()
         self.service.events.close()
 
@@ -499,6 +501,72 @@ class Handler(BaseHTTPRequestHandler):
             self._read_json()
             self._send_json(200, svc.apply_rule(int(m.group(1))))
             return
+        if path == "/api/rules/preview" and method == "POST":
+            self._send_json(200, svc.preview_rule(self._read_json()))
+            return
+        if path == "/api/rules/reorder" and method == "POST":
+            body = self._read_json()
+            self._send_json(200, svc.reorder_rules(body.get("ids")))
+            return
+
+        # ---- 屏蔽发件人与会话静音 ----
+        if path == "/api/blocks":
+            if method == "GET":
+                self._send_json(200, svc.list_blocks())
+                return
+            if method == "POST":
+                self._send_json(201, svc.create_block(self._read_json()))
+                return
+        m = re.fullmatch(r"/api/blocks/(\d+)", path)
+        if m and method == "DELETE":
+            svc.delete_block(int(m.group(1)))
+            self._send_json(200, {"ok": True})
+            return
+        m = re.fullmatch(r"/api/threads/([0-9a-f]{24})/mute", path)
+        if m and method == "POST":
+            body = self._read_json()
+            self._send_json(200, svc.set_thread_mute(m.group(1), bool(body.get("muted", True)), body.get("account_id")))
+            return
+
+        # ---- 标签与智能视图 ----
+        if path == "/api/labels":
+            if method == "GET":
+                self._send_json(200, svc.list_labels())
+                return
+            if method == "POST":
+                self._send_json(201, svc.create_label(self._read_json()))
+                return
+        m = re.fullmatch(r"/api/labels/(\d+)", path)
+        if m:
+            label_id = int(m.group(1))
+            if method in ("PATCH", "PUT"):
+                self._send_json(200, svc.update_label(label_id, self._read_json()))
+                return
+            if method == "DELETE":
+                svc.delete_label(label_id)
+                self._send_json(200, {"ok": True})
+                return
+        if path == "/api/views":
+            if method == "GET":
+                self._send_json(200, svc.list_views())
+                return
+            if method == "POST":
+                self._send_json(201, svc.create_view(self._read_json()))
+                return
+        if path == "/api/views/reorder" and method == "POST":
+            body = self._read_json()
+            self._send_json(200, svc.reorder_views(body.get("ids")))
+            return
+        m = re.fullmatch(r"/api/views/(\d+)", path)
+        if m:
+            view_id = int(m.group(1))
+            if method in ("PATCH", "PUT"):
+                self._send_json(200, svc.update_view(view_id, self._read_json()))
+                return
+            if method == "DELETE":
+                svc.delete_view(view_id)
+                self._send_json(200, {"ok": True})
+                return
 
         # ---- 登出 ----
         if method == "POST" and path == "/api/auth/logout":
@@ -517,6 +585,13 @@ class Handler(BaseHTTPRequestHandler):
         # ---- 概览 ----
         if method == "GET" and path == "/api/overview":
             self._send_json(200, svc.overview())
+            return
+        if method == "GET" and path == "/api/capabilities":
+            self._send_json(200, svc.capabilities())
+            return
+        if method == "POST" and path == "/api/search/rebuild":
+            self._read_json()
+            self._send_json(200, svc.rebuild_search_index())
             return
 
         # ---- 服务商与账户 ----
@@ -567,15 +642,34 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/messages/action":
             body = self._read_json()
             self._send_json(200, svc.bulk_action(
-                body.get("ids"), str(body.get("action") or ""), scope=body.get("scope"), folder=body.get("folder"),
+                body.get("ids"), str(body.get("action") or ""), scope=body.get("scope"),
+                folder=body.get("folder"), label_id=body.get("label_id"),
             ))
+            return
+        if method == "POST" and path == "/api/messages/snooze":
+            body = self._read_json()
+            self._send_json(200, svc.snooze_messages(body.get("ids"), body.get("until")))
+            return
+        if method == "POST" and path == "/api/messages/unsnooze":
+            body = self._read_json()
+            self._send_json(200, svc.unsnooze_messages(body.get("ids")))
             return
         m = re.fullmatch(r"/api/messages/(\d+)", path)
         if m and method == "GET":
-            images = (qs.get("images") or ["1"])[0].lower() not in ("0", "false", "no")
+            raw_images = (qs.get("images") or [None])[0]
+            images = None if raw_images is None else raw_images.lower() not in ("0", "false", "no")
             theme = (qs.get("theme") or ["light"])[0]
             compact = (qs.get("compact") or ["0"])[0].lower() in ("1", "true", "yes")
             self._send_json(200, svc.get_message(int(m.group(1)), images=images, theme=theme, compact=compact))
+            return
+        m = re.fullmatch(r"/api/messages/(\d+)/allow-images", path)
+        if m and method == "POST":
+            body = self._read_json()
+            self._send_json(200, svc.set_sender_images_allowed(int(m.group(1)), body.get("allow", True)))
+            return
+        m = re.fullmatch(r"/api/messages/(\d+)/unsubscribe", path)
+        if m and method == "POST":
+            self._send_json(200, svc.unsubscribe_message(int(m.group(1)), self._read_json()))
             return
         m = re.fullmatch(r"/api/messages/(\d+)/attachments/(\d+)", path)
         if m and method == "GET":
@@ -606,11 +700,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(r"/api/messages/(\d+)/print", path)
         if m and method == "GET":
-            images = (qs.get("images") or ["1"])[0].lower() not in ("0", "false", "no")
+            raw_images = (qs.get("images") or [None])[0]
+            images = None if raw_images is None else raw_images.lower() not in ("0", "false", "no")
             theme = (qs.get("theme") or ["light"])[0]
             nonce = secrets.token_urlsafe(16)
-            doc = svc.print_document(int(m.group(1)), images, theme, nonce)
-            img_src = "data: https: http:" if images else "data:"
+            doc, allow = svc.print_document(int(m.group(1)), images, theme, nonce)
+            img_src = "data: https: http:" if allow else "data:"
             csp = (
                 f"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; "
                 f"script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -639,6 +734,15 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/send":
             self._send_json(200, svc.send_message(self._read_json(limit=2_000_000)))
             return
+
+        # ---- 偏好设置 ----
+        if path == "/api/settings/preferences":
+            if method == "GET":
+                self._send_json(200, svc.preferences_public())
+                return
+            if method == "PUT":
+                self._send_json(200, svc.update_preferences(self._read_json()))
+                return
 
         # ---- OAuth 配置与发起 ----
         if path == "/api/settings/oauth":

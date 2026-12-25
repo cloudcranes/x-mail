@@ -498,6 +498,7 @@ def test_normalize_subject_and_thread_key():
 def test_db_migrates_old_messages_table(tmp_path):
     import sqlite3
 
+    import xmail.db as dbmod
     from xmail.db import Database
 
     path = tmp_path / "old.db"
@@ -547,10 +548,89 @@ def test_db_migrates_old_messages_table(tmp_path):
         "idx_messages_folder_thread", "idx_messages_acct_folder_thread", "idx_messages_folder_seen",
         "idx_messages_role_date", "idx_messages_role_seen", "idx_messages_role_cat", "idx_messages_acct_role",
     } <= idx
-    assert db.scalar("PRAGMA user_version") == 3
+    assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
+    versions = [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
     db.close()
     db2 = Database(path)
     assert db2.query_one("SELECT thread_key FROM messages WHERE folder='INBOX'")["thread_key"] == row["thread_key"]
     assert db2.scalar("SELECT COUNT(*) FROM account_folders") == 3
-    assert db2.scalar("PRAGMA user_version") == 3
+    assert db2.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
     db2.close()
+
+
+def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypatch):
+    import sqlite3
+
+    import xmail.db as dbmod
+    from xmail.db import Database
+
+    path = tmp_path / "app.db"
+    db = Database(path)
+    assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
+        1, 2, 3, 4, 5, 6, 7
+    ]
+    for table in ("settings", "message_meta", "labels", "message_labels", "views", "sender_blocks",
+                  "thread_mutes", "jobs", "unsubscribe_log"):
+        assert db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", (table,)) == 1
+    db.close()
+
+    # 旧镜像把 user_version 写回 3：schema_migrations 仍是唯一依据，不重复迁移
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA user_version=3")
+    conn.commit()
+    conn.close()
+    db = Database(path)
+    assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
+    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 7
+    db.close()
+
+    # 较新版本数据库拒绝启动
+    conn = sqlite3.connect(str(path))
+    conn.execute("INSERT INTO schema_migrations(version, name, applied_at) VALUES(99,'future',1)")
+    conn.commit()
+    conn.close()
+    try:
+        Database(path)
+        assert False, "expected future schema rejection"
+    except RuntimeError as exc:
+        assert "99" in str(exc)
+
+    # 迁移中途失败回滚，已成功的保留；修复后重启可继续
+    conn = sqlite3.connect(str(path))
+    conn.execute("DELETE FROM schema_migrations WHERE version>=5")
+    conn.execute("DROP TABLE labels")
+    conn.execute("DROP TABLE jobs")
+    conn.commit()
+    conn.close()
+    original = list(dbmod.MIGRATIONS)
+
+    def broken_v5(conn_):
+        conn_.execute("CREATE TABLE labels (id INTEGER PRIMARY KEY)")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dbmod, "MIGRATIONS", [
+        (v, name, broken_v5 if v == 5 else fn) for v, name, fn in original
+    ])
+    try:
+        Database(path)
+        assert False, "expected interrupted migration"
+    except RuntimeError as exc:
+        assert "boom" in str(exc)
+    check = sqlite3.connect(str(path))
+    check.row_factory = sqlite3.Row
+    applied = [r["version"] for r in check.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert applied == [1, 2, 3, 4]
+    assert check.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='labels'").fetchone()[0] == 0
+    check.close()
+    monkeypatch.setattr(dbmod, "MIGRATIONS", original)
+    db = Database(path)
+    assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
+        1, 2, 3, 4, 5, 6, 7
+    ]
+    assert db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='labels'") == 1
+    db.close()
+
+    backups = sorted((path.parent / "backups").glob("pre-migration-v*.db"))
+    assert 1 <= len(backups) <= dbmod.SNAPSHOT_KEEP
+    assert dbmod.SNAPSHOT_KEEP == 3
