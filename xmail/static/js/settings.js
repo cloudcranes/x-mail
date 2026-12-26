@@ -1247,112 +1247,240 @@
       return '<div class="settings-pane"><h4>邮件翻译</h4><p class="lead">正在加载翻译配置…</p>' +
         '<div class="reader-loading" style="padding:6px 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:70%"></div></div></div>';
     }
-    const fromEnv = !!data.from_env;
-    const dis = fromEnv ? ' disabled' : '';
-    const status = fromEnv
-      ? '<span class="pill-status ok">由环境变量提供</span>'
-      : (data.configured ? '<span class="pill-status ok">已配置</span>' : '<span class="pill-status">未配置</span>');
+    const activeProvider = data.provider === 'custom' ? 'custom' : 'baidu';
+    const providerFromEnv = !!data.provider_from_env;
+    const providers = Array.isArray(data.providers) ? data.providers.filter((p) => p && p.id) : [];
+    if (!providers.length) {
+      providers.push(
+        { id: 'baidu', label: '百度翻译', configured: false, has_key: false, from_env: false },
+        { id: 'custom', label: '自选平台（OpenAI 兼容）', configured: false, has_key: false, from_env: false }
+      );
+    }
+    const providerById = {};
+    providers.forEach((p) => { providerById[p.id] = p; });
+    const activeInfo = providerById[activeProvider] || {
+      id: activeProvider,
+      label: activeProvider === 'custom' ? '自选平台（OpenAI 兼容）' : '百度翻译',
+      configured: false, has_key: false, from_env: false,
+    };
+    const activeLabel = activeInfo.label || data.provider_label || (activeProvider === 'custom' ? '自选平台（OpenAI 兼容）' : '百度翻译');
+    const statusOf = (info) => {
+      const item = info || {};
+      return item.from_env
+        ? '<span class="pill-status ok">由环境变量提供</span>'
+        : (item.configured ? '<span class="pill-status ok">已配置</span>' : '<span class="pill-status">未配置</span>');
+    };
+    const clearFoot = (info, inputId) => {
+      if (!info || info.from_env) return '';
+      return '<div class="settings-actions-row" style="justify-content:flex-start;margin-top:10px">' +
+        (info.has_key ? '<label class="check-line"><input type="checkbox" id="' + esc(inputId) + '"> 清除已保存的密钥</label>' : '') +
+        '</div>';
+    };
+    let providerOpts = '';
+    providers.forEach((p) => {
+      providerOpts += '<option value="' + esc(p.id) + '"' + (p.id === activeProvider ? ' selected' : '') + '>' + esc(p.label || p.id) + '</option>';
+    });
+    const providerSelectHtml = '<div class="settings-oauth-section">' +
+      '<h5>' + I('languages', 'ic-sm') + ' 翻译平台</h5>' +
+      '<p class="help">选择用于翻译邮件主题与正文的平台，保存后生效。译文缓存按平台与目标语言分别保存。</p>' +
+      '<label class="field-stack" style="max-width:320px"><span>平台</span><select class="input" id="translation-provider"' + (providerFromEnv ? ' disabled' : '') + '>' + providerOpts + '</select></label>' +
+      (providerFromEnv ? '<p class="help" style="margin:8px 0 0">翻译平台由环境变量 XMAIL_TRANSLATE_PROVIDER 指定，不能在此切换。</p>' : '') +
+      '</div>';
+
+    const b = providerById.baidu || {
+      id: 'baidu', label: '百度翻译', configured: false, has_key: false, from_env: false, app_id: data.app_id || '',
+    };
+    const bFromEnv = !!b.from_env;
+    const bDis = bFromEnv ? ' disabled' : '';
+    const baiduSection = '<div class="settings-oauth-section translation-provider-fields" data-provider="baidu"' + (activeProvider === 'baidu' ? '' : ' hidden') + '>' +
+      '<h5>' + I('languages', 'ic-sm') + ' 百度翻译 ' + statusOf(b) + '</h5>' +
+      '<p class="help">在百度翻译开放平台创建「通用文本翻译」应用后，填写 APPID 与密钥。密钥加密保存，保存后不再回显。</p>' +
+      '<div class="form-grid-2">' +
+      '<label class="field-stack"><span>APPID</span><input class="input" id="translation-app-id" type="text" placeholder="例如 2026122600..." value="' + esc(b.app_id || '') + '" autocomplete="off" spellcheck="false"' + bDis + '></label>' +
+      '<label class="field-stack"><span>密钥</span><input class="input" id="translation-key" type="' + PW_TYPE + '" placeholder="' + (b.has_key ? '已保存 · 留空则保持不变' : '填写百度翻译密钥') + '" value="" autocomplete="new-' + PW_TYPE + '"' + bDis + '></label>' +
+      '</div>' +
+      (bFromEnv
+        ? '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（XMAIL_BAIDU_APP_ID / XMAIL_BAIDU_KEY），界面中的凭据修改不会生效。</p>'
+        : clearFoot(b, 'translation-clear-key')) +
+      '</div>';
+
+    const c = providerById.custom || {
+      id: 'custom', label: '自选平台（OpenAI 兼容）', configured: false, has_key: false, from_env: false,
+      base_url: data.base_url || '', model: data.model || '',
+    };
+    const cFromEnv = !!c.from_env;
+    const cDis = cFromEnv ? ' disabled' : '';
+    const customSection = '<div class="settings-oauth-section translation-provider-fields" data-provider="custom"' + (activeProvider === 'custom' ? '' : ' hidden') + '>' +
+      '<h5>' + I('languages', 'ic-sm') + ' 自选平台（OpenAI 兼容） ' + statusOf(c) + '</h5>' +
+      '<p class="help">填写任意 OpenAI 兼容的聊天补全接口，例如 DeepSeek、通义千问兼容模式、硅基流动或自建网关。接口地址需为 HTTPS 443，密钥可留空用于无鉴权网关。密钥加密保存，保存后不再回显。</p>' +
+      '<label class="field-stack"><span>接口地址</span><input class="input" id="translation-base-url" type="text" placeholder="https://api.deepseek.com/v1" value="' + esc(c.base_url || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
+      '<div class="form-grid-2">' +
+      '<label class="field-stack"><span>模型</span><input class="input" id="translation-model" type="text" placeholder="例如 deepseek-chat" value="' + esc(c.model || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
+      '<label class="field-stack"><span>API Key</span><input class="input" id="translation-custom-key" type="' + PW_TYPE + '" placeholder="' + (c.has_key ? '已保存 · 留空则保持不变' : '可选 · 填写 API Key') + '" value="" autocomplete="new-' + PW_TYPE + '"' + cDis + '></label>' +
+      '</div>' +
+      (cFromEnv
+        ? '<p class="help" style="margin:10px 0 0">当前配置来自服务器环境变量（XMAIL_TRANSLATE_API_URL / XMAIL_TRANSLATE_MODEL / XMAIL_TRANSLATE_API_KEY），界面中的修改不会生效。</p>'
+        : clearFoot(c, 'translation-clear-key-custom')) +
+      '</div>';
+
     let langOpts = '';
     (data.languages || []).forEach((l) => {
       const code = l && l.code ? String(l.code) : '';
       if (!code) return;
       langOpts += '<option value="' + esc(code) + '"' + (code === data.target_lang ? ' selected' : '') + '>' + esc((l && l.label) || code) + '</option>';
     });
-    let credFoot;
-    if (fromEnv) {
-      credFoot = '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（XMAIL_BAIDU_APP_ID / XMAIL_BAIDU_KEY），界面中的凭据修改不会生效；目标语言仍可在此调整。</p>';
-    } else {
-      credFoot = '<div class="settings-actions-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">' +
-        (data.has_key ? '<label class="check-line"><input type="checkbox" id="translation-clear-key"> 清除已保存的密钥</label>' : '<span></span>') +
-        '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
-        '</div>';
-    }
     const usage = data.usage || {};
     const fmtUsage = (value) => {
       const n = Number(value) || 0;
       try { return n.toLocaleString('zh-CN'); } catch (e) { return String(n); }
     };
-    const usageQuota = Math.max(1, Number(usage.month_quota) || 50000);
+    const usageQuotaRaw = Number(usage.month_quota);
+    const usageHasQuota = isFinite(usageQuotaRaw) && usageQuotaRaw > 0;
+    const usageQuota = usageHasQuota ? usageQuotaRaw : 0;
     const usageMonthChars = Math.max(0, Number(usage.month_chars) || 0);
-    const usagePct = usageMonthChars / usageQuota * 100;
-    const usageBarPct = Math.max(0, Math.min(100, usagePct));
-    const usagePctLabel = (Math.round(usagePct * 10) / 10).toLocaleString('zh-CN') + '%';
-    const usageFillClass = usageMonthChars >= usageQuota ? ' over' : (usagePct >= 80 ? ' warn' : '');
-    const usageRemainText = usageMonthChars > usageQuota
-      ? '已超出 ' + fmtUsage(usageMonthChars - usageQuota) + ' 字符'
-      : '剩余 ' + fmtUsage(usageQuota - usageMonthChars) + ' 字符';
     const usageNote = Number(usage.last_used_at) > 0
       ? '最近调用 ' + esc(fmtFull(Number(usage.last_used_at))) + '。'
       : '尚无调用记录。';
+    let usageProgressHtml;
+    if (usageHasQuota) {
+      const usagePct = usageMonthChars / usageQuota * 100;
+      const usageBarPct = Math.max(0, Math.min(100, usagePct));
+      const usagePctLabel = (Math.round(usagePct * 10) / 10).toLocaleString('zh-CN') + '%';
+      const usageFillClass = usageMonthChars >= usageQuota ? ' over' : (usagePct >= 80 ? ' warn' : '');
+      const usageRemainText = usageMonthChars > usageQuota
+        ? '已超出 ' + fmtUsage(usageMonthChars - usageQuota) + ' 字符'
+        : '剩余 ' + fmtUsage(usageQuota - usageMonthChars) + ' 字符';
+      const quotaEnvName = activeProvider === 'custom' ? 'XMAIL_TRANSLATE_MONTHLY_QUOTA' : 'XMAIL_BAIDU_MONTHLY_QUOTA';
+      usageProgressHtml = '<div class="translation-usage-progress">' +
+        '<div class="translation-usage-progress-head"><span>本月额度进度</span><strong>' + fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符 · ' + esc(usagePctLabel) + '</strong></div>' +
+        '<div class="translation-usage-track" role="progressbar" aria-label="本月翻译字符用量" aria-valuemin="0" aria-valuemax="' + usageQuota + '" aria-valuenow="' + Math.min(usageMonthChars, usageQuota) + '" aria-valuetext="' + esc(fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符') + '">' +
+          '<div class="translation-usage-fill' + usageFillClass + '" style="width:' + usageBarPct.toFixed(1) + '%"></div>' +
+        '</div>' +
+        '<div class="translation-usage-progress-foot"><span>' + esc(usageRemainText) + '</span><span>额度基准 ' + fmtUsage(usageQuota) + ' 字符/月，可用 ' + quotaEnvName + ' 调整</span></div>' +
+      '</div>';
+    } else {
+      usageProgressHtml = '<div class="translation-usage-progress">' +
+        '<div class="translation-usage-progress-head"><span>本月额度进度</span><strong>' + fmtUsage(usageMonthChars) + ' 字符 · 未设置额度</strong></div>' +
+        '<p class="help" style="margin:6px 0 0">当前平台未设置本地额度基准，可用 XMAIL_TRANSLATE_MONTHLY_QUOTA 设置每月参考字符数后显示进度条。</p>' +
+      '</div>';
+    }
     const usageHtml = '<div class="settings-oauth-section">' +
-      '<h5>' + I('languages', 'ic-sm') + ' 本地字符用量 <span class="pill-status">本地统计</span></h5>' +
-      '<p class="help">按本机实际成功发往百度翻译的源字符数累计，仅供额度参考，不代表百度官方余额。</p>' +
+      '<h5>' + I('languages', 'ic-sm') + ' 本地字符用量 <span class="pill-status">' + esc(activeLabel) + ' · 本地统计</span></h5>' +
+      '<p class="help">按本机实际成功发往' + esc(activeLabel) + '的源字符数累计，仅供额度参考，不代表该平台官方余额。</p>' +
       '<div class="translation-usage-grid">' +
         '<div class="translation-usage-item"><span>本月（' + esc(usage.month || '') + '）</span><strong>' + fmtUsage(usage.month_chars) + '</strong><small>字符 · ' + fmtUsage(usage.month_requests) + ' 次请求</small></div>' +
         '<div class="translation-usage-item"><span>今日</span><strong>' + fmtUsage(usage.today_chars) + '</strong><small>字符 · ' + fmtUsage(usage.today_requests) + ' 次请求</small></div>' +
         '<div class="translation-usage-item"><span>累计</span><strong>' + fmtUsage(usage.total_chars) + '</strong><small>字符 · ' + fmtUsage(usage.total_requests) + ' 次请求</small></div>' +
       '</div>' +
-      '<div class="translation-usage-progress">' +
-        '<div class="translation-usage-progress-head"><span>本月额度进度</span><strong>' + fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符 · ' + esc(usagePctLabel) + '</strong></div>' +
-        '<div class="translation-usage-track" role="progressbar" aria-label="本月翻译字符用量" aria-valuemin="0" aria-valuemax="' + usageQuota + '" aria-valuenow="' + Math.min(usageMonthChars, usageQuota) + '" aria-valuetext="' + esc(fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符') + '">' +
-          '<div class="translation-usage-fill' + usageFillClass + '" style="width:' + usageBarPct.toFixed(1) + '%"></div>' +
-        '</div>' +
-        '<div class="translation-usage-progress-foot"><span>' + esc(usageRemainText) + '</span><span>额度基准 ' + fmtUsage(usageQuota) + ' 字符/月，可用 XMAIL_BAIDU_MONTHLY_QUOTA 调整</span></div>' +
-      '</div>' +
-      '<p class="help" style="margin:10px 0 0">成功请求的源文本才算一次；缓存命中不计入，HTML 标签不计入，批量请求包含换行符。按北京时间（UTC+8）划分今日与本月。' + usageNote + '</p>' +
+      usageProgressHtml +
+      '<p class="help" style="margin:10px 0 0">成功请求的源文本才算一次；缓存命中不计入，HTML 标签不计入，批量请求包含换行符。按北京时间（UTC+8）划分今日与本月。切换平台并保存后显示该平台的独立用量。' + usageNote + '</p>' +
       '</div>';
     return '<div class="settings-pane">' +
       '<h4>邮件翻译</h4>' +
-      '<p class="lead">使用百度翻译 API 按需翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到百度翻译；译文缓存保存在本机数据库。</p>' +
-      '<div class="settings-oauth-section">' +
-      '<h5>' + I('languages', 'ic-sm') + ' 百度翻译 ' + status + '</h5>' +
-      '<p class="help">在百度翻译开放平台创建「通用文本翻译」应用后，填写 APPID 与密钥。密钥加密保存，保存后不再回显。</p>' +
-      '<div class="form-grid-2">' +
-      '<label class="field-stack"><span>APPID</span><input class="input" id="translation-app-id" type="text" placeholder="例如 2026122600..." value="' + esc(data.app_id || '') + '" autocomplete="off" spellcheck="false"' + dis + '></label>' +
-      '<label class="field-stack"><span>密钥</span><input class="input" id="translation-key" type="' + PW_TYPE + '" placeholder="' + (data.has_key ? '已保存 · 留空则保持不变' : '填写百度翻译密钥') + '" value="" autocomplete="new-' + PW_TYPE + '"' + dis + '></label>' +
-      '</div>' + credFoot + '</div>' +
+      '<p class="lead">按需使用当前选择的翻译平台翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到所选平台；译文缓存保存在本机数据库。</p>' +
+      providerSelectHtml +
+      baiduSection +
+      customSection +
       '<div class="settings-oauth-section">' +
       '<h5>' + I('languages', 'ic-sm') + ' 目标语言</h5>' +
       '<p class="help">在阅读器点击「翻译」时，邮件主题与正文会翻译为所选语言。</p>' +
-      '<label class="field-stack" style="max-width:280px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
-      (fromEnv ? '<div class="settings-actions-row" style="justify-content:flex-start;margin-top:12px"><button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存目标语言</button></div>' : '') +
+      '<div class="settings-actions-row" style="align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap">' +
+      '<label class="field-stack" style="max-width:280px;flex:1 1 200px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
+      '</div>' +
       '</div>' +
       usageHtml +
-      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给百度翻译；原文与译文缓存保存在本机数据库。也可通过环境变量提供凭据，避免在界面中录入密钥。</div></div>' +
+      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 ' + esc(activeLabel) + '；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
       '</div>';
+  }
+
+  function syncTranslationProviderFields() {
+    const sel = $id('translation-provider');
+    if (!sel) return;
+    const provider = sel.value === 'custom' ? 'custom' : 'baidu';
+    const pane = sel.closest ? sel.closest('.settings-pane') : null;
+    if (!pane) return;
+    pane.querySelectorAll('.translation-provider-fields').forEach((el) => {
+      el.hidden = el.dataset.provider !== provider;
+    });
   }
 
   async function saveTranslationSettings(btn) {
     const data = S.settingsTranslation;
     if (!data) return;
-    const fromEnv = !!data.from_env;
-    const appEl = $id('translation-app-id');
-    const keyEl = $id('translation-key');
+    const providerEl = $id('translation-provider');
+    const provider = providerEl && providerEl.value === 'custom' ? 'custom' : 'baidu';
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const providerInfo = providers.find((p) => p && p.id === provider) || {};
+    const fromEnv = !!providerInfo.from_env;
+    const providerLocked = !!data.provider_from_env;
     const langEl = $id('translation-target-lang');
-    const clearEl = $id('translation-clear-key');
-    const appId = appEl ? appEl.value.trim() : '';
-    const key = keyEl ? keyEl.value.trim() : '';
-    const clear = !!(clearEl && clearEl.checked);
     const lang = langEl ? langEl.value : data.target_lang;
-    if (!fromEnv && clear && key) {
-      toast('不能同时填写新密钥和清除密钥', 'error', 3600);
-      return;
-    }
-    if (!fromEnv && !clear && !appId) {
-      toast('请填写 APPID', 'error', 3600);
-      if (appEl) appEl.focus();
-      return;
-    }
-    if (!fromEnv && !clear && !key && !data.has_key) {
-      toast('请填写密钥', 'error', 3600);
-      if (keyEl) keyEl.focus();
-      return;
-    }
-    const payload = { target_lang: lang };
-    if (!fromEnv) {
-      payload.app_id = appId;
-      if (key) payload.key = key;
-      if (clear) payload.clear_key = true;
+    const payload = { provider, target_lang: lang };
+    if (provider === 'baidu' && !fromEnv) {
+      const appEl = $id('translation-app-id');
+      const keyEl = $id('translation-key');
+      const clearEl = $id('translation-clear-key');
+      const appId = appEl ? appEl.value.trim() : '';
+      const key = keyEl ? keyEl.value.trim() : '';
+      const clear = !!(clearEl && clearEl.checked);
+      const credTouched = clear || !!key || appId !== String(providerInfo.app_id || '');
+      if (!providerLocked || credTouched) {
+        if (clear && key) {
+          toast('不能同时填写新密钥和清除密钥', 'error', 3600);
+          return;
+        }
+        if (!clear && !appId) {
+          toast('请填写 APPID', 'error', 3600);
+          if (appEl) appEl.focus();
+          return;
+        }
+        if (!clear && !key && !providerInfo.has_key) {
+          toast('请填写密钥', 'error', 3600);
+          if (keyEl) keyEl.focus();
+          return;
+        }
+        payload.app_id = appId;
+        if (key) payload.key = key;
+        if (clear) payload.clear_key = true;
+      }
+    } else if (provider === 'custom' && !fromEnv) {
+      const urlEl = $id('translation-base-url');
+      const modelEl = $id('translation-model');
+      const keyEl = $id('translation-custom-key');
+      const clearEl = $id('translation-clear-key-custom');
+      const baseUrl = urlEl ? urlEl.value.trim() : '';
+      const model = modelEl ? modelEl.value.trim() : '';
+      const key = keyEl ? keyEl.value.trim() : '';
+      const clear = !!(clearEl && clearEl.checked);
+      const credTouched = clear || !!key ||
+        baseUrl !== String(providerInfo.base_url || '') ||
+        model !== String(providerInfo.model || '');
+      if (!providerLocked || credTouched) {
+        if (!baseUrl) {
+          toast('请填写接口地址', 'error', 3600);
+          if (urlEl) urlEl.focus();
+          return;
+        }
+        if (!/^https:\/\//i.test(baseUrl)) {
+          toast('接口地址必须使用 HTTPS', 'error', 3600);
+          if (urlEl) urlEl.focus();
+          return;
+        }
+        if (!model) {
+          toast('请填写模型名称', 'error', 3600);
+          if (modelEl) modelEl.focus();
+          return;
+        }
+        if (clear && key) {
+          toast('不能同时填写新密钥和清除密钥', 'error', 3600);
+          return;
+        }
+        payload.base_url = baseUrl;
+        payload.model = model;
+        if (key) payload.key = key;
+        if (clear) payload.clear_key = true;
+      }
     }
     btn.disabled = true;
     try {
@@ -1730,9 +1858,9 @@
       '<div class="about-list">' +
       '<div class="about-item">' + I('inbox', 'ic-sm') + '<div><b>多账户统一收件箱</b> · 支持 QQ、163、126、Yeah、企业邮箱、Gmail、Outlook、iCloud、Yahoo、阿里邮箱、新浪邮箱以及任意自定义 IMAP/SMTP 服务器。</div></div>' +
       '<div class="about-item">' + I('sparkles', 'ic-sm') + '<div><b>智能整理</b> · 自动识别重要、验证码、账单、通知、推广与社交邮件，并提取验证码一键复制；同一主题的往来按会话聚合。</div></div>' +
-      '<div class="about-item">' + I('languages', 'ic-sm') + '<div><b>邮件翻译</b> · 接入百度翻译 API，阅读器可按需把邮件主题与正文译为所选语言，并一键在原文与译文之间切换；译文缓存于本机数据库，仅点击翻译时才发送内容。</div></div>' +
+      '<div class="about-item">' + I('languages', 'ic-sm') + '<div><b>邮件翻译</b> · 支持百度翻译与 OpenAI 兼容的自选翻译平台，阅读器可按需把邮件主题与正文译为所选语言，并一键在原文与译文之间切换；译文缓存于本机数据库，仅点击翻译时才发送内容。</div></div>' +
       '<div class="about-item">' + I('shield', 'ic-sm') + '<div><b>安全渲染</b> · 邮件正文经过白名单清洗后放在沙箱 iframe 中显示；远程图片可选始终加载、询问或全部阻止，并支持按发件地址精确白名单。</div></div>' +
-      '<div class="about-item">' + I('lock', 'ic-sm') + '<div><b>本地优先</b> · 授权码与 OAuth 令牌使用 AES-256-GCM 加密保存；邮件缓存在本机 SQLite 与 .eml 文件中，除你主动点击翻译会调用百度翻译外，不经过任何第三方。草稿、签名与浏览器偏好只保存在当前浏览器；图片隐私、搜索索引与翻译设置由服务器保存，所有设备共享。</div></div>' +
+      '<div class="about-item">' + I('lock', 'ic-sm') + '<div><b>本地优先</b> · 授权码与 OAuth 令牌使用 AES-256-GCM 加密保存；邮件缓存在本机 SQLite 与 .eml 文件中，除你主动点击翻译会调用当前翻译平台外，不经过任何第三方。草稿、签名与浏览器偏好只保存在当前浏览器；图片隐私、搜索索引与翻译设置由服务器保存，所有设备共享。</div></div>' +
       '<div class="about-item">' + I('send', 'ic-sm') + '<div><b>多账户发信</b> · 支持回复、回复全部、转发原附件与 5 秒撤销发送；发出的邮件会保存到已发送文件夹，并在下次同步时与服务器合并去重。</div></div>' +
       '<div class="about-item">' + I('folder', 'ic-sm') + '<div><b>文件夹与归档</b> · 同步已发送、归档、垃圾邮件、废纸篓与各账户自定义文件夹，支持归档、移动、标为垃圾/非垃圾；附件可在线预览、打包下载 ZIP，邮件可导出 .eml 或打印。</div></div>' +
       '<div class="about-item">' + I('filter', 'ic-sm') + '<div><b>过滤规则与收件箱治理</b> · 规则支持全部/任一条件、顺序匹配、多个动作、预览与批量应用；可屏蔽发件人、静音会话、稍后提醒、从退订头一键退订，并用标签与智能视图整理邮件。</div></div>' +
@@ -1887,6 +2015,10 @@
           showBlockError('');
           return;
         }
+      }
+      if (e.target.id === 'translation-provider') {
+        syncTranslationProviderFields();
+        return;
       }
       if (e.target.id === 'pref-notify') {
         const on = e.target.checked;

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 # 当前程序能理解的最高结构版本。旧版本的 user_version 仅作提示，升级判断以 schema_migrations 为准。
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 SNAPSHOT_KEEP = 3
 
 SCHEMA = """
@@ -350,6 +350,36 @@ def _migration_v11(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_v12(conn: sqlite3.Connection) -> None:
+    """本地翻译字符用量按翻译平台分开累计。"""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='translation_usage'"
+    ).fetchone()
+    if exists is None:
+        conn.execute(
+            "CREATE TABLE translation_usage ("
+            "provider TEXT NOT NULL DEFAULT 'baidu', day TEXT NOT NULL, "
+            "chars INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0, "
+            "updated_at INTEGER NOT NULL, PRIMARY KEY(provider, day))"
+        )
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(translation_usage)")}
+    if "provider" in columns:
+        return
+    conn.execute("ALTER TABLE translation_usage RENAME TO translation_usage_v11")
+    conn.execute(
+        "CREATE TABLE translation_usage ("
+        "provider TEXT NOT NULL DEFAULT 'baidu', day TEXT NOT NULL, "
+        "chars INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0, "
+        "updated_at INTEGER NOT NULL, PRIMARY KEY(provider, day))"
+    )
+    conn.execute(
+        "INSERT INTO translation_usage(provider, day, chars, requests, updated_at) "
+        "SELECT 'baidu', day, chars, requests, updated_at FROM translation_usage_v11"
+    )
+    conn.execute("DROP TABLE translation_usage_v11")
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (4, "foundation_settings_meta", _migration_v4),
     (5, "governance_labels_rules", _migration_v5),
@@ -359,6 +389,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (9, "message_translations", _migration_v9),
     (10, "translation_html", _migration_v10),
     (11, "translation_usage", _migration_v11),
+    (12, "translation_usage_provider", _migration_v12),
 ]
 
 

@@ -70,13 +70,24 @@ class Config:
     baidu_app_id: str = ""
     baidu_key: str = ""
     baidu_monthly_quota: int = DEFAULT_BAIDU_MONTHLY_QUOTA
+    translate_provider: str = ""
+    translate_api_url: str = ""
+    translate_api_key: str = ""
+    translate_model: str = ""
+    translate_monthly_quota: int = 0
     root: Path = ROOT
 
     @property
     def auth_required(self) -> bool:
         return bool(self.password)
 
-    def translation_monthly_quota(self) -> int:
+    def translation_monthly_quota(self, provider: str = "baidu") -> int:
+        if str(provider or "").strip().lower() == "custom":
+            try:
+                value = int(self.translate_monthly_quota)
+            except (TypeError, ValueError):
+                return 0
+            return max(0, value)
         try:
             value = int(self.baidu_monthly_quota)
         except (TypeError, ValueError):
@@ -112,5 +123,10 @@ class Config:
             baidu_app_id=os.environ.get("XMAIL_BAIDU_APP_ID", "").strip(),
             baidu_key=os.environ.get("XMAIL_BAIDU_KEY", "").strip(),
             baidu_monthly_quota=max(1, _int_env("XMAIL_BAIDU_MONTHLY_QUOTA", DEFAULT_BAIDU_MONTHLY_QUOTA)),
+            translate_provider=os.environ.get("XMAIL_TRANSLATE_PROVIDER", "").strip().lower(),
+            translate_api_url=os.environ.get("XMAIL_TRANSLATE_API_URL", "").strip(),
+            translate_api_key=os.environ.get("XMAIL_TRANSLATE_API_KEY", "").strip(),
+            translate_model=os.environ.get("XMAIL_TRANSLATE_MODEL", "").strip(),
+            translate_monthly_quota=max(0, _int_env("XMAIL_TRANSLATE_MONTHLY_QUOTA", 0)),
             root=root,
         )

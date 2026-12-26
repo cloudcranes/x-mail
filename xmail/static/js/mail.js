@@ -2263,6 +2263,7 @@
     return {
       messageId: null, showTranslated: false, loading: false, error: '',
       subject: '', bodyText: '', html: '', htmlImages: '', theme: '', targetLang: '', targetLabel: '',
+      provider: '', providerLabel: '',
       translatedAt: 0, cached: false, truncated: false,
     };
   }
@@ -2293,7 +2294,7 @@
     const st = translationViewState(d);
     let text = '翻译';
     let label = '翻译邮件';
-    let title = '翻译邮件（百度翻译）';
+    let title = '翻译邮件';
     if (st.loading) {
       text = '翻译中';
       label = '正在翻译';
@@ -2327,7 +2328,7 @@
     if (!st.tr) return '';
     if (st.loading) {
       return '<div class="translation-banner loading" role="status">' + I('loader', 'spin') +
-        '<div class="translation-text"><strong>正在翻译</strong><span>主题与正文将发送至百度翻译，请稍候…</span></div></div>';
+        '<div class="translation-text"><strong>正在翻译</strong><span>主题与正文将发送至当前翻译平台，请稍候…</span></div></div>';
     }
     if (st.error) {
       return '<div class="translation-banner error" role="alert">' + I('alert-circle') +
@@ -2336,10 +2337,11 @@
     }
     if (st.hasTranslation) {
       const lang = st.tr.targetLabel || st.tr.targetLang || '目标语言';
+      const providerLabel = st.tr.providerLabel || '翻译平台';
       const cacheNote = (st.tr.cached ? ' · 缓存' : '') + (st.tr.truncated ? ' · 仅翻译前部' : '');
       return '<div class="translation-banner" role="status">' + I('languages') +
         '<div class="translation-text"><strong>' + (st.showing ? '正在查看译文' : '译文已就绪') + '</strong>' +
-        '<span>百度翻译 · ' + esc(lang) + cacheNote + '</span></div>' +
+        '<span>' + esc(providerLabel) + ' · ' + esc(lang) + cacheNote + '</span></div>' +
         '<div class="translation-actions"><button type="button" class="btn ' + (st.showing ? 'btn-secondary' : 'btn-primary') + ' btn-sm" data-reader-action="toggle-translation">' + (st.showing ? '查看原文' : '查看译文') + '</button></div></div>';
     }
     return '';
@@ -3170,6 +3172,8 @@
       S.translation.html = res.html || '';
       S.translation.htmlImages = res.html_images || '';
       S.translation.theme = res.theme || theme;
+      if (res.provider) S.translation.provider = res.provider;
+      if (res.provider_label) S.translation.providerLabel = res.provider_label;
       const d = S.detail;
       const frame = document.querySelector('#reader-pane iframe.email-frame');
       if (frame && d && Number(d.id) === Number(id) && S.translation.showTranslated) {
@@ -3223,6 +3227,8 @@
         theme: res.theme || theme,
         targetLang: res.target_lang || '',
         targetLabel: res.target_label || '',
+        provider: res.provider || '',
+        providerLabel: res.provider_label || '',
         translatedAt: res.translated_at || 0,
         cached: !!res.cached,
         truncated: !!res.truncated,

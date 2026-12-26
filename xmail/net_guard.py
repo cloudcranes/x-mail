@@ -82,7 +82,12 @@ def _ip_in_allowed_cidrs(ip: ipaddress._BaseAddress) -> bool:
 def _ip_disallowed(ip: ipaddress._BaseAddress) -> bool:
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+    if (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or ip.is_unspecified
+    ):
+        return True
+    if ip.version == 6 and ip.is_site_local:
         return True
     if ip.version == 4 and any(ip in net for net in EXTRA_BLOCKED_V4):
         return True
@@ -208,7 +213,7 @@ def _pinned_request(target: Target, method: str, headers: dict[str, str], body: 
         return NetResponse(
             status=int(resp.status), body=data, headers=resp_headers, host=target.host, url=target.url,
         )
-    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+    except (OSError, ssl.SSLError, http.client.HTTPException, UnicodeError) as exc:
         raise NetRequestError(f"网络请求失败：{exc}") from None
     finally:
         try:
@@ -237,12 +242,22 @@ def safe_request(
     require_https: bool = True,
     allowed_ports: set[int] | None = None,
     allowed_methods: tuple[str, ...] = ("GET", "POST"),
+    bearer_token: str | None = None,
 ) -> NetResponse:
     method = method.upper()
     if method not in allowed_methods:
         raise NetGuardError("不允许的请求方法")
     if body is not None and len(body) > max_bytes:
         raise NetGuardError("请求内容过大")
+    token = ""
+    if bearer_token is not None:
+        token = str(bearer_token)
+        if len(token) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in token):
+            raise NetGuardError("认证令牌无效")
+        try:
+            token.encode("latin-1")
+        except UnicodeEncodeError:
+            raise NetGuardError("认证令牌只能包含 ASCII 字符") from None
     target = validate_url(url, require_https=require_https, allowed_ports=allowed_ports, resolver=resolver)
     hdrs: dict[str, str] = {
         "User-Agent": "X-Mail/1.0",
@@ -256,6 +271,8 @@ def safe_request(
         if not low or low in _BLOCKED_HEADERS or not _HEADER_NAME_RE.match(name):
             continue
         hdrs[name] = " ".join(str(value).splitlines())[:2000]
+    if token:
+        hdrs["Authorization"] = "Bearer " + token
     if method in ("POST", "PUT", "PATCH"):
         hdrs["Content-Length"] = str(len(body or b""))
     if connector is not None:

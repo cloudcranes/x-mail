@@ -960,6 +960,7 @@ def test_a3_unsubscribe_endpoint_guard_rate_limit_and_audit(service, monkeypatch
         "https://user:pass@public.example/",
         "https://169.254.169.254/latest",
         "https://[::1]/",
+        "https://[fec0::a]/",
         "https://public.example/a\nb",
     ):
         with pytest.raises((net_guard.NetGuardError, ValueError)):
@@ -977,6 +978,12 @@ def test_a3_unsubscribe_endpoint_guard_rate_limit_and_audit(service, monkeypatch
     monkeypatch.setenv("XMAIL_NET_ALLOW_CIDRS", "10.0.0.0/8")
     with pytest.raises(net_guard.NetGuardError):
         net_guard.safe_request("DELETE", "https://svc.internal.example/", resolver=lambda h, p: ["10.1.2.3"])
+    with pytest.raises(net_guard.NetGuardError):
+        net_guard.safe_request(
+            "POST", "https://svc.internal.example/", bearer_token="sk-中文",
+            resolver=lambda h, p: ["10.1.2.3"],
+            connector=lambda target, method, headers, body, timeout: (200, b"{}", {}),
+        )
     with pytest.raises(net_guard.NetRequestError):
         net_guard.safe_request(
             "POST", "https://svc.internal.example/", body=b"x", max_bytes=2,

@@ -65,6 +65,7 @@
     translation: {
       messageId: null, showTranslated: false, loading: false, error: '',
       subject: '', bodyText: '', html: '', htmlImages: '', theme: '', targetLang: '', targetLabel: '',
+      provider: '', providerLabel: '',
       translatedAt: 0, cached: false, truncated: false,
     },
     translationSeq: 0,

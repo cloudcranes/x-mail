@@ -1,4 +1,4 @@
-"""百度通用文本翻译 API 客户端与文本分块（供邮件翻译使用）。"""
+"""邮件翻译客户端与文本分块：百度翻译 API 与 OpenAI 兼容的自选平台。"""
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +9,7 @@ import secrets
 import time
 from html.parser import HTMLParser
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from . import net_guard
 
@@ -17,6 +17,24 @@ BAIDU_TRANSLATE_URL = "https://fanyi-api.baidu.com/api/trans/vip/translate"
 MAX_CHUNK_CHARS = 2000
 MAX_CHUNK_BYTES = 5500
 MAX_BODY_CHARS = 20000
+DEFAULT_PROVIDER = "baidu"
+PROVIDER_LABELS: dict[str, str] = {
+    "baidu": "百度翻译",
+    "custom": "自选平台（OpenAI 兼容）",
+}
+
+
+def normalize_provider(value: Any, default: str = DEFAULT_PROVIDER) -> str:
+    code = str(value or "").strip().lower()
+    return code if code in PROVIDER_LABELS else default
+
+
+def provider_label(code: Any) -> str:
+    return PROVIDER_LABELS.get(normalize_provider(code), PROVIDER_LABELS[DEFAULT_PROVIDER])
+
+
+def provider_options() -> list[dict[str, str]]:
+    return [{"id": key, "label": label} for key, label in PROVIDER_LABELS.items()]
 
 LANGUAGES: tuple[tuple[str, str], ...] = (
     ("zh", "简体中文"),
@@ -71,12 +89,67 @@ def _api_error(code: str, message: str) -> TranslateError:
     return TranslateError(f"百度翻译失败：{detail}", 502, "translation_error")
 
 
+def normalize_custom_endpoint(raw: str) -> str:
+    """校验自选平台的 OpenAI 兼容接口地址，并补全标准聊天补全路径。"""
+    value = str(raw or "").strip()
+    if not value:
+        raise TranslateError("请填写接口地址", 400, "translation_config")
+    if len(value) > 500 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise TranslateError("接口地址无效", 400, "translation_config")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        raise TranslateError("接口地址无效", 400, "translation_config") from None
+    if parts.scheme.lower() != "https":
+        raise TranslateError("接口地址必须使用 HTTPS", 400, "translation_config")
+    if parts.username is not None or parts.password is not None:
+        raise TranslateError("接口地址不能包含用户名或密码", 400, "translation_config")
+    if not parts.hostname:
+        raise TranslateError("接口地址缺少主机名", 400, "translation_config")
+    if port not in (None, 443):
+        raise TranslateError("接口地址仅支持 443 端口", 400, "translation_config")
+    if parts.query or parts.fragment:
+        raise TranslateError("接口地址不能包含查询参数或片段", 400, "translation_config")
+    host = parts.hostname.strip().rstrip(".").lower()
+    if not host or any(c.isspace() for c in host):
+        raise TranslateError("接口地址主机名无效", 400, "translation_config")
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise TranslateError("接口地址主机名无效", 400, "translation_config") from None
+    path = (parts.path or "").rstrip("/")
+    if not path:
+        path = "/v1/chat/completions"
+    elif not path.endswith("/chat/completions"):
+        path += "/chat/completions"
+    path = quote(path, safe="/%:@!$&'()*+,;=-._~")
+    host_display = f"[{host}]" if ":" in host else host
+    return f"https://{host_display}{path}"
+
+
+def _openai_error(status: int, code: str, message: str) -> TranslateError:
+    detail = " ".join(str(message or "").split())[:240]
+    low = detail.lower()
+    if status in (401, 403):
+        return TranslateError("自选翻译平台凭据无效，请检查 API Key", 400, "translation_auth")
+    if status == 429:
+        return TranslateError("翻译平台访问频率受限或额度不足，请稍后再试", 429, "translation_rate_limit")
+    if status == 404:
+        return TranslateError("翻译平台接口或模型不存在，请检查接口地址与模型名称", 400, "translation_config")
+    if status == 400 and any(word in low for word in ("quota", "balance", "insufficient", "余额", "额度")):
+        return TranslateError("自选翻译平台额度不足", 502, "translation_quota")
+    if detail:
+        return TranslateError(f"自选翻译平台失败：{detail}", 502, "translation_error")
+    return TranslateError(f"自选翻译平台返回 HTTP {status}", 502, "translation_http")
+
+
 def chunk_text(
     text: str,
     max_chars: int = MAX_CHUNK_CHARS,
     max_bytes: int = MAX_CHUNK_BYTES,
 ) -> list[tuple[str, str]]:
-    """把文本切为不超过百度翻译单次上限的块，返回 (文本, 与下一块的连接符)。
+    """把文本切为不超过单次上限的块，返回 (文本, 与下一块的连接符)。
 
     优先在换行、句末标点或空白处切分，避免在词中间截断；连接符用于还原
     原文的段落与空格结构。UTF-8 字节数也限制在较保守的范围内。
@@ -308,6 +381,235 @@ class BaiduTranslator:
         return "".join(output)
 
 
+class OpenAICompatibleTranslator:
+    """通过 OpenAI 兼容的聊天补全接口调用自选翻译平台。"""
+
+    def __init__(
+        self,
+        endpoint: str,
+        api_key: str,
+        model: str,
+        target_lang: str = DEFAULT_LANGUAGE,
+        *,
+        resolver: Callable[[str, int], list[str]] | None = None,
+        connector: Callable[..., Any] | None = None,
+        timeout: float = 30.0,
+        min_interval: float = 0.15,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
+        self.endpoint = normalize_custom_endpoint(endpoint)
+        self.api_key = str(api_key or "").strip()
+        self.model = str(model or "").strip()
+        if not self.model:
+            raise TranslateError("请填写模型名称", 400, "translation_config")
+        if len(self.model) > 128:
+            raise TranslateError("模型名称过长", 400, "translation_config")
+        if len(self.api_key) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in self.api_key):
+            raise TranslateError("API Key 无效", 400, "translation_config")
+        try:
+            self.api_key.encode("latin-1")
+        except UnicodeEncodeError:
+            raise TranslateError("API Key 包含无效字符", 400, "translation_config") from None
+        self.target_lang = normalize_language(target_lang)
+        self.resolver = resolver
+        self.connector = connector
+        self.timeout = float(timeout)
+        self.min_interval = max(0.0, float(min_interval))
+        self.sleep = sleep
+        self.monotonic = monotonic
+        self._last_call: float | None = None
+        self.usage_chars = 0
+        self.usage_requests = 0
+
+    @property
+    def cache_identity(self) -> str:
+        return f"{self.endpoint}\0{self.model}"
+
+    def _throttle(self) -> None:
+        if self.min_interval > 0 and self._last_call is not None:
+            wait = self.min_interval - (float(self.monotonic()) - self._last_call)
+            if wait > 0:
+                self.sleep(wait)
+        self._last_call = float(self.monotonic())
+
+    def _system_prompt(self, *, line_mode: bool) -> str:
+        label = language_label(self.target_lang) or self.target_lang
+        prompt = (
+            f"You are a translation engine. Translate the user's text into {label}. "
+            "Preserve line breaks, URLs, email addresses, numbers, and punctuation. "
+            "Return only the translation without explanations or quotation marks."
+        )
+        if line_mode:
+            prompt += (
+                " The user input contains multiple lines. Translate each line independently, "
+                "keep the same number of lines and order, and return only the translated lines."
+            )
+        return prompt
+
+    @staticmethod
+    def _content_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            return "".join(parts)
+        return ""
+
+    def _request(self, text: str, *, line_mode: bool = False) -> str:
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": self._system_prompt(line_mode=line_mode)},
+                {"role": "user", "content": text},
+            ],
+            "stream": False,
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            resp = net_guard.safe_request(
+                "POST",
+                self.endpoint,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Accept": "application/json",
+                },
+                body=body,
+                timeout=self.timeout,
+                max_bytes=262144,
+                resolver=self.resolver,
+                connector=self.connector,
+                require_https=True,
+                allowed_ports={443},
+                allowed_methods=("POST",),
+                bearer_token=self.api_key or None,
+            )
+        except net_guard.NetGuardError as exc:
+            raise TranslateError(f"翻译服务请求被拒绝：{exc}", 502, "translation_blocked") from None
+        except net_guard.NetRequestError as exc:
+            raise TranslateError(f"翻译服务请求失败：{exc}", 502, "translation_network") from None
+
+        status = int(resp.status)
+        if status in (401, 403):
+            raise _openai_error(status, "", "")
+        if status == 429:
+            raise _openai_error(status, "", "")
+        if 300 <= status < 400:
+            raise TranslateError("翻译平台返回重定向，未跟随", 502, "translation_redirect")
+        try:
+            data = json.loads(resp.body.decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            if status >= 400:
+                snippet = resp.body.decode("utf-8", "replace")[:240]
+                raise _openai_error(status, "", snippet) from None
+            raise TranslateError("自选翻译平台响应格式错误", 502, "translation_response") from None
+        if not isinstance(data, dict):
+            raise TranslateError("自选翻译平台响应格式错误", 502, "translation_response")
+        error = data.get("error")
+        if error:
+            if isinstance(error, dict):
+                err_msg = str(error.get("message") or error.get("code") or "")
+                err_code = str(error.get("code") or "")
+            else:
+                err_msg = str(error)
+                err_code = ""
+            raise _openai_error(status if status >= 400 else 502, err_code, err_msg)
+        if status >= 400:
+            raise _openai_error(status, "", str(data.get("message") or ""))
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise TranslateError("自选翻译平台未返回结果", 502, "translation_empty")
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        message = first.get("message") if isinstance(first.get("message"), dict) else {}
+        output = self._content_text(message.get("content"))
+        if not output and isinstance(first.get("text"), str):
+            output = first["text"]
+        output = output.strip()
+        if not output:
+            raise TranslateError("自选翻译平台未返回结果", 502, "translation_empty")
+        self.usage_chars += len(text)
+        self.usage_requests += 1
+        return output
+
+    def translate(self, text: str) -> str:
+        text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        if not text.strip():
+            return ""
+        output: list[str] = []
+        for chunk, sep in chunk_text(text):
+            if chunk.strip():
+                self._throttle()
+                output.append(self._request(chunk))
+            else:
+                output.append(chunk)
+            output.append(sep)
+        return "".join(output)
+
+    def translate_lines(self, lines: list[str]) -> list[str]:
+        values = [str(item or "") for item in lines]
+        results = [""] * len(values)
+        todo = [i for i, value in enumerate(values) if value.strip()]
+        pos = 0
+        while pos < len(todo):
+            first = todo[pos]
+            line = values[first]
+            if (
+                "\n" in line
+                or "\r" in line
+                or len(line) > MAX_CHUNK_CHARS
+                or len(line.encode("utf-8")) > MAX_CHUNK_BYTES
+            ):
+                results[first] = self.translate(line)
+                pos += 1
+                continue
+            batch: list[int] = []
+            chars = 0
+            size = 0
+            cursor = pos
+            while cursor < len(todo):
+                idx = todo[cursor]
+                item = values[idx]
+                if (
+                    "\n" in item
+                    or "\r" in item
+                    or len(item) > MAX_CHUNK_CHARS
+                    or len(item.encode("utf-8")) > MAX_CHUNK_BYTES
+                ):
+                    break
+                extra_chars = len(item) + (1 if batch else 0)
+                extra_bytes = len(item.encode("utf-8")) + (1 if batch else 0)
+                if batch and (chars + extra_chars > MAX_CHUNK_CHARS or size + extra_bytes > MAX_CHUNK_BYTES):
+                    break
+                batch.append(idx)
+                chars += extra_chars
+                size += extra_bytes
+                cursor += 1
+            if not batch:
+                results[first] = self.translate(line)
+                pos += 1
+                continue
+            if len(batch) == 1:
+                results[batch[0]] = self.translate(values[batch[0]])
+                pos = cursor
+                continue
+            self._throttle()
+            translated = self._request("\n".join(values[idx] for idx in batch), line_mode=True)
+            parts = [part.strip() for part in translated.split("\n")]
+            if len(parts) == len(batch) and all(parts):
+                for idx, dst in zip(batch, parts):
+                    results[idx] = dst
+            else:
+                for idx in batch:
+                    results[idx] = self.translate(values[idx])
+            pos = cursor
+        return results
+
+
 # ---------- HTML 文本节点翻译（保留排版、链接与图片） ----------
 _HTML_SKIP_TAGS = {"style", "script", "noscript", "title", "pre", "code", "svg", "textarea", "template"}
 _HTML_RAW_SKIP_TAGS = {"style", "script"}
@@ -401,10 +703,14 @@ def _should_translate(core: str) -> bool:
     return True
 
 
-def translate_html(translator: BaiduTranslator, html_text: str, max_chars: int | None = None) -> tuple[str, bool]:
+def translate_html(
+    translator: BaiduTranslator | OpenAICompatibleTranslator,
+    html_text: str,
+    max_chars: int | None = None,
+) -> tuple[str, bool]:
     """翻译 HTML 文本节点并保留标签、样式、链接与图片。
 
-    返回 (译后 HTML, 是否因正文上限截断)。相同文本节点只发送一次；批量按行请求百度。
+    返回 (译后 HTML, 是否因正文上限截断)。相同文本节点只发送一次；批量按行请求。
     """
     source = str(html_text or "")
     if not source.strip():

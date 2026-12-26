@@ -556,7 +556,7 @@ def test_db_migrates_old_messages_table(tmp_path):
     assert "last_reconcile_at" in {r["name"] for r in db.query("PRAGMA table_info(folders)")}
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
     versions = [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     db.close()
     db2 = Database(path)
     assert db2.query_one("SELECT thread_key FROM messages WHERE folder='INBOX'")["thread_key"] == row["thread_key"]
@@ -655,7 +655,7 @@ def test_v10_upgrades_existing_translation_cache(tmp_path):
     row = db.query_one("SELECT * FROM message_translations WHERE message_id=1")
     assert row["subject"] == "旧主题" and row["body_text"] == "旧正文"
     assert row["body_html"] == "" and row["truncated"] == 0
-    assert db.scalar("SELECT COUNT(*) FROM schema_migrations WHERE version>=9") == 3
+    assert db.scalar("SELECT COUNT(*) FROM schema_migrations WHERE version>=9") == 4
     db.close()
 
 
@@ -670,15 +670,47 @@ def test_v11_upgrades_missing_translation_usage_table(tmp_path):
     db.close()
     conn = sqlite3.connect(str(path))
     conn.execute("DROP TABLE translation_usage")
-    conn.execute("DELETE FROM schema_migrations WHERE version=11")
+    conn.execute("DELETE FROM schema_migrations WHERE version>=11")
     conn.commit()
     conn.close()
 
     db = Database(path)
     columns = {r["name"] for r in db.query("PRAGMA table_info(translation_usage)")}
-    assert {"day", "chars", "requests", "updated_at"} <= columns
-    assert db.scalar("SELECT COUNT(*) FROM schema_migrations WHERE version>=9") == 3
+    assert {"provider", "day", "chars", "requests", "updated_at"} <= columns
+    assert db.scalar("SELECT COUNT(*) FROM schema_migrations WHERE version>=9") == 4
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
+    db.close()
+
+
+def test_v12_moves_translation_usage_to_provider_key(tmp_path):
+    import sqlite3
+
+    from xmail.db import Database
+
+    path = tmp_path / "app.db"
+    db = Database(path)
+    db.close()
+    conn = sqlite3.connect(str(path))
+    conn.execute("DROP TABLE translation_usage")
+    conn.execute(
+        "CREATE TABLE translation_usage ("
+        "day TEXT PRIMARY KEY, chars INTEGER NOT NULL DEFAULT 0, "
+        "requests INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT INTO translation_usage(day, chars, requests, updated_at) VALUES('2026-12-26', 123, 4, 99)")
+    conn.execute("DELETE FROM schema_migrations WHERE version>=12")
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    columns = {r["name"] for r in db.query("PRAGMA table_info(translation_usage)")}
+    assert {"provider", "day", "chars", "requests", "updated_at"} <= columns
+    row = db.query_one("SELECT * FROM translation_usage WHERE provider='baidu' AND day='2026-12-26'")
+    assert (int(row["chars"]), int(row["requests"]), int(row["updated_at"])) == (123, 4, 99)
+    db.execute(
+        "INSERT INTO translation_usage(provider, day, chars, requests, updated_at) VALUES('custom','2026-12-26',7,1,100)"
+    )
+    assert db.scalar("SELECT COUNT(*) FROM translation_usage WHERE day='2026-12-26'") == 2
     db.close()
 
 
@@ -691,7 +723,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     path = tmp_path / "app.db"
     db = Database(path)
     assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
     ]
     for table in ("settings", "message_meta", "labels", "message_labels", "views", "sender_blocks",
                   "thread_mutes", "jobs", "unsubscribe_log", "message_translations", "translation_usage"):
@@ -705,7 +737,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     conn.close()
     db = Database(path)
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
-    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 11
+    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 12
     db.close()
 
     # 较新版本数据库拒绝启动
@@ -749,7 +781,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     monkeypatch.setattr(dbmod, "MIGRATIONS", original)
     db = Database(path)
     assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
     ]
     assert db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='labels'") == 1
     db.close()

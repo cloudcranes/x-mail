@@ -1143,7 +1143,7 @@
         '<div class="modal-head"><div><h3>添加邮箱账户</h3><p class="sub">选择你的邮箱服务商，几步就能接入统一收件箱。</p></div>' +
         '<button type="button" class="modal-close" data-wizard-action="close" aria-label="关闭">' + I('x') + '</button></div>' +
         '<div class="modal-body"><div class="provider-grid">' + cards + '</div>' +
-        '<div class="callout info" style="margin-top:14px">' + I('shield') + '<div>授权码与邮件内容只保存在这台服务器上；仅在你主动使用邮件翻译时会发送给百度翻译。凭据使用 AES-256-GCM 加密后写入本地数据库。</div></div>' +
+        '<div class="callout info" style="margin-top:14px">' + I('shield') + '<div>授权码与邮件内容只保存在这台服务器上；仅在你主动使用邮件翻译时会发送给当前翻译平台。凭据使用 AES-256-GCM 加密后写入本地数据库。</div></div>' +
         '</div></div></div>';
       openModal(html, 'wizard');
       return;

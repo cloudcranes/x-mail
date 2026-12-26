@@ -299,6 +299,38 @@ def test_translation_settings_cache_invalidation_and_cascade(service):
     assert cleared["configured"] is False and cleared["has_key"] is False
 
 
+def test_legacy_baidu_cache_hash_still_hits(service):
+    svc = service
+    svc.translate_interval = 0
+    svc.save_translation_settings({"app_id": "app-1", "key": "secret-1", "target_lang": "en"})
+    aid = add_account(svc)["id"]
+    mid = _ingest(svc, aid, "旧缓存主题", "旧缓存正文")
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (mid,))
+    subject = str(row["subject"] or "")
+    raw_plain = row["body_text"] or translate.strip_html(row["body_html"] or "")
+    body_source = raw_plain[:translate.MAX_BODY_CHARS]
+    html_source = str(row["body_html_images"] or row["body_html"] or "").strip()
+    legacy_hash = hashlib.sha1(
+        b"\0".join(part.encode("utf-8", "replace") for part in (subject, body_source, html_source))
+    ).hexdigest()
+    now = svc._now()
+    svc.db.execute(
+        "INSERT INTO message_translations(message_id, provider, target_lang, source_hash, subject, body_text, "
+        "body_html, truncated, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (mid, "baidu", "en", legacy_hash, "旧译文主题", "旧译文正文",
+         '<div class="xmail-plain">旧译文正文</div>' if html_source else "", 0, now, now),
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("旧缓存命中时不应调用翻译接口")
+
+    svc.net_connector = fail
+    res = svc.translate_message(mid)
+    assert res["cached"] is True and res["provider"] == "baidu"
+    assert res["subject"] == "旧译文主题" and res["body_text"] == "旧译文正文"
+    assert svc.translation_usage(provider="baidu")["total_requests"] == 0
+
+
 def test_translation_truncates_long_body(service, monkeypatch):
     svc = service
     svc.translate_interval = 0
@@ -664,5 +696,336 @@ def test_translation_http_settings_and_endpoint(tmp_path):
         assert cleared.status_code == 200 and cleared.json()["configured"] is False
         r = s.post(base + f"/api/messages/{mid}/translate", json={"target_lang": "en"})
         assert r.status_code == 400 and "配置" in r.json()["error"]
+    finally:
+        _stop_web(env)
+
+
+# ---------------- 自选平台（OpenAI 兼容） ----------------
+def _openai_connector(calls: list, responder=None):
+    def connector(target, method, headers, body, timeout):
+        payload = json.loads(body.decode("utf-8"))
+        calls.append((target, method, dict(headers), payload, timeout))
+        text = payload["messages"][-1]["content"]
+        if responder:
+            content = responder(text)
+        else:
+            content = "\n".join("T:" + line for line in text.split("\n"))
+        if content is None:
+            return (200, b"{}", {"Content-Type": "application/json"})
+        if not isinstance(content, str):
+            return (content[0], content[1], {"Content-Type": "application/json"})
+        data = {"choices": [{"message": {"content": content}}]}
+        return (200, json.dumps(data, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"})
+    return connector
+
+
+def test_openai_compatible_endpoint_and_request():
+    assert translate.normalize_provider("CUSTOM") == "custom"
+    assert translate.normalize_provider("bogus") == "baidu"
+    assert translate.provider_label("custom") == "自选平台（OpenAI 兼容）"
+    assert translate.normalize_custom_endpoint("https://api.deepseek.com") == "https://api.deepseek.com/v1/chat/completions"
+    assert translate.normalize_custom_endpoint("https://api.deepseek.com/v1/") == "https://api.deepseek.com/v1/chat/completions"
+    assert translate.normalize_custom_endpoint("https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/chat/completions"
+    assert translate.normalize_custom_endpoint("https://gw.example/compatible-mode/v1") == "https://gw.example/compatible-mode/v1/chat/completions"
+    assert translate.normalize_custom_endpoint("https://api.example.com/v1/中文") == "https://api.example.com/v1/%E4%B8%AD%E6%96%87/chat/completions"
+    with pytest.raises(translate.TranslateError) as ei:
+        translate.OpenAICompatibleTranslator(
+            "https://api.example.com/v1", "sk-中文", "m1", "en",
+        )
+    assert ei.value.status == 400 and ei.value.code == "translation_config"
+    for raw in (
+        "", "http://api.example.com/v1", "https://api.example.com:8443/v1",
+        "https://user:pass@api.example.com/v1", "https://api.example.com/v1?x=1",
+        "https://api.example.com/v1#frag",
+    ):
+        with pytest.raises(translate.TranslateError) as ei:
+            translate.normalize_custom_endpoint(raw)
+        assert ei.value.status == 400 and ei.value.code == "translation_config"
+
+    calls: list = []
+    tr = translate.OpenAICompatibleTranslator(
+        "https://api.deepseek.com/v1/", "sk-test", "deepseek-chat", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_openai_connector(calls),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    assert tr.translate(" ") == "" and calls == []
+    assert tr.translate("你好") == "T:你好"
+    assert len(calls) == 1
+    target, method, headers, payload, timeout = calls[0]
+    assert target.host == "api.deepseek.com" and target.path == "/v1/chat/completions" and target.port == 443
+    assert method == "POST" and headers["Authorization"] == "Bearer sk-test"
+    assert headers["Content-Type"].startswith("application/json")
+    assert payload["model"] == "deepseek-chat" and payload["stream"] is False
+    system = payload["messages"][0]["content"]
+    assert "英语" in system and "multiple lines" not in system
+    assert payload["messages"][-1]["content"] == "你好"
+    assert (tr.usage_chars, tr.usage_requests) == (2, 1)
+
+
+def test_openai_compatible_parsing_errors_and_usage():
+    def content_list(target, method, headers, body, timeout):
+        return (200, json.dumps({"choices": [{"message": {"content": [
+            {"type": "text", "text": "A"}, {"type": "text", "text": "B"},
+        ]}}]}).encode(), {})
+
+    tr = translate.OpenAICompatibleTranslator(
+        "https://api.example.com/v1", "", "m1", "zh",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=content_list, min_interval=0, sleep=lambda seconds: None,
+    )
+    assert tr.translate("hi") == "AB"
+    assert (tr.usage_chars, tr.usage_requests) == (2, 1)
+
+    def make(status, body: bytes):
+        return translate.OpenAICompatibleTranslator(
+            "https://api.example.com/v1", "sk-x", "m1", "zh",
+            resolver=lambda host, port: ["93.184.216.34"],
+            connector=lambda target, method, headers, body_, timeout: (status, body, {}),
+            min_interval=0, sleep=lambda seconds: None,
+        )
+
+    cases = [
+        ((401, b'{"error":{"message":"bad key"}}'), 400, "translation_auth"),
+        ((403, b'{"error":{"message":"forbidden"}}'), 400, "translation_auth"),
+        ((429, b'{"error":{"message":"rate"}}'), 429, "translation_rate_limit"),
+        ((404, b'{"error":{"message":"model not found"}}'), 400, "translation_config"),
+        ((400, b'{"error":{"message":"insufficient quota"}}'), 502, "translation_quota"),
+        ((302, b""), 502, "translation_redirect"),
+        ((500, b"gateway oops"), 502, "translation_error"),
+        ((200, b"not json"), 502, "translation_response"),
+        ((200, json.dumps({"choices": []}).encode()), 502, "translation_empty"),
+        ((200, json.dumps({"error": {"message": "bad model"}}).encode()), 502, "translation_error"),
+    ]
+    for resp, status, code in cases:
+        bad = make(*resp)
+        with pytest.raises(translate.TranslateError) as ei:
+            bad.translate("hello")
+        assert ei.value.status == status and ei.value.code == code
+        assert (bad.usage_chars, bad.usage_requests) == (0, 0)
+
+
+def test_openai_compatible_batch_lines_fallback_and_no_auth_header():
+    calls: list = []
+    tr = translate.OpenAICompatibleTranslator(
+        "https://api.example.com/v1", "", "m1", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_openai_connector(calls), min_interval=0, sleep=lambda seconds: None,
+    )
+    assert tr.translate_lines(["你好", "世界"]) == ["T:你好", "T:世界"]
+    assert len(calls) == 1
+    target, method, headers, payload, timeout = calls[0]
+    assert payload["messages"][-1]["content"] == "你好\n世界"
+    assert "multiple lines" in payload["messages"][0]["content"]
+    assert "Authorization" not in headers
+    assert (tr.usage_chars, tr.usage_requests) == (5, 1)
+
+    def mismatch(text: str):
+        return "only one" if "\n" in text else ("T:" + text)
+
+    calls2: list = []
+    tr2 = translate.OpenAICompatibleTranslator(
+        "https://api.example.com/v1", "sk-x", "m1", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_openai_connector(calls2, responder=mismatch),
+        min_interval=0, sleep=lambda seconds: None,
+    )
+    assert tr2.translate_lines(["a", "b"]) == ["T:a", "T:b"]
+    assert len(calls2) == 3  # 批量行数不匹配后逐行回退
+    assert (tr2.usage_chars, tr2.usage_requests) == (5, 3)
+
+
+def test_custom_provider_settings_translation_and_usage_isolation(service):
+    svc = service
+    svc.translate_interval = 0
+    svc.translate_sleep = lambda seconds: None
+    calls: list = []
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = _openai_connector(calls)
+    status = svc.translation_status()
+    assert [p["id"] for p in status["providers"]] == ["baidu", "custom"]
+    assert status["provider"] == "baidu" and status["configured"] is False
+
+    saved = svc.save_translation_settings({
+        "provider": "custom",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "key": "sk-secret",
+        "target_lang": "en",
+    })
+    assert saved["provider"] == "custom" and saved["provider_label"] == "自选平台（OpenAI 兼容）"
+    assert saved["configured"] is True and saved["has_key"] is True and saved["from_env"] is False
+    assert saved["base_url"] == "https://api.deepseek.com/v1/chat/completions"
+    assert saved["model"] == "deepseek-chat"
+    assert "sk-secret" not in json.dumps(saved, ensure_ascii=False)
+    custom = next(p for p in saved["providers"] if p["id"] == "custom")
+    assert custom["configured"] is True and custom["has_key"] is True
+    assert custom["base_url"].endswith("/v1/chat/completions") and custom["model"] == "deepseek-chat"
+    enc = svc.db.get_meta(svc.TRANSLATE_CUSTOM_SECRET_KEY, "")
+    assert enc.startswith("v1:") and "sk-secret" not in enc and svc.crypto.decrypt(enc) == "sk-secret"
+    assert saved["usage"]["provider"] == "custom" and saved["usage"]["month_quota"] == 0
+
+    aid = add_account(svc)["id"]
+    mid = _ingest(svc, aid, "自定义测试", "自定义正文")
+    res = svc.translate_message(mid)
+    assert res["ok"] is True and res["provider"] == "custom"
+    assert res["provider_label"] == "自选平台（OpenAI 兼容）"
+    assert res["subject"] == "T:自定义测试" and res["body_text"] == "T:自定义正文"
+    assert len(calls) == 2 and calls[0][2]["Authorization"] == "Bearer sk-secret"
+    assert calls[0][0].host == "api.deepseek.com" and calls[0][0].path == "/v1/chat/completions"
+    cached = svc.translate_message(mid)
+    assert cached["cached"] is True and len(calls) == 2
+    row = svc.db.query_one(
+        "SELECT * FROM message_translations WHERE message_id=? AND provider='custom' AND target_lang='en'",
+        (mid,),
+    )
+    assert row is not None and row["subject"] == "T:自定义测试"
+    usage = svc.translation_status()["usage"]
+    assert usage["month_chars"] == sum(len(c[3]["messages"][-1]["content"]) for c in calls)
+    assert usage["month_requests"] == 2 and usage["total_requests"] == 2
+
+    # 切换回百度：使用独立缓存与独立用量，缺凭据时不会复用自选平台结果。
+    back = svc.save_translation_settings({"provider": "baidu"})
+    assert back["provider"] == "baidu" and back["configured"] is False
+    assert back["usage"]["month_chars"] == 0 and back["usage"]["total_requests"] == 0
+    with pytest.raises(ApiError):
+        svc.translate_message(mid)
+
+    svc.save_translation_settings({"provider": "custom"})
+    again = svc.translate_message(mid)
+    assert again["cached"] is True and again["provider"] == "custom" and len(calls) == 2
+
+    # 清理自定义密钥后仍保留接口配置，但状态为未配置密钥（连接可无鉴权）。
+    cleared = svc.save_translation_settings({"provider": "custom", "clear_key": True})
+    assert cleared["configured"] is True and cleared["has_key"] is False
+    assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_SECRET_KEY, "") == ""
+    svc.config.translate_monthly_quota = 120000
+    assert svc.translation_status()["usage"]["month_quota"] == 120000
+
+
+def test_custom_provider_validation_and_env_override(tmp_path):
+    svc = MailService(make_config(tmp_path))
+    try:
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"provider": "custom", "base_url": "http://bad.example", "model": "m"})
+        assert ei.value.status == 400 and "HTTPS" in str(ei.value)
+        with pytest.raises(ApiError):
+            svc.save_translation_settings({"provider": "custom", "base_url": "https://api.example.com/v1"})
+        with pytest.raises(ApiError):
+            svc.save_translation_settings({"provider": "bogus"})
+        with pytest.raises(ApiError):
+            svc.save_translation_settings({"provider": "custom", "base_url": "https://a.example/v1", "model": "m", "key": "k", "clear_key": True})
+        saved = svc.save_translation_settings({"provider": "custom", "base_url": "https://a.example/v1", "model": "m"})
+        assert saved["configured"] is True and saved["has_key"] is False
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"provider": "custom", "base_url": "https://a.example/v1", "model": None})
+        assert "模型" in str(ei.value)
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({
+                "provider": "custom", "base_url": "https://a.example/v1", "model": "m", "key": "sk-中文",
+            })
+        assert "API Key" in str(ei.value)
+    finally:
+        svc.db.close()
+
+    svc2 = MailService(make_config(
+        tmp_path / "env",
+        translate_provider="custom",
+        translate_api_url="https://api.example.com/v1",
+        translate_model="env-model",
+        translate_api_key="env-key",
+        translate_monthly_quota=90000,
+    ))
+    try:
+        st = svc2.translation_status()
+        assert st["provider"] == "custom" and st["provider_from_env"] is True
+        assert st["configured"] is True and st["from_env"] is True
+        assert st["base_url"] == "https://api.example.com/v1/chat/completions"
+        assert st["model"] == "env-model" and st["usage"]["month_quota"] == 90000
+        with pytest.raises(ApiError) as ei:
+            svc2.save_translation_settings({
+                "provider": "custom", "base_url": "https://other.example/v1", "model": "other",
+            })
+        assert "环境变量" in str(ei.value)
+        with pytest.raises(ApiError) as ei:
+            svc2.save_translation_settings({"provider": "baidu"})
+        assert "XMAIL_TRANSLATE_PROVIDER" in str(ei.value)
+        assert svc2.save_translation_settings({"target_lang": "jp"})["target_lang"] == "jp"
+    finally:
+        svc2.db.close()
+
+
+def test_translate_env_config_parsing(tmp_path, monkeypatch):
+    from xmail.config import Config
+
+    for name in (
+        "XMAIL_TRANSLATE_PROVIDER", "XMAIL_TRANSLATE_API_URL", "XMAIL_TRANSLATE_MODEL",
+        "XMAIL_TRANSLATE_API_KEY", "XMAIL_TRANSLATE_MONTHLY_QUOTA",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cfg = Config.from_env(tmp_path)
+    assert cfg.translate_provider == "" and cfg.translate_api_url == "" and cfg.translate_model == ""
+    assert cfg.translate_api_key == "" and cfg.translate_monthly_quota == 0
+    assert cfg.translation_monthly_quota("custom") == 0
+
+    monkeypatch.setenv("XMAIL_TRANSLATE_PROVIDER", "CUSTOM")
+    monkeypatch.setenv("XMAIL_TRANSLATE_API_URL", " https://api.example.com/v1 ")
+    monkeypatch.setenv("XMAIL_TRANSLATE_MODEL", "m1")
+    monkeypatch.setenv("XMAIL_TRANSLATE_API_KEY", "k1")
+    monkeypatch.setenv("XMAIL_TRANSLATE_MONTHLY_QUOTA", "120000")
+    cfg = Config.from_env(tmp_path)
+    assert cfg.translate_provider == "custom" and cfg.translate_api_url == "https://api.example.com/v1"
+    assert cfg.translate_model == "m1" and cfg.translate_api_key == "k1"
+    assert cfg.translate_monthly_quota == 120000 and cfg.translation_monthly_quota("custom") == 120000
+    monkeypatch.setenv("XMAIL_TRANSLATE_MONTHLY_QUOTA", "bogus")
+    assert Config.from_env(tmp_path).translate_monthly_quota == 0
+    monkeypatch.setenv("XMAIL_TRANSLATE_MONTHLY_QUOTA", "-5")
+    assert Config.from_env(tmp_path).translation_monthly_quota("custom") == 0
+
+
+def test_translation_http_custom_provider(tmp_path):
+    env = _start_web(tmp_path)
+    try:
+        svc = env.service
+        svc.translate_interval = 0
+        svc.translate_sleep = lambda seconds: None
+        calls: list = []
+        svc.net_resolver = lambda host, port: ["93.184.216.34"]
+        svc.net_connector = _openai_connector(calls)
+        aid = add_account(svc)["id"]
+        mid = _ingest(svc, aid, "HTTP 自选", "HTTP 自选正文")
+        base = env.base
+        s = requests.Session()
+        s.headers.update({"Connection": "close"})
+
+        data = s.get(base + "/api/settings/translation").json()
+        assert [p["id"] for p in data["providers"]] == ["baidu", "custom"]
+        assert data["provider"] == "baidu"
+
+        r = s.put(base + "/api/settings/translation", json={
+            "provider": "custom",
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "key": "sk-http",
+            "target_lang": "en",
+        })
+        assert r.status_code == 200
+        saved = r.json()
+        assert saved["provider"] == "custom" and saved["configured"] is True
+        assert "sk-http" not in r.text
+        assert s.get(base + "/api/settings/translation").json()["base_url"].endswith("/v1/chat/completions")
+
+        first = s.post(base + f"/api/messages/{mid}/translate", json={})
+        assert first.status_code == 200
+        body = first.json()
+        assert body["ok"] is True and body["provider"] == "custom" and body["cached"] is False
+        assert body["provider_label"] == "自选平台（OpenAI 兼容）"
+        assert body["subject"] == "T:HTTP 自选" and "T:HTTP 自选正文" in body["body_text"]
+        assert len(calls) == 2 and calls[0][2]["Authorization"] == "Bearer sk-http"
+        second = s.post(base + f"/api/messages/{mid}/translate", json={}).json()
+        assert second["cached"] is True and len(calls) == 2
+        usage = s.get(base + "/api/settings/translation").json()["usage"]
+        assert usage["provider"] == "custom" and usage["month_requests"] == 2
     finally:
         _stop_web(env)
