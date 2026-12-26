@@ -15,7 +15,7 @@
 - **即时提醒**：页面通过 SSE 实时接收同步完成与数据变更事件并自动刷新列表、计数与规则；前端操作保持乐观更新，SSE 不可用时仍由定时轮询兜底。
 - **外观与提醒**：浅色 / 深色 / 跟随系统主题（首屏无闪烁），页面打开时的新邮件桌面通知（需在设置中授权），未读数量 favicon 角标与标签页标题计数。
 - **安全渲染**：HTML 邮件经白名单清洗后在沙箱 iframe 中展示；远程图片默认加载并支持 `cid:` 内嵌图片；附件支持图片 / PDF / 文本在线预览、多附件打包 ZIP 下载、导出 `.eml` 与按当前主题打印；正文按需加载，纯文本或无自带配色的正文随当前主题渲染，自带配色/背景的 HTML 邮件在深色主题下保持原设计。
-- **邮件翻译**：支持百度翻译 API 与自选 OpenAI 兼容翻译平台，在「设置 → 邮件翻译」切换平台并配置凭据与目标语言（简体中文、繁体中文、英语、日语、韩语、法语、德语、西班牙语、俄语）。自选平台可填写 HTTPS 接口地址（内网 HTTP 需显式放行）、模型与 API Key（也可用环境变量配置）。阅读器按需点击「翻译」后展示译文主题与译文正文（HTML 邮件保留原排版、图片与链接，仅替换文本节点），可一键在原文 / 译文间切换；译文与本地字符用量按平台分别缓存、分别统计，缓存随「邮件 + 平台 + 目标语言 + 源内容哈希」失效，正文超过 20,000 字时只翻译前部并明确提示。设置页展示当前平台的本月用量进度条（按北京时间统计成功请求的源字符数与请求次数，缓存命中不计；百度默认按标准版 5 万字符/月估算，自选平台默认未设额度，可用环境变量指定，仅供参考而不代表平台官方余额）。
+- **邮件翻译**：支持百度翻译 API 与自选 OpenAI / Anthropic 兼容翻译平台，在「设置 → 邮件翻译」切换平台并配置凭据与目标语言（简体中文、繁体中文、英语、日语、韩语、法语、德语、西班牙语、俄语）。自选平台可选择接口协议（OpenAI 兼容 / Anthropic 兼容）、填写 HTTPS 接口地址（内网 HTTP 需显式放行）、模型与 API Key（也可用环境变量配置）。阅读器按需点击「翻译」后展示译文主题与译文正文（HTML 邮件保留原排版、图片与链接，仅替换文本节点），可一键在原文 / 译文间切换；译文与本地字符用量按平台分别缓存、分别统计，缓存随「邮件 + 平台 + 目标语言 + 源内容哈希」失效，正文超过 20,000 字时只翻译前部并明确提示。设置页展示当前平台的本月用量进度条（按北京时间统计成功请求的源字符数与请求次数，缓存命中不计；百度默认按标准版 5 万字符/月估算，自选平台默认未设额度，可用环境变量指定，仅供参考而不代表平台官方余额）。
 - **远程图片隐私**：在「设置 → 外观与偏好」选择始终加载、询问或全部阻止，并按发件地址维护白名单；隐私模式下阅读器显示被阻止的远程资源数量，可选择本次显示或始终允许该发件地址；服务端在详情与打印输出中一并改写图片、响应式图片、视频封面、样式背景与外链 SVG 引用。
 - **智能分类**：启发式识别验证码（并提取验证码）、账单、通知、推广、社交、重要，共六类；推广识别需出现明确营销文案或来自群发营销发件人，退订链接与 List-Unsubscribe 等群发头本身不视为推广；标记为「推广」的邮件不显示在收件箱 / 未读 / 星标 / 有附件等主视图（侧栏计数、账户计数、会话与新邮件提醒同样排除），仍可在「推广」分类中查看与整理。
 - **多账户发信**：富文本/纯文本撰写、回复/全部回复/转发（带引用，可勾选附带原邮件附件）、抄送密送、附件上传（并发 2）、SMTP 发送并保存本地已发送副本（下次同步按 Message-ID 去重合并）；发送前 5 秒可撤销，草稿自动保存在本机浏览器，支持签名与收件人自动补全。
@@ -70,7 +70,8 @@ python app.py
 | `XMAIL_BAIDU_APP_ID` / `XMAIL_BAIDU_KEY` | 空 | 百度翻译 API 凭据（也可在「设置 → 邮件翻译」中填写）；密钥加密保存，环境变量优先且设置页不再允许修改凭据 |
 | `XMAIL_BAIDU_MONTHLY_QUOTA` | `50000` | 百度翻译本地本月用量进度条使用的每月字符额度估算（默认标准版 5 万字符/月，个人认证高级版为 100 万）；仅用于页面进度展示，不改变实际 API 限额 |
 | `XMAIL_TRANSLATE_PROVIDER` | 空 | 默认翻译平台：`baidu` 或 `custom`；留空则使用设置页中选择的平台。设置后锁定平台切换（设置页仍可管理目标语言） |
-| `XMAIL_TRANSLATE_API_URL` / `XMAIL_TRANSLATE_MODEL` / `XMAIL_TRANSLATE_API_KEY` | 空 | 自选 OpenAI 兼容翻译平台的接口地址、模型与 API Key；环境变量优先于设置页，任一变量设置后页面不再允许修改该平台配置 |
+| `XMAIL_TRANSLATE_PROTOCOL` | 空 | 自选平台接口协议：`openai` 或 `anthropic`；留空则使用设置页中选择的协议。设置后锁定协议切换 |
+| `XMAIL_TRANSLATE_API_URL` / `XMAIL_TRANSLATE_MODEL` / `XMAIL_TRANSLATE_API_KEY` | 空 | 自选翻译平台的接口地址、模型与 API Key；环境变量优先于设置页，任一变量设置后页面不再允许修改该平台凭据与地址（未设置 `XMAIL_TRANSLATE_PROTOCOL` 时仍可在设置页切换协议） |
 | `XMAIL_TRANSLATE_MONTHLY_QUOTA` | `0` | 自选翻译平台本地本月用量进度条的每月字符额度；`0` 表示未设置额度（页面不显示进度条） |
 | `XMAIL_LOG_LEVEL` | `INFO` | 日志级别 |
 | `XMAIL_NET_ALLOW_HOSTS` | 空 | 出站网络护栏显式放行内网的精确域名列表（逗号分隔，以 `.` 开头表示后缀），仅由运维配置 |
@@ -137,13 +138,13 @@ docker compose up -d
 4. 若返回「当前服务器 IP 不在百度翻译允许范围内」，请到百度翻译开放平台检查应用的 IP 白名单设置；若提示额度不足或频率受限，请降低操作频率或查看平台账户额度。
 5. 「设置 → 邮件翻译」中的本地字符用量按北京时间（UTC+8）统计本机实际成功发往百度翻译的源字符数与请求次数：缓存命中、失败请求和 HTML 标签不计入，批量请求包含换行符；该数字仅供本地参考，不代表百度官方余额或控制台账单。本月进度条默认按百度标准版免费额度 50,000 字符/月估算，若账户为个人/企业认证或其他额度，可用 `XMAIL_BAIDU_MONTHLY_QUOTA` 调整显示基准。
 
-### 配置自选翻译平台（OpenAI 兼容）
+### 配置自选翻译平台（OpenAI / Anthropic 兼容）
 
-1. 在「设置 → 邮件翻译」将翻译平台切换为「自选平台（OpenAI 兼容）」，填写接口地址、模型与 API Key（API Key 可留空，但多数平台需要），选择目标语言并保存。
-2. 接口地址支持 `https://`（默认 443 端口）与 `http://`；不能包含用户名 / 密码、查询串或片段；若未写路径，会自动补全为 `/v1/chat/completions`，路径以 `/chat/completions` 结尾时按原样使用。例如 `https://api.deepseek.com/v1`、`https://api.openai.com/v1`、`https://dashscope.aliyuncs.com/compatible-mode/v1`，或自建兼容网关（如 `http://192.168.1.10:3425`，HTTP 需显式放行且可使用自定义端口）。
-3. 服务端以 `POST <接口地址>` 发送 JSON（`model`、`messages`、`stream: false`），有 API Key 时附带 `Authorization: Bearer <密钥>`；兼容返回 `choices[0].message.content`（字符串或内容数组）的 Chat Completions 响应。API Key 以 AES-256-GCM 加密保存，保存后不回显。
-4. 也可用环境变量配置：`XMAIL_TRANSLATE_PROVIDER=custom`、`XMAIL_TRANSLATE_API_URL`、`XMAIL_TRANSLATE_MODEL`、`XMAIL_TRANSLATE_API_KEY`；任一自选平台环境变量设置后，该平台凭据区由环境变量接管，设置页不再允许修改。设置 `XMAIL_TRANSLATE_PROVIDER` 后平台切换被锁定为环境变量指定的平台。
-5. 自选平台的本地用量独立统计，默认未设额度、不显示月度进度条；设置 `XMAIL_TRANSLATE_MONTHLY_QUOTA` 后按该字符数额度展示进度条。切换平台不会复用另一平台的译文缓存。若接口位于内网或使用 HTTP，需要运维通过 `XMAIL_NET_ALLOW_HOSTS` 或 `XMAIL_NET_ALLOW_CIDRS` 显式放行；HTTPS 仍仅允许 443 端口，HTTP 仅允许访问显式放行列表内的主机/CIDR，API Key 会以明文经该链路发送，请仅在可信网络使用。
+1. 在「设置 → 邮件翻译」将翻译平台切换为「自选平台」，选择接口协议（OpenAI 兼容 / Anthropic 兼容），填写接口地址、模型与 API Key（API Key 可留空，但多数平台需要），选择目标语言并保存。
+2. 接口地址支持 `https://`（默认 443 端口）与 `http://`；不能包含用户名 / 密码、查询串或片段；若未写路径，会自动补全为 `/v1/chat/completions`（OpenAI）或 `/v1/messages`（Anthropic）；若粘贴了另一协议的完整路径，会替换为当前协议的标准路径。例如 `https://api.deepseek.com/v1`、`https://api.openai.com/v1`、`https://api.anthropic.com`，或自建兼容网关（如 `http://192.168.1.10:3425`，HTTP 需显式放行且可使用自定义端口）。
+3. OpenAI 兼容：服务端以 `POST <接口地址>` 发送 JSON（`model`、`messages`、`stream: false`），有 API Key 时附带 `Authorization: Bearer <密钥>`；兼容返回 `choices[0].message.content`（字符串或内容数组）的 Chat Completions 响应。Anthropic 兼容：以 `POST <接口地址>` 发送 JSON（`model`、`max_tokens`、`system`、`messages`），有 API Key 时附带 `x-api-key` 与 `anthropic-version: 2023-06-01`；兼容返回 `content` 文本块数组的 Messages 响应（忽略 `thinking` 等非文本块），`stop_reason: refusal` 视为拒绝翻译。API Key 以 AES-256-GCM 加密保存，保存后不回显。
+4. 也可用环境变量配置：`XMAIL_TRANSLATE_PROVIDER=custom`、`XMAIL_TRANSLATE_PROTOCOL`、`XMAIL_TRANSLATE_API_URL`、`XMAIL_TRANSLATE_MODEL`、`XMAIL_TRANSLATE_API_KEY`；任一自选平台凭据环境变量设置后，该平台凭据区由环境变量接管，设置页不再允许修改。设置 `XMAIL_TRANSLATE_PROVIDER` 后平台切换被锁定为环境变量指定的平台；设置 `XMAIL_TRANSLATE_PROTOCOL` 后协议切换被锁定。
+5. 自选平台的本地用量独立统计，默认未设额度、不显示月度进度条；设置 `XMAIL_TRANSLATE_MONTHLY_QUOTA` 后按该字符数额度展示进度条。切换平台或协议不会复用另一平台 / 协议的译文缓存。若接口位于内网或使用 HTTP，需要运维通过 `XMAIL_NET_ALLOW_HOSTS` 或 `XMAIL_NET_ALLOW_CIDRS` 显式放行；HTTPS 仍仅允许 443 端口，HTTP 仅允许访问显式放行列表内的主机/CIDR，API Key 会以明文经该链路发送，请仅在可信网络使用。
 6. 出错时页面会显示对应原因：401/403 为密钥无效，429 为频率或额度受限，404/400 多与接口地址、模型名或额度有关；请核对平台控制台与接口兼容性。
 
 ## 安全说明
@@ -153,7 +154,7 @@ docker compose up -d
 - **CSRF**：所有写操作校验 `Origin` 与 `Sec-Fetch-Site`；`Origin` 需匹配请求 `Host` 或已配置的对外地址（`XMAIL_PUBLIC_URL` / 设置中的回调基地址），以便 CDN 回源改写 `Host` 时仍可正常登录。
 - **出站请求护栏**：退订接口只接收邮件 ID 与方式，由服务端从已保存邮件头取目标地址，不接收客户端 URL；一键退订仅允许 HTTPS 443、无凭据、固定 POST 体，禁用代理与重定向，先解析校验目标 IP 再固定连接到已校验地址（防 DNS 重绑定），默认拒绝私网、回环、链路本地、组播与保留地址（仅运维可通过 `XMAIL_NET_ALLOW_HOSTS` / `XMAIL_NET_ALLOW_CIDRS` 显式放行），按邮件与全局限速，审计只记录目标主机、方式、状态与时间而不保存可能含令牌的完整地址。
 - **邮件内容隔离**：邮件 HTML 经白名单清洗（移除脚本、事件属性、iframe、表单、危险 URL 与 CSS），在 `sandbox` iframe 的 `srcdoc` 中渲染并附带严格 CSP；远程图片按隐私策略加载（默认加载，带 `referrerpolicy="no-referrer"`），隐私模式阻止未授权远程资源，详情与打印接口传 `images=0` 仍可返回占位图版本。
-- **第三方翻译边界**：翻译默认不联网，仅在用户点击阅读器的「翻译」按钮时，服务端才把邮件主题与正文文本（HTML 邮件仅发送文本节点，最多 20,000 字）发送到用户选择的翻译平台：百度固定接口走 HTTPS 443，或用户配置的 OpenAI 兼容接口（附 Bearer API Key）；公网地址建议使用 HTTPS 443，任何 HTTP 地址都必须由运维显式放行主机/CIDR（仅建议可信内网），且 API Key 会明文传输；不发送发件人、收件人、附件或登录凭据，不跟随重定向、不使用代理，且复用统一出站护栏（解析校验并固定公网 IP，自选内网接口需运维显式放行）。译文缓存保存在本机 SQLite，按平台与目标语言隔离，删除邮件时随外键级联清理。
+- **第三方翻译边界**：翻译默认不联网，仅在用户点击阅读器的「翻译」按钮时，服务端才把邮件主题与正文文本（HTML 邮件仅发送文本节点，最多 20,000 字）发送到用户选择的翻译平台：百度固定接口走 HTTPS 443，或用户配置的自选平台接口（OpenAI 兼容附 Bearer API Key，Anthropic 兼容附 `x-api-key` 与 `anthropic-version`）；公网地址建议使用 HTTPS 443，任何 HTTP 地址都必须由运维显式放行主机/CIDR（仅建议可信内网），且 API Key 会明文传输；不发送发件人、收件人、附件或登录凭据，不跟随重定向、不使用代理，且复用统一出站护栏（解析校验并固定公网 IP，自选内网接口需运维显式放行）。译文缓存保存在本机 SQLite，按平台与目标语言隔离，删除邮件时随外键级联清理。
 - **上传与路径**：附件上传限制单个 20 MB、总计 25 MB、最多 20 个，24 小时后自动清理；静态文件与原始邮件路径均做目录穿越校验。
 - **部署建议**：对外提供服务时请置于 HTTPS 反向代理之后，设置强 `XMAIL_PASSWORD` 与 `XMAIL_PUBLIC_URL`，并确保代理转发 `Host` 与 `X-Forwarded-Proto`。本应用为单用户设计，请勿作为多租户服务公开给不可信用户。
 
@@ -170,14 +171,14 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-测试覆盖 141 个用例，全部离线运行：
+测试覆盖 147 个用例，全部离线运行：
 
 - `tests/test_core.py`：加解密、IMAP 修改版 UTF-7、分类与验证码提取、HTML 清洗与 CSP、MIME 解析（含非 UTF-8 原始头清洗）、主题规范化与线程键、旧库迁移（含文件夹与规则表）、迁移版本表 / 快照 / 中断与回滚保护、落库去重。
 - `tests/test_features.py`：Reply-To 与退订头元数据、会话键重算、结构化查询与搜索索引（trigram / unicode61 / 损坏回退）、键集快照分页、标签与智能视图、规则 v2 预览与批量应用、发件人屏蔽、图片隐私策略、一键退订护栏与限速审计、稍后提醒与后台任务租约重试、相关 HTTP 接口。
 - `tests/test_imap_sync.py`：基于本机假 IMAP 服务器的首次/增量同步、文件夹归类、UIDVALIDITY 重置、标记同步、远端操作（STORE/MOVE 与批量 UID STORE）、服务器端删除同步、演示账户跳过。
 - `tests/test_smtp_send.py`：基于本机假 SMTP 服务器的发信、附件、回复头、转发附带原附件（跳过内嵌图片）、本地已发送副本、上传清理与校验。
 - `tests/test_oauth.py`：OAuth 授权 URL、state 生命周期、换取/刷新令牌、令牌缓存与轮换、错误处理（网络调用打桩）。
-- `tests/test_translate.py`：翻译文本分块与还原、百度翻译表单签名与响应解析、OpenAI 兼容自选平台端点规范化 / Bearer 鉴权 / 响应解析 / 批处理回退与错误映射、成功请求字符用量计数、凭据加密与环境变量覆盖、平台切换与用量 / 缓存隔离、旧百度译文缓存升级兼容、译文缓存与源内容失效、长正文截断、HTML 文本节点翻译（保留标签 / 图片 / 链接与跳过样式代码）、按北京时间日 / 月聚合、删除级联、设置与邮件翻译 HTTP 接口。
+- `tests/test_translate.py`：翻译文本分块与还原、百度翻译表单签名与响应解析、自选平台（OpenAI / Anthropic 兼容）端点规范化 / 鉴权头 / 响应解析 / 批处理回退与错误映射、协议切换与 URL 改写、成功请求字符用量计数、凭据加密与环境变量覆盖、平台 / 协议切换与用量 / 缓存隔离、旧百度译文缓存升级兼容、译文缓存与源内容失效、长正文截断、HTML 文本节点翻译（保留标签 / 图片 / 链接与跳过样式代码）、按北京时间日 / 月聚合、删除级联、设置与邮件翻译 HTTP 接口。
 - `tests/test_organize.py`：文件夹角色解析与移动、批量归档 / 垃圾邮件 / 移动 / 永久删除、过滤规则校验与执行（新邮件与应用到现有）、事件总线广播、附件 ZIP / `.eml` 导出 / 打印页面。
 - `tests/test_api.py`：静态资源（ETag / 304 / gzip / HEAD）与安全响应头、鉴权/CSRF/限速、账户与邮件 API、高级搜索与批量范围操作、会话聚合、联系人补全、按需主题正文、附件下载、上传、规则 API、SSE、OAuth 配置与回调。
 
@@ -194,7 +195,7 @@ xmail/
   imap_client.py        IMAP 连接、文件夹发现、拉取与操作
   smtp_client.py        SMTP 发信
   oauth.py              Google / Microsoft OAuth2
-  translate.py          翻译平台抽象、百度与 OpenAI 兼容 API 客户端、文本分块与错误映射
+  translate.py          翻译平台抽象、百度与 OpenAI / Anthropic 兼容 API 客户端、文本分块与错误映射
   parser.py             邮件解析、HTML 清洗、正文文档渲染
   meta.py               邮件元数据（Reply-To / 退订头）读取与旧邮件懒解析
   classifier.py         启发式分类与验证码提取
@@ -230,4 +231,4 @@ docker-compose.yml      自托管部署（ghcr.io/cloudcranes/x-mail）
 - 深色主题只作用于界面与纯文本/无自带配色的正文；自带配色或背景的 HTML 邮件（多数通知与营销邮件）保持发件人原设计（通常为浅色），不强制反色，以免深底深字或破坏版式。
 - 仅支持标准 IMAP/SMTP 的邮箱；仅提供 POP3/Exchange Web Service 的服务无法使用。
 - OAuth 登录需自行申请并配置 Google / Microsoft 应用凭据；未配置时 Gmail 仍可用应用专用密码登录，Outlook 无法登录。
-- 邮件翻译需自行申请百度翻译或兼容 OpenAI 的平台凭据并受其额度与频率限制；自选平台支持 Chat Completions 兼容接口，公网地址建议使用 HTTPS 443；HTTP 地址须运维显式放行主机/CIDR（API Key 明文传输，仅建议可信内网），默认拒绝私网 / 内网地址，不支持自定义鉴权方式或代理；HTML 译文逐文本节点翻译并保留原排版、图片与链接，可能出现断句或语序受原标签限制、`alt` 等属性不翻译；正文仅翻译前 20,000 字；按平台与目标语言分别缓存，不会自动翻译新邮件。
+- 邮件翻译需自行申请百度翻译或兼容 OpenAI / Anthropic 的平台凭据并受其额度与频率限制；自选平台支持 Chat Completions 或 Messages 兼容接口，公网地址建议使用 HTTPS 443；HTTP 地址须运维显式放行主机/CIDR（API Key 明文传输，仅建议可信内网），默认拒绝私网 / 内网地址，不支持自定义鉴权方式或代理；HTML 译文逐文本节点翻译并保留原排版、图片与链接，可能出现断句或语序受原标签限制、`alt` 等属性不翻译；正文仅翻译前 20,000 字；按平台与目标语言分别缓存，不会自动翻译新邮件。

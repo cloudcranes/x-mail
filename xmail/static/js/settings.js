@@ -1253,17 +1253,17 @@
     if (!providers.length) {
       providers.push(
         { id: 'baidu', label: '百度翻译', configured: false, has_key: false, from_env: false },
-        { id: 'custom', label: '自选平台（OpenAI 兼容）', configured: false, has_key: false, from_env: false }
+        { id: 'custom', label: '自选平台', configured: false, has_key: false, from_env: false }
       );
     }
     const providerById = {};
     providers.forEach((p) => { providerById[p.id] = p; });
     const activeInfo = providerById[activeProvider] || {
       id: activeProvider,
-      label: activeProvider === 'custom' ? '自选平台（OpenAI 兼容）' : '百度翻译',
+      label: activeProvider === 'custom' ? '自选平台' : '百度翻译',
       configured: false, has_key: false, from_env: false,
     };
-    const activeLabel = activeInfo.label || data.provider_label || (activeProvider === 'custom' ? '自选平台（OpenAI 兼容）' : '百度翻译');
+    const activeLabel = activeInfo.label || data.provider_label || (activeProvider === 'custom' ? '自选平台' : '百度翻译');
     const statusOf = (info) => {
       const item = info || {};
       return item.from_env
@@ -1304,22 +1304,40 @@
         : clearFoot(b, 'translation-clear-key')) +
       '</div>';
 
+    const protocolFromEnv = !!data.protocol_from_env;
+    const protocols = Array.isArray(data.protocols) && data.protocols.length
+      ? data.protocols
+      : [
+          { id: 'openai', label: 'OpenAI 兼容' },
+          { id: 'anthropic', label: 'Anthropic 兼容' },
+        ];
+    const activeProtocol = data.protocol === 'anthropic' ? 'anthropic' : 'openai';
+    let protocolOpts = '';
+    protocols.forEach((p) => {
+      const id = p && p.id ? String(p.id) : '';
+      if (!id) return;
+      protocolOpts += '<option value="' + esc(id) + '"' + (id === activeProtocol ? ' selected' : '') + '>' + esc((p && p.label) || id) + '</option>';
+    });
     const c = providerById.custom || {
-      id: 'custom', label: '自选平台（OpenAI 兼容）', configured: false, has_key: false, from_env: false,
+      id: 'custom', label: '自选平台', configured: false, has_key: false, from_env: false,
       base_url: data.base_url || '', model: data.model || '',
     };
     const cFromEnv = !!c.from_env;
     const cDis = cFromEnv ? ' disabled' : '';
     const customSection = '<div class="settings-oauth-section translation-provider-fields" data-provider="custom"' + (activeProvider === 'custom' ? '' : ' hidden') + '>' +
-      '<h5>' + I('languages', 'ic-sm') + ' 自选平台（OpenAI 兼容） ' + statusOf(c) + '</h5>' +
-      '<p class="help">填写任意 OpenAI 兼容的聊天补全接口，例如 DeepSeek、通义千问兼容模式、硅基流动或自建网关。公网接口建议使用 HTTPS 443；使用 HTTP 接口需由运维通过 XMAIL_NET_ALLOW_HOSTS / XMAIL_NET_ALLOW_CIDRS 显式放行并填写端口（API Key 将明文传输，仅建议可信内网）。密钥可留空用于无鉴权网关，加密保存且不再回显。</p>' +
-      '<label class="field-stack"><span>接口地址</span><input class="input" id="translation-base-url" type="text" placeholder="https://api.deepseek.com/v1" value="' + esc(c.base_url || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
+      '<h5>' + I('languages', 'ic-sm') + ' 自选平台（OpenAI / Anthropic 兼容） ' + statusOf(c) + '</h5>' +
+      '<p class="help">填写任意 OpenAI 或 Anthropic 兼容翻译接口，例如 DeepSeek、通义千问兼容模式、硅基流动、Anthropic 官方 API 或自建网关。OpenAI 兼容自动补全 /v1/chat/completions 并使用 Bearer 鉴权；Anthropic 兼容自动补全 /v1/messages 并使用 x-api-key 与 anthropic-version 请求头。公网接口建议使用 HTTPS 443；使用 HTTP 接口需由运维通过 XMAIL_NET_ALLOW_HOSTS / XMAIL_NET_ALLOW_CIDRS 显式放行并填写端口（API Key 将明文传输，仅建议可信内网）。密钥可留空用于无鉴权网关，加密保存且不再回显。</p>' +
       '<div class="form-grid-2">' +
-      '<label class="field-stack"><span>模型</span><input class="input" id="translation-model" type="text" placeholder="例如 deepseek-chat" value="' + esc(c.model || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
+      '<label class="field-stack"><span>接口协议</span><select class="input" id="translation-protocol"' + (protocolFromEnv ? ' disabled' : '') + '>' + protocolOpts + '</select></label>' +
+      '<label class="field-stack"><span>接口地址</span><input class="input" id="translation-base-url" type="text" placeholder="https://api.deepseek.com/v1 或 https://api.anthropic.com" value="' + esc(c.base_url || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
+      '</div>' +
+      '<div class="form-grid-2">' +
+      '<label class="field-stack"><span>模型</span><input class="input" id="translation-model" type="text" placeholder="deepseek-chat / claude-opus-5-5" value="' + esc(c.model || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
       '<label class="field-stack"><span>API Key</span><input class="input" id="translation-custom-key" type="' + PW_TYPE + '" placeholder="' + (c.has_key ? '已保存 · 留空则保持不变' : '可选 · 填写 API Key') + '" value="" autocomplete="new-' + PW_TYPE + '"' + cDis + '></label>' +
       '</div>' +
+      (protocolFromEnv ? '<p class="help" style="margin:10px 0 0">接口协议由环境变量 XMAIL_TRANSLATE_PROTOCOL 指定，不能在此修改。</p>' : '') +
       (cFromEnv
-        ? '<p class="help" style="margin:10px 0 0">当前配置来自服务器环境变量（XMAIL_TRANSLATE_API_URL / XMAIL_TRANSLATE_MODEL / XMAIL_TRANSLATE_API_KEY），界面中的修改不会生效。</p>'
+        ? '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（XMAIL_TRANSLATE_API_URL / XMAIL_TRANSLATE_MODEL / XMAIL_TRANSLATE_API_KEY），界面中的凭据修改不会生效；接口协议仍可切换（除非由 XMAIL_TRANSLATE_PROTOCOL 指定）。</p>'
         : clearFoot(c, 'translation-clear-key-custom')) +
       '</div>';
 
@@ -1350,7 +1368,7 @@
       const usageRemainText = usageMonthChars > usageQuota
         ? '已超出 ' + fmtUsage(usageMonthChars - usageQuota) + ' 字符'
         : '剩余 ' + fmtUsage(usageQuota - usageMonthChars) + ' 字符';
-      const quotaEnvName = activeProvider === 'custom' ? 'XMAIL_TRANSLATE_MONTHLY_QUOTA' : 'XMAIL_BAIDU_MONTHLY_QUOTA';
+      const quotaEnvName = activeProvider === 'baidu' ? 'XMAIL_BAIDU_MONTHLY_QUOTA' : 'XMAIL_TRANSLATE_MONTHLY_QUOTA';
       usageProgressHtml = '<div class="translation-usage-progress">' +
         '<div class="translation-usage-progress-head"><span>本月额度进度</span><strong>' + fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符 · ' + esc(usagePctLabel) + '</strong></div>' +
         '<div class="translation-usage-track" role="progressbar" aria-label="本月翻译字符用量" aria-valuemin="0" aria-valuemax="' + usageQuota + '" aria-valuenow="' + Math.min(usageMonthChars, usageQuota) + '" aria-valuetext="' + esc(fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符') + '">' +
@@ -1416,7 +1434,10 @@
     const providerLocked = !!data.provider_from_env;
     const langEl = $id('translation-target-lang');
     const lang = langEl ? langEl.value : data.target_lang;
+    const protocolEl = $id('translation-protocol');
+    const protocol = protocolEl && protocolEl.value ? protocolEl.value : (data.protocol || 'openai');
     const payload = { provider, target_lang: lang };
+    if (provider === 'custom') payload.protocol = protocol;
     if (provider === 'baidu' && !fromEnv) {
       const appEl = $id('translation-app-id');
       const keyEl = $id('translation-key');

@@ -314,6 +314,7 @@ class MailService:
     TRANSLATE_CUSTOM_URL_KEY = "translate.custom.url"
     TRANSLATE_CUSTOM_MODEL_KEY = "translate.custom.model"
     TRANSLATE_CUSTOM_SECRET_KEY = "translate.custom.key_enc"
+    TRANSLATE_CUSTOM_PROTOCOL_KEY = "translate.custom.protocol"
 
     def _translation_provider_from_env(self) -> bool:
         raw = str(getattr(self.config, "translate_provider", "") or "").strip().lower()
@@ -357,6 +358,19 @@ class MailService:
                 except ValueError:
                     key = ""
         return url, model, str(key or "").strip(), bool(env_url or env_model or env_key)
+
+    def _custom_translation_protocol_from_env(self) -> bool:
+        raw = str(getattr(self.config, "translate_protocol", "") or "").strip().lower()
+        return raw in translate_mod.CUSTOM_PROTOCOLS
+
+    def _custom_translation_protocol(self) -> str:
+        raw = str(getattr(self.config, "translate_protocol", "") or "").strip().lower()
+        if raw in translate_mod.CUSTOM_PROTOCOLS:
+            return raw
+        saved = str(self.get_preference(self.TRANSLATE_CUSTOM_PROTOCOL_KEY, "") or "").strip().lower()
+        if saved in translate_mod.CUSTOM_PROTOCOLS:
+            return saved
+        return translate_mod.DEFAULT_CUSTOM_PROTOCOL
 
     def _translation_credentials(self) -> tuple[str, str, bool]:
         return self._baidu_translation_credentials()
@@ -427,11 +441,14 @@ class MailService:
         }
         if provider == "custom":
             url, model, key, from_env = self._custom_translation_credentials()
-            shown_url, usable = self._custom_url_for_status(url)
+            protocol = self._custom_translation_protocol()
+            shown_url, usable = self._custom_url_for_status(url, protocol)
             entry.update({
                 "configured": bool(usable and model),
                 "has_key": bool(key),
                 "from_env": from_env,
+                "protocol": protocol,
+                "protocol_label": translate_mod.custom_protocol_label(protocol),
             })
             if include_app_id:
                 entry["base_url"] = shown_url
@@ -455,8 +472,9 @@ class MailService:
         ]
         active_entry = next((item for item in providers if item["id"] == active), providers[0])
         baidu_app_id, _, _ = self._baidu_translation_credentials()
+        protocol = self._custom_translation_protocol()
         custom_url, custom_model, _, _ = self._custom_translation_credentials()
-        shown_url, _ = self._custom_url_for_status(custom_url)
+        shown_url, _ = self._custom_url_for_status(custom_url, protocol)
         target_lang = self.translation_target_lang()
         out: dict[str, Any] = {
             "provider": active,
@@ -466,6 +484,10 @@ class MailService:
             "configured": bool(active_entry.get("configured")),
             "has_key": bool(active_entry.get("has_key")),
             "from_env": bool(active_entry.get("from_env")),
+            "protocol": protocol,
+            "protocol_label": translate_mod.custom_protocol_label(protocol),
+            "protocols": translate_mod.custom_protocol_options(),
+            "protocol_from_env": self._custom_translation_protocol_from_env(),
             "target_lang": target_lang,
             "target_label": translate_mod.language_label(target_lang),
             "languages": translate_mod.language_options(),
@@ -478,14 +500,26 @@ class MailService:
         return out
 
     @staticmethod
-    def _custom_url_for_status(raw: str) -> tuple[str, bool]:
+    def _custom_url_for_status(raw: str, protocol: str | None = None) -> tuple[str, bool]:
         raw = str(raw or "").strip()
         if not raw:
             return "", False
         try:
-            return translate_mod.normalize_custom_endpoint(raw), True
+            return translate_mod.normalize_custom_endpoint(
+                raw, protocol or translate_mod.DEFAULT_CUSTOM_PROTOCOL
+            ), True
         except translate_mod.TranslateError:
             return raw, False
+
+    def _convert_custom_translation_url(self, protocol: str) -> None:
+        raw = str(self.db.get_meta(self.TRANSLATE_CUSTOM_URL_KEY, "") or "").strip()
+        if not raw:
+            return
+        try:
+            normalized = translate_mod.normalize_custom_endpoint(raw, protocol)
+        except translate_mod.TranslateError:
+            return
+        self.db.set_meta(self.TRANSLATE_CUSTOM_URL_KEY, normalized)
 
     def _save_baidu_translation_credentials(self, data: dict[str, Any]) -> None:
         current_app, current_key, from_env = self._baidu_translation_credentials()
@@ -514,10 +548,13 @@ class MailService:
         if new_key:
             self.db.set_meta(self.TRANSLATE_SECRET_KEY, self.crypto.encrypt(new_key))
 
-    def _save_custom_translation_credentials(self, data: dict[str, Any]) -> None:
+    def _save_custom_translation_credentials(
+        self, data: dict[str, Any], protocol: str | None = None
+    ) -> None:
         current_url, current_model, current_key, from_env = self._custom_translation_credentials()
         if from_env:
             raise ApiError("当前自选翻译平台配置由环境变量提供，不能在此修改")
+        protocol = translate_mod.normalize_custom_protocol(protocol)
         clear = bool(data.get("clear_key"))
         raw_key = data.get("key")
         new_key = None if raw_key is None else str(raw_key).strip()
@@ -525,7 +562,7 @@ class MailService:
             raise ApiError("不能同时填写新密钥和清除密钥")
         raw_url = data.get("base_url") if "base_url" in data else current_url
         try:
-            next_url = translate_mod.normalize_custom_endpoint(str(raw_url or ""))
+            next_url = translate_mod.normalize_custom_endpoint(str(raw_url or ""), protocol)
         except translate_mod.TranslateError as exc:
             raise ApiError(exc.message, exc.status, exc.code) from None
         next_model = str((data.get("model") or "") if "model" in data else (current_model or "")).strip()
@@ -557,7 +594,16 @@ class MailService:
                 raise ApiError("不支持的目标语言")
             lang = raw
         current_provider = self._translation_provider()
+        current_protocol = self._custom_translation_protocol()
         provider = current_provider
+        protocol = current_protocol
+        if "protocol" in data:
+            raw_protocol = str(data.get("protocol") or "").strip().lower()
+            if raw_protocol not in translate_mod.CUSTOM_PROTOCOLS:
+                raise ApiError("不支持的翻译接口协议")
+            if self._custom_translation_protocol_from_env() and raw_protocol != current_protocol:
+                raise ApiError("翻译接口协议由环境变量 XMAIL_TRANSLATE_PROTOCOL 指定，不能在此修改")
+            protocol = raw_protocol
         if "provider" in data:
             raw_provider = str(data.get("provider") or "").strip().lower()
             if raw_provider not in translate_mod.PROVIDER_LABELS:
@@ -569,9 +615,15 @@ class MailService:
         if provider == "baidu" and any(k in data for k in ("app_id", "key", "clear_key")):
             self._save_baidu_translation_credentials(data)
         if provider == "custom" and any(k in data for k in ("base_url", "model", "key", "clear_key")):
-            self._save_custom_translation_credentials(data)
+            self._save_custom_translation_credentials(data, protocol=protocol)
+        elif provider == "custom" and protocol != current_protocol:
+            _, _, _, from_env = self._custom_translation_credentials()
+            if not from_env:
+                self._convert_custom_translation_url(protocol)
         if "provider" in data and provider != current_provider:
             self._set_preference_raw(self.TRANSLATE_PROVIDER_KEY, provider)
+        if "protocol" in data and protocol != current_protocol:
+            self._set_preference_raw(self.TRANSLATE_CUSTOM_PROTOCOL_KEY, protocol)
         if lang is not None:
             self._set_preference_raw(self.TRANSLATE_TARGET_KEY, lang)
         self.events.publish("change", {"scope": "translation"})
@@ -585,8 +637,14 @@ class MailService:
                 raise ApiError(
                     "请先在「设置 → 邮件翻译」中配置自选翻译平台", 400, "translation_not_configured"
                 )
+            protocol = self._custom_translation_protocol()
+            translator_cls = (
+                translate_mod.AnthropicCompatibleTranslator
+                if protocol == "anthropic"
+                else translate_mod.OpenAICompatibleTranslator
+            )
             try:
-                return translate_mod.OpenAICompatibleTranslator(
+                return translator_cls(
                     url, key, model, target_lang,
                     resolver=self.net_resolver, connector=self.net_connector, timeout=30.0,
                     min_interval=self.translate_interval, sleep=self.translate_sleep,

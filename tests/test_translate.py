@@ -700,7 +700,7 @@ def test_translation_http_settings_and_endpoint(tmp_path):
         _stop_web(env)
 
 
-# ---------------- 自选平台（OpenAI 兼容） ----------------
+# ---------------- 自选平台（OpenAI / Anthropic 兼容） ----------------
 def _openai_connector(calls: list, responder=None):
     def connector(target, method, headers, body, timeout):
         payload = json.loads(body.decode("utf-8"))
@@ -719,10 +719,34 @@ def _openai_connector(calls: list, responder=None):
     return connector
 
 
+def _anthropic_connector(calls: list, responder=None):
+    def connector(target, method, headers, body, timeout):
+        payload = json.loads(body.decode("utf-8"))
+        calls.append((target, method, dict(headers), payload, timeout))
+        text = payload["messages"][-1]["content"]
+        if responder:
+            content = responder(text)
+        else:
+            content = "\n".join("T:" + line for line in text.split("\n"))
+        if content is None:
+            return (200, b"{}", {"Content-Type": "application/json"})
+        if isinstance(content, tuple):
+            return (content[0], content[1], {"Content-Type": "application/json"})
+        data = {
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": content}],
+        }
+        return (200, json.dumps(data, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"})
+    return connector
+
+
 def test_openai_compatible_endpoint_and_request():
     assert translate.normalize_provider("CUSTOM") == "custom"
     assert translate.normalize_provider("bogus") == "baidu"
-    assert translate.provider_label("custom") == "自选平台（OpenAI 兼容）"
+    assert translate.provider_label("custom") == "自选平台"
     assert translate.normalize_custom_endpoint("https://api.deepseek.com") == "https://api.deepseek.com/v1/chat/completions"
     assert translate.normalize_custom_endpoint("https://api.deepseek.com/v1/") == "https://api.deepseek.com/v1/chat/completions"
     assert translate.normalize_custom_endpoint("https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/chat/completions"
@@ -939,6 +963,137 @@ def test_openai_compatible_batch_lines_fallback_and_no_auth_header():
     assert (tr2.usage_chars, tr2.usage_requests) == (5, 3)
 
 
+def test_anthropic_endpoint_and_request():
+    assert translate.normalize_custom_protocol("ANTHROPIC") == "anthropic"
+    assert translate.normalize_custom_protocol("bogus") == "openai"
+    assert translate.custom_protocol_label("anthropic") == "Anthropic 兼容"
+    assert translate.custom_protocol_options() == [
+        {"id": "openai", "label": "OpenAI 兼容"},
+        {"id": "anthropic", "label": "Anthropic 兼容"},
+    ]
+    assert translate.normalize_custom_endpoint("https://api.anthropic.com", "anthropic") == "https://api.anthropic.com/v1/messages"
+    assert translate.normalize_custom_endpoint("https://api.anthropic.com/v1/", "anthropic") == "https://api.anthropic.com/v1/messages"
+    assert translate.normalize_custom_endpoint("https://api.anthropic.com/v1/messages", "anthropic") == "https://api.anthropic.com/v1/messages"
+    assert translate.normalize_custom_endpoint("http://192.168.1.170:3425", "anthropic") == "http://192.168.1.170:3425/v1/messages"
+    assert translate.normalize_custom_endpoint("http://gw.example:8080/v1/chat/completions", "anthropic") == "http://gw.example:8080/v1/messages"
+    assert translate.normalize_custom_endpoint("https://api.example.com/v1/messages", "openai") == "https://api.example.com/v1/chat/completions"
+    with pytest.raises(translate.TranslateError) as ei:
+        translate.normalize_custom_endpoint("https://api.example.com", "bogus")
+    assert ei.value.status == 400 and ei.value.code == "translation_config"
+
+    calls: list = []
+    tr = translate.AnthropicCompatibleTranslator(
+        "https://api.anthropic.com", "sk-ant-test", "claude-opus-5-5", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_anthropic_connector(calls),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    assert tr.translate(" ") == "" and calls == []
+    assert tr.translate("你好") == "T:你好"
+    assert len(calls) == 1
+    target, method, headers, payload, timeout = calls[0]
+    assert target.host == "api.anthropic.com" and target.path == "/v1/messages" and target.port == 443
+    assert method == "POST"
+    assert headers["x-api-key"] == "sk-ant-test"
+    assert headers["anthropic-version"] == translate.ANTHROPIC_VERSION
+    assert headers["Content-Type"].startswith("application/json")
+    assert "Authorization" not in headers
+    assert payload["model"] == "claude-opus-5-5"
+    assert payload["max_tokens"] == translate.ANTHROPIC_MAX_TOKENS
+    assert payload["messages"] == [{"role": "user", "content": "你好"}]
+    assert "英语" in payload["system"] and "multiple lines" not in payload["system"]
+    assert (tr.usage_chars, tr.usage_requests) == (2, 1)
+    assert tr.cache_identity.startswith("anthropic\0https://api.anthropic.com/v1/messages\0")
+
+
+def test_anthropic_parsing_errors_and_usage():
+    def blocks(target, method, headers, body, timeout):
+        return (200, json.dumps({"content": [
+            {"type": "thinking", "thinking": "隐藏思考"},
+            {"type": "text", "text": "A"},
+            {"type": "text", "text": "B"},
+        ]}).encode(), {})
+
+    tr = translate.AnthropicCompatibleTranslator(
+        "https://api.anthropic.com", "k", "m", "zh",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=blocks, min_interval=0, sleep=lambda seconds: None,
+    )
+    assert tr.translate("hi") == "AB"
+    assert (tr.usage_chars, tr.usage_requests) == (2, 1)
+
+    def make(status, body: bytes):
+        return translate.AnthropicCompatibleTranslator(
+            "https://api.anthropic.com", "sk-ant", "m", "zh",
+            resolver=lambda host, port: ["93.184.216.34"],
+            connector=lambda target, method, headers, body_, timeout: (status, body, {}),
+            min_interval=0, sleep=lambda seconds: None,
+        )
+
+    cases = [
+        ((401, b'{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'), 400, "translation_auth"),
+        ((403, b'{"type":"error","error":{"type":"permission_error","message":"forbidden"}}'), 400, "translation_auth"),
+        ((429, b'{"type":"error","error":{"type":"rate_limit_error","message":"rate"}}'), 429, "translation_rate_limit"),
+        ((404, b'{"type":"error","error":{"type":"not_found_error","message":"model not found"}}'), 400, "translation_config"),
+        ((400, b'{"type":"error","error":{"type":"invalid_request_error","message":"credit balance is too low"}}'), 502, "translation_quota"),
+        ((302, b""), 502, "translation_redirect"),
+        ((500, b"gateway oops"), 502, "translation_error"),
+        ((200, b"not json"), 502, "translation_response"),
+        ((200, json.dumps({"content": []}).encode()), 502, "translation_empty"),
+        ((200, json.dumps({"type": "error", "error": {"type": "api_error", "message": "bad model"}}).encode()), 502, "translation_error"),
+        ((200, json.dumps({"content": [], "stop_reason": "refusal"}).encode()), 502, "translation_refused"),
+    ]
+    for resp, status, code in cases:
+        bad = make(*resp)
+        with pytest.raises(translate.TranslateError) as ei:
+            bad.translate("hello")
+        assert ei.value.status == status and ei.value.code == code
+        assert (bad.usage_chars, bad.usage_requests) == (0, 0)
+
+
+def test_anthropic_batch_lines_and_no_auth_header():
+    calls: list = []
+    tr = translate.AnthropicCompatibleTranslator(
+        "https://api.anthropic.com", "", "m", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_anthropic_connector(calls), min_interval=0, sleep=lambda seconds: None,
+    )
+    assert tr.translate_lines(["你好", "世界"]) == ["T:你好", "T:世界"]
+    assert len(calls) == 1
+    target, method, headers, payload, timeout = calls[0]
+    assert payload["messages"][-1]["content"] == "你好\n世界"
+    assert "multiple lines" in payload["system"]
+    assert "x-api-key" not in headers
+    assert (tr.usage_chars, tr.usage_requests) == (5, 1)
+
+
+def test_anthropic_http_requires_explicit_allowlist(monkeypatch):
+    monkeypatch.delenv("XMAIL_NET_ALLOW_HOSTS", raising=False)
+    monkeypatch.delenv("XMAIL_NET_ALLOW_CIDRS", raising=False)
+    calls: list = []
+    tr = translate.AnthropicCompatibleTranslator(
+        "http://192.168.1.170:3425", "sk-local", "group/deepseek", "en",
+        resolver=lambda host, port: ["192.168.1.170"],
+        connector=_anthropic_connector(calls), min_interval=0, sleep=lambda seconds: None,
+    )
+    with pytest.raises(translate.TranslateError) as ei:
+        tr.translate("你好")
+    assert ei.value.status == 502 and ei.value.code == "translation_blocked"
+    assert "显式放行" in str(ei.value) and calls == []
+    assert (tr.usage_chars, tr.usage_requests) == (0, 0)
+
+    monkeypatch.setenv("XMAIL_NET_ALLOW_HOSTS", "192.168.1.170")
+    assert tr.translate("你好") == "T:你好"
+    assert len(calls) == 1
+    target, method, headers, payload, timeout = calls[0]
+    assert target.scheme == "http" and target.host == "192.168.1.170"
+    assert target.port == 3425 and target.path == "/v1/messages"
+    assert target.host_header == "192.168.1.170:3425"
+    assert headers["x-api-key"] == "sk-local"
+    assert headers["anthropic-version"] == translate.ANTHROPIC_VERSION
+
+
 def test_custom_provider_settings_translation_and_usage_isolation(service):
     svc = service
     svc.translate_interval = 0
@@ -957,7 +1112,7 @@ def test_custom_provider_settings_translation_and_usage_isolation(service):
         "key": "sk-secret",
         "target_lang": "en",
     })
-    assert saved["provider"] == "custom" and saved["provider_label"] == "自选平台（OpenAI 兼容）"
+    assert saved["provider"] == "custom" and saved["provider_label"] == "自选平台"
     assert saved["configured"] is True and saved["has_key"] is True and saved["from_env"] is False
     assert saved["base_url"] == "https://api.deepseek.com/v1/chat/completions"
     assert saved["model"] == "deepseek-chat"
@@ -973,7 +1128,7 @@ def test_custom_provider_settings_translation_and_usage_isolation(service):
     mid = _ingest(svc, aid, "自定义测试", "自定义正文")
     res = svc.translate_message(mid)
     assert res["ok"] is True and res["provider"] == "custom"
-    assert res["provider_label"] == "自选平台（OpenAI 兼容）"
+    assert res["provider_label"] == "自选平台"
     assert res["subject"] == "T:自定义测试" and res["body_text"] == "T:自定义正文"
     assert len(calls) == 2 and calls[0][2]["Authorization"] == "Bearer sk-secret"
     assert calls[0][0].host == "api.deepseek.com" and calls[0][0].path == "/v1/chat/completions"
@@ -1005,6 +1160,126 @@ def test_custom_provider_settings_translation_and_usage_isolation(service):
     assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_SECRET_KEY, "") == ""
     svc.config.translate_monthly_quota = 120000
     assert svc.translation_status()["usage"]["month_quota"] == 120000
+
+
+
+def test_custom_provider_anthropic_protocol_translation_and_switch(service):
+    svc = service
+    svc.translate_interval = 0
+    svc.translate_sleep = lambda seconds: None
+    calls: list = []
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = _anthropic_connector(calls)
+
+    saved = svc.save_translation_settings({
+        "provider": "custom",
+        "protocol": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "model": "claude-opus-5-5",
+        "key": "sk-ant-secret",
+        "target_lang": "en",
+    })
+    assert saved["provider"] == "custom" and saved["protocol"] == "anthropic"
+    assert saved["protocol_label"] == "Anthropic 兼容"
+    assert saved["base_url"] == "https://api.anthropic.com/v1/messages"
+    assert saved["protocols"] == translate.custom_protocol_options()
+    assert saved["protocol_from_env"] is False
+    custom = next(p for p in saved["providers"] if p["id"] == "custom")
+    assert custom["protocol"] == "anthropic" and custom["base_url"].endswith("/v1/messages")
+
+    client = svc._make_translation_client("custom", "en")
+    assert isinstance(client, translate.AnthropicCompatibleTranslator)
+
+    aid = add_account(svc)["id"]
+    mid = _ingest(svc, aid, "Anthropic 测试", "Anthropic 正文")
+    res = svc.translate_message(mid)
+    assert res["ok"] is True and res["provider"] == "custom"
+    assert res["subject"] == "T:Anthropic 测试" and res["body_text"] == "T:Anthropic 正文"
+    assert len(calls) == 2
+    target, _method, headers, payload, _timeout = calls[0]
+    assert target.host == "api.anthropic.com" and target.path == "/v1/messages"
+    assert headers["x-api-key"] == "sk-ant-secret"
+    assert headers["anthropic-version"] == translate.ANTHROPIC_VERSION
+    assert "Authorization" not in headers
+    assert payload["max_tokens"] == translate.ANTHROPIC_MAX_TOKENS
+    assert payload["messages"][-1]["content"] == "Anthropic 测试"
+    cached = svc.translate_message(mid)
+    assert cached["cached"] is True and len(calls) == 2
+    row = svc.db.query_one(
+        "SELECT * FROM message_translations WHERE message_id=? AND provider='custom' AND target_lang='en'",
+        (mid,),
+    )
+    assert row is not None and row["subject"] == "T:Anthropic 测试"
+
+    # 仅切换协议：已保存 URL 自动从 /v1/messages 改写为 /v1/chat/completions
+    back = svc.save_translation_settings({"provider": "custom", "protocol": "openai"})
+    assert back["protocol"] == "openai" and back["base_url"] == "https://api.anthropic.com/v1/chat/completions"
+    assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_URL_KEY, "") == "https://api.anthropic.com/v1/chat/completions"
+    assert isinstance(svc._make_translation_client("custom", "en"), translate.OpenAICompatibleTranslator)
+    # 旧 Anthropic 缓存按协议标识隔离，不会误用为 OpenAI 译文
+    svc.net_connector = _openai_connector(calls)
+    switched = svc.translate_message(mid)
+    assert switched["cached"] is False and len(calls) == 4
+    assert calls[-1][0].path == "/v1/chat/completions"
+
+    with pytest.raises(ApiError) as ei:
+        svc.save_translation_settings({"provider": "custom", "protocol": "bogus"})
+    assert "协议" in str(ei.value)
+
+
+def test_custom_provider_protocol_env_lock_and_env_credentials(tmp_path, monkeypatch):
+    monkeypatch.delenv("XMAIL_NET_ALLOW_HOSTS", raising=False)
+    monkeypatch.delenv("XMAIL_NET_ALLOW_CIDRS", raising=False)
+
+    # XMAIL_TRANSLATE_PROTOCOL 锁定协议
+    svc = MailService(make_config(
+        tmp_path / "locked",
+        translate_provider="custom",
+        translate_protocol="anthropic",
+        translate_api_url="https://api.example.com/v1",
+        translate_model="claude-x",
+        translate_api_key="env-key",
+    ))
+    try:
+        st = svc.translation_status()
+        assert st["protocol"] == "anthropic" and st["protocol_from_env"] is True
+        assert st["base_url"] == "https://api.example.com/v1/messages"
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"protocol": "openai"})
+        assert "XMAIL_TRANSLATE_PROTOCOL" in str(ei.value)
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"base_url": "https://other.example"})
+        assert "环境变量" in str(ei.value)
+        # 同值提交与其它设置仍可保存
+        assert svc.save_translation_settings({"protocol": "anthropic", "target_lang": "jp"})["target_lang"] == "jp"
+        client = svc._make_translation_client("custom", "en")
+        assert isinstance(client, translate.AnthropicCompatibleTranslator)
+    finally:
+        svc.db.close()
+
+    # 仅平台被 env 锁定、凭据来自 env、协议未锁定时：可在 UI 切换协议
+    svc2 = MailService(make_config(
+        tmp_path / "unlocked",
+        translate_provider="custom",
+        translate_api_url="http://192.168.1.170:3425",
+        translate_model="group/deepseek",
+        translate_api_key="sk-magpie-key-8fdfa532ca66b98bc0dc5d5e021b5f30baa8cf7e52bcf7af",
+    ))
+    try:
+        st = svc2.translation_status()
+        assert st["protocol"] == "openai" and st["protocol_from_env"] is False
+        assert st["base_url"] == "http://192.168.1.170:3425/v1/chat/completions"
+        switched = svc2.save_translation_settings({"provider": "custom", "protocol": "anthropic"})
+        assert switched["protocol"] == "anthropic" and switched["from_env"] is True
+        assert switched["base_url"] == "http://192.168.1.170:3425/v1/messages"
+        # 凭据仍来自 env，未被写入数据库
+        assert svc2.db.get_meta(svc2.TRANSLATE_CUSTOM_URL_KEY, "") == ""
+        assert svc2.db.get_meta(svc2.TRANSLATE_CUSTOM_SECRET_KEY, "") == ""
+        assert isinstance(svc2._make_translation_client("custom", "en"), translate.AnthropicCompatibleTranslator)
+        again = svc2.save_translation_settings({"provider": "custom", "protocol": "openai"})
+        assert again["base_url"] == "http://192.168.1.170:3425/v1/chat/completions"
+    finally:
+        svc2.db.close()
 
 
 def test_custom_provider_validation_and_env_override(tmp_path):
@@ -1067,22 +1342,25 @@ def test_translate_env_config_parsing(tmp_path, monkeypatch):
     from xmail.config import Config
 
     for name in (
-        "XMAIL_TRANSLATE_PROVIDER", "XMAIL_TRANSLATE_API_URL", "XMAIL_TRANSLATE_MODEL",
-        "XMAIL_TRANSLATE_API_KEY", "XMAIL_TRANSLATE_MONTHLY_QUOTA",
+        "XMAIL_TRANSLATE_PROVIDER", "XMAIL_TRANSLATE_PROTOCOL", "XMAIL_TRANSLATE_API_URL",
+        "XMAIL_TRANSLATE_MODEL", "XMAIL_TRANSLATE_API_KEY", "XMAIL_TRANSLATE_MONTHLY_QUOTA",
     ):
         monkeypatch.delenv(name, raising=False)
     cfg = Config.from_env(tmp_path)
-    assert cfg.translate_provider == "" and cfg.translate_api_url == "" and cfg.translate_model == ""
+    assert cfg.translate_provider == "" and cfg.translate_protocol == ""
+    assert cfg.translate_api_url == "" and cfg.translate_model == ""
     assert cfg.translate_api_key == "" and cfg.translate_monthly_quota == 0
     assert cfg.translation_monthly_quota("custom") == 0
 
     monkeypatch.setenv("XMAIL_TRANSLATE_PROVIDER", "CUSTOM")
+    monkeypatch.setenv("XMAIL_TRANSLATE_PROTOCOL", " Anthropic ")
     monkeypatch.setenv("XMAIL_TRANSLATE_API_URL", " https://api.example.com/v1 ")
     monkeypatch.setenv("XMAIL_TRANSLATE_MODEL", "m1")
     monkeypatch.setenv("XMAIL_TRANSLATE_API_KEY", "k1")
     monkeypatch.setenv("XMAIL_TRANSLATE_MONTHLY_QUOTA", "120000")
     cfg = Config.from_env(tmp_path)
-    assert cfg.translate_provider == "custom" and cfg.translate_api_url == "https://api.example.com/v1"
+    assert cfg.translate_provider == "custom" and cfg.translate_protocol == "anthropic"
+    assert cfg.translate_api_url == "https://api.example.com/v1"
     assert cfg.translate_model == "m1" and cfg.translate_api_key == "k1"
     assert cfg.translate_monthly_quota == 120000 and cfg.translation_monthly_quota("custom") == 120000
     monkeypatch.setenv("XMAIL_TRANSLATE_MONTHLY_QUOTA", "bogus")
@@ -1127,7 +1405,7 @@ def test_translation_http_custom_provider(tmp_path):
         assert first.status_code == 200
         body = first.json()
         assert body["ok"] is True and body["provider"] == "custom" and body["cached"] is False
-        assert body["provider_label"] == "自选平台（OpenAI 兼容）"
+        assert body["provider_label"] == "自选平台"
         assert body["subject"] == "T:HTTP 自选" and "T:HTTP 自选正文" in body["body_text"]
         assert len(calls) == 2 and calls[0][2]["Authorization"] == "Bearer sk-http"
         second = s.post(base + f"/api/messages/{mid}/translate", json={}).json()

@@ -1,4 +1,4 @@
-"""邮件翻译客户端与文本分块：百度翻译 API 与 OpenAI 兼容的自选平台。"""
+"""邮件翻译客户端与文本分块：百度翻译 API 与自选 OpenAI / Anthropic 兼容平台。"""
 from __future__ import annotations
 
 import hashlib
@@ -20,8 +20,34 @@ MAX_BODY_CHARS = 20000
 DEFAULT_PROVIDER = "baidu"
 PROVIDER_LABELS: dict[str, str] = {
     "baidu": "百度翻译",
-    "custom": "自选平台（OpenAI 兼容）",
+    "custom": "自选平台",
 }
+CUSTOM_PROTOCOLS: dict[str, str] = {
+    "openai": "OpenAI 兼容",
+    "anthropic": "Anthropic 兼容",
+}
+DEFAULT_CUSTOM_PROTOCOL = "openai"
+ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_MAX_TOKENS = 8192
+_ENDPOINT_SUFFIXES = {
+    "openai": "/chat/completions",
+    "anthropic": "/messages",
+}
+
+
+def normalize_custom_protocol(value: Any, default: str = DEFAULT_CUSTOM_PROTOCOL) -> str:
+    code = str(value or "").strip().lower()
+    return code if code in CUSTOM_PROTOCOLS else default
+
+
+def custom_protocol_label(code: Any) -> str:
+    return CUSTOM_PROTOCOLS.get(
+        normalize_custom_protocol(code), CUSTOM_PROTOCOLS[DEFAULT_CUSTOM_PROTOCOL]
+    )
+
+
+def custom_protocol_options() -> list[dict[str, str]]:
+    return [{"id": key, "label": label} for key, label in CUSTOM_PROTOCOLS.items()]
 
 
 def normalize_provider(value: Any, default: str = DEFAULT_PROVIDER) -> str:
@@ -89,12 +115,17 @@ def _api_error(code: str, message: str) -> TranslateError:
     return TranslateError(f"百度翻译失败：{detail}", 502, "translation_error")
 
 
-def normalize_custom_endpoint(raw: str) -> str:
-    """校验自选平台的 OpenAI 兼容接口地址，并补全标准聊天补全路径。
+def normalize_custom_endpoint(raw: str, protocol: str = DEFAULT_CUSTOM_PROTOCOL) -> str:
+    """校验自选平台的兼容接口地址，并按协议补全标准请求路径。
 
+    OpenAI 兼容补全 /v1/chat/completions，Anthropic 兼容补全 /v1/messages；
+    若粘贴了另一种协议的完整路径，则替换为当前协议的路径。
     HTTPS 仍只允许默认 443 端口；HTTP 仅用于显式放行列表内的自建/内网网关，
     请求时由出站护栏强制校验，避免默认以明文发送 API Key。
     """
+    protocol = str(protocol or DEFAULT_CUSTOM_PROTOCOL).strip().lower()
+    if protocol not in CUSTOM_PROTOCOLS:
+        raise TranslateError("不支持的接口协议", 400, "translation_config")
     value = str(raw or "").strip()
     if not value:
         raise TranslateError("请填写接口地址", 400, "translation_config")
@@ -126,10 +157,18 @@ def normalize_custom_endpoint(raw: str) -> str:
     except UnicodeError:
         raise TranslateError("接口地址主机名无效", 400, "translation_config") from None
     path = (parts.path or "").rstrip("/")
+    suffix = _ENDPOINT_SUFFIXES[protocol]
+    other_suffix = next(
+        value for key, value in _ENDPOINT_SUFFIXES.items() if key != protocol
+    )
     if not path:
-        path = "/v1/chat/completions"
-    elif not path.endswith("/chat/completions"):
-        path += "/chat/completions"
+        path = "/v1" + suffix
+    elif path.endswith(other_suffix):
+        path = path[: -len(other_suffix)] + suffix
+        if not path:
+            path = "/v1" + suffix
+    elif not path.endswith(suffix):
+        path += suffix
     path = quote(path, safe="/%:@!$&'()*+,;=-._~")
     host_display = f"[{host}]" if ":" in host else host
     default_port = 443 if scheme == "https" else 80
@@ -139,6 +178,7 @@ def normalize_custom_endpoint(raw: str) -> str:
 
 
 def _openai_error(status: int, code: str, message: str) -> TranslateError:
+    """自选平台错误映射，OpenAI 与 Anthropic 兼容接口共用。"""
     detail = " ".join(str(message or "").split())[:240]
     low = detail.lower()
     if status in (401, 403):
@@ -391,8 +431,10 @@ class BaiduTranslator:
         return "".join(output)
 
 
-class OpenAICompatibleTranslator:
-    """通过 OpenAI 兼容的聊天补全接口调用自选翻译平台。"""
+class _CompatibleTranslator:
+    """自选兼容翻译平台的公共逻辑，默认实现 OpenAI 兼容请求。"""
+
+    PROTOCOL = DEFAULT_CUSTOM_PROTOCOL
 
     def __init__(
         self,
@@ -408,7 +450,8 @@ class OpenAICompatibleTranslator:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ):
-        self.endpoint = normalize_custom_endpoint(endpoint)
+        self.protocol = self.PROTOCOL
+        self.endpoint = normalize_custom_endpoint(endpoint, self.protocol)
         self.api_key = str(api_key or "").strip()
         self.model = str(model or "").strip()
         if not self.model:
@@ -434,7 +477,9 @@ class OpenAICompatibleTranslator:
 
     @property
     def cache_identity(self) -> str:
-        return f"{self.endpoint}\0{self.model}"
+        if self.protocol == DEFAULT_CUSTOM_PROTOCOL:
+            return f"{self.endpoint}\0{self.model}"
+        return f"{self.protocol}\0{self.endpoint}\0{self.model}"
 
     def _throttle(self) -> None:
         if self.min_interval > 0 and self._last_call is not None:
@@ -471,27 +516,22 @@ class OpenAICompatibleTranslator:
             return "".join(parts)
         return ""
 
-    def _request(self, text: str, *, line_mode: bool = False) -> str:
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": self._system_prompt(line_mode=line_mode)},
-                {"role": "user", "content": text},
-            ],
-            "stream": False,
-        }
+    def _post(
+        self,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        *,
+        bearer_token: str | None = None,
+    ) -> net_guard.NetResponse:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         endpoint_parts = urlsplit(self.endpoint)
         is_https = endpoint_parts.scheme == "https"
         endpoint_port = endpoint_parts.port or (443 if is_https else 80)
         try:
-            resp = net_guard.safe_request(
+            return net_guard.safe_request(
                 "POST",
                 self.endpoint,
-                headers={
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Accept": "application/json",
-                },
+                headers=headers,
                 body=body,
                 timeout=self.timeout,
                 max_bytes=262144,
@@ -501,13 +541,14 @@ class OpenAICompatibleTranslator:
                 allowed_ports={endpoint_port},
                 require_explicit_allow=not is_https,
                 allowed_methods=("POST",),
-                bearer_token=self.api_key or None,
+                bearer_token=bearer_token,
             )
         except net_guard.NetGuardError as exc:
             raise TranslateError(f"翻译服务请求被拒绝：{exc}", 502, "translation_blocked") from None
         except net_guard.NetRequestError as exc:
             raise TranslateError(f"翻译服务请求失败：{exc}", 502, "translation_network") from None
 
+    def _read_response(self, resp: net_guard.NetResponse) -> dict[str, Any]:
         status = int(resp.status)
         if status in (401, 403):
             raise _openai_error(status, "", "")
@@ -535,6 +576,26 @@ class OpenAICompatibleTranslator:
             raise _openai_error(status if status >= 400 else 502, err_code, err_msg)
         if status >= 400:
             raise _openai_error(status, "", str(data.get("message") or ""))
+        return data
+
+    def _request(self, text: str, *, line_mode: bool = False) -> str:
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": self._system_prompt(line_mode=line_mode)},
+                {"role": "user", "content": text},
+            ],
+            "stream": False,
+        }
+        resp = self._post(
+            {
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+            payload,
+            bearer_token=self.api_key or None,
+        )
+        data = self._read_response(resp)
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise TranslateError("自选翻译平台未返回结果", 502, "translation_empty")
@@ -622,6 +683,56 @@ class OpenAICompatibleTranslator:
                     results[idx] = self.translate(values[idx])
             pos = cursor
         return results
+
+
+class OpenAICompatibleTranslator(_CompatibleTranslator):
+    """通过 OpenAI 兼容的聊天补全接口调用自选翻译平台。"""
+
+    PROTOCOL = "openai"
+
+
+class AnthropicCompatibleTranslator(_CompatibleTranslator):
+    """通过 Anthropic Messages 兼容接口调用自选翻译平台。"""
+
+    PROTOCOL = "anthropic"
+
+    def _request(self, text: str, *, line_mode: bool = False) -> str:
+        payload = {
+            "model": self.model,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "system": self._system_prompt(line_mode=line_mode),
+            "messages": [{"role": "user", "content": text}],
+        }
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "anthropic-version": ANTHROPIC_VERSION,
+        }
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        resp = self._post(headers, payload)
+        data = self._read_response(resp)
+        content = data.get("content")
+        output = ""
+        if isinstance(content, str):
+            output = content.strip()
+        elif isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") in (None, "text"):
+                    value = item.get("text")
+                    if isinstance(value, str):
+                        parts.append(value)
+            output = "".join(parts).strip()
+        if not output:
+            if str(data.get("stop_reason") or "") == "refusal":
+                raise TranslateError("翻译平台拒绝翻译该内容", 502, "translation_refused")
+            raise TranslateError("自选翻译平台未返回结果", 502, "translation_empty")
+        self.usage_chars += len(text)
+        self.usage_requests += 1
+        return output
 
 
 # ---------- HTML 文本节点翻译（保留排版、链接与图片） ----------
@@ -718,7 +829,7 @@ def _should_translate(core: str) -> bool:
 
 
 def translate_html(
-    translator: BaiduTranslator | OpenAICompatibleTranslator,
+    translator: BaiduTranslator | OpenAICompatibleTranslator | AnthropicCompatibleTranslator,
     html_text: str,
     max_chars: int | None = None,
 ) -> tuple[str, bool]:
