@@ -144,6 +144,7 @@ def test_translation_usage_persists_by_beijing_day_and_month(service):
     assert len(forms) == 2
     usage = svc.translation_status()["usage"]
     assert usage["month"] == "2025-01" and usage["timezone"] == "UTC+8"
+    assert usage["month_quota"] == 50000
     assert usage["today_chars"] == expected1 and usage["month_chars"] == expected1
     assert usage["total_chars"] == expected1 and usage["today_requests"] == 2
     assert usage["month_requests"] == 2 and usage["total_requests"] == 2
@@ -172,6 +173,28 @@ def test_translation_usage_persists_by_beijing_day_and_month(service):
         svc.translate_message(mid3)
     assert ei.value.status == 502 and "余额" in str(ei.value)
     assert svc.translation_status()["usage"] == usage2
+    svc.config.baidu_monthly_quota = 120000
+    assert svc.translation_status()["usage"]["month_quota"] == 120000
+    svc.config.baidu_monthly_quota = 0
+    assert svc.translation_status()["usage"]["month_quota"] == 1
+    svc.config.baidu_monthly_quota = "invalid"
+    assert svc.translation_status()["usage"]["month_quota"] == 50000
+
+
+def test_baidu_monthly_quota_env_parsing(tmp_path, monkeypatch):
+    from xmail.config import Config
+
+    monkeypatch.delenv("XMAIL_BAIDU_MONTHLY_QUOTA", raising=False)
+    assert Config.from_env(tmp_path).baidu_monthly_quota == 50000
+    monkeypatch.setenv("XMAIL_BAIDU_MONTHLY_QUOTA", "1000000")
+    assert Config.from_env(tmp_path).baidu_monthly_quota == 1000000
+    monkeypatch.setenv("XMAIL_BAIDU_MONTHLY_QUOTA", "bogus")
+    assert Config.from_env(tmp_path).baidu_monthly_quota == 50000
+    monkeypatch.setenv("XMAIL_BAIDU_MONTHLY_QUOTA", "0")
+    cfg = Config.from_env(tmp_path)
+    assert cfg.baidu_monthly_quota == 1 and cfg.translation_monthly_quota() == 1
+    monkeypatch.setenv("XMAIL_BAIDU_MONTHLY_QUOTA", "-5")
+    assert Config.from_env(tmp_path).translation_monthly_quota() == 1
 
 
 def test_baidu_error_mapping_and_boundaries():
@@ -600,6 +623,7 @@ def test_translation_http_settings_and_endpoint(tmp_path):
         assert data["provider"] == "baidu" and data["configured"] is False
         assert data["target_lang"] == "zh" and data["target_label"] == "简体中文"
         assert data["usage"]["month_chars"] == 0 and data["usage"]["total_requests"] == 0
+        assert data["usage"]["month_quota"] == 50000
         assert any(l["code"] == "en" for l in data["languages"])
 
         r = s.put(base + "/api/settings/translation", json={"target_lang": "en"}, headers={"Origin": "http://evil.example"})

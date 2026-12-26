@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BAIDU_MONTHLY_QUOTA = 50000
 
 
 def load_dotenv(path: Path) -> None:
@@ -68,11 +69,19 @@ class Config:
     microsoft_client_secret: str = ""
     baidu_app_id: str = ""
     baidu_key: str = ""
+    baidu_monthly_quota: int = DEFAULT_BAIDU_MONTHLY_QUOTA
     root: Path = ROOT
 
     @property
     def auth_required(self) -> bool:
         return bool(self.password)
+
+    def translation_monthly_quota(self) -> int:
+        try:
+            value = int(self.baidu_monthly_quota)
+        except (TypeError, ValueError):
+            return DEFAULT_BAIDU_MONTHLY_QUOTA
+        return max(1, value)
 
     @classmethod
     def from_env(cls, root: Path | None = None) -> "Config":
@@ -102,5 +111,6 @@ class Config:
             microsoft_client_secret=os.environ.get("XMAIL_MICROSOFT_CLIENT_SECRET", "").strip(),
             baidu_app_id=os.environ.get("XMAIL_BAIDU_APP_ID", "").strip(),
             baidu_key=os.environ.get("XMAIL_BAIDU_KEY", "").strip(),
+            baidu_monthly_quota=max(1, _int_env("XMAIL_BAIDU_MONTHLY_QUOTA", DEFAULT_BAIDU_MONTHLY_QUOTA)),
             root=root,
         )

@@ -1272,6 +1272,15 @@
       const n = Number(value) || 0;
       try { return n.toLocaleString('zh-CN'); } catch (e) { return String(n); }
     };
+    const usageQuota = Math.max(1, Number(usage.month_quota) || 50000);
+    const usageMonthChars = Math.max(0, Number(usage.month_chars) || 0);
+    const usagePct = usageMonthChars / usageQuota * 100;
+    const usageBarPct = Math.max(0, Math.min(100, usagePct));
+    const usagePctLabel = (Math.round(usagePct * 10) / 10).toLocaleString('zh-CN') + '%';
+    const usageFillClass = usageMonthChars >= usageQuota ? ' over' : (usagePct >= 80 ? ' warn' : '');
+    const usageRemainText = usageMonthChars > usageQuota
+      ? '已超出 ' + fmtUsage(usageMonthChars - usageQuota) + ' 字符'
+      : '剩余 ' + fmtUsage(usageQuota - usageMonthChars) + ' 字符';
     const usageNote = Number(usage.last_used_at) > 0
       ? '最近调用 ' + esc(fmtFull(Number(usage.last_used_at))) + '。'
       : '尚无调用记录。';
@@ -1282,6 +1291,13 @@
         '<div class="translation-usage-item"><span>本月（' + esc(usage.month || '') + '）</span><strong>' + fmtUsage(usage.month_chars) + '</strong><small>字符 · ' + fmtUsage(usage.month_requests) + ' 次请求</small></div>' +
         '<div class="translation-usage-item"><span>今日</span><strong>' + fmtUsage(usage.today_chars) + '</strong><small>字符 · ' + fmtUsage(usage.today_requests) + ' 次请求</small></div>' +
         '<div class="translation-usage-item"><span>累计</span><strong>' + fmtUsage(usage.total_chars) + '</strong><small>字符 · ' + fmtUsage(usage.total_requests) + ' 次请求</small></div>' +
+      '</div>' +
+      '<div class="translation-usage-progress">' +
+        '<div class="translation-usage-progress-head"><span>本月额度进度</span><strong>' + fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符 · ' + esc(usagePctLabel) + '</strong></div>' +
+        '<div class="translation-usage-track" role="progressbar" aria-label="本月翻译字符用量" aria-valuemin="0" aria-valuemax="' + usageQuota + '" aria-valuenow="' + Math.min(usageMonthChars, usageQuota) + '" aria-valuetext="' + esc(fmtUsage(usageMonthChars) + ' / ' + fmtUsage(usageQuota) + ' 字符') + '">' +
+          '<div class="translation-usage-fill' + usageFillClass + '" style="width:' + usageBarPct.toFixed(1) + '%"></div>' +
+        '</div>' +
+        '<div class="translation-usage-progress-foot"><span>' + esc(usageRemainText) + '</span><span>额度基准 ' + fmtUsage(usageQuota) + ' 字符/月，可用 XMAIL_BAIDU_MONTHLY_QUOTA 调整</span></div>' +
       '</div>' +
       '<p class="help" style="margin:10px 0 0">成功请求的源文本才算一次；缓存命中不计入，HTML 标签不计入，批量请求包含换行符。按北京时间（UTC+8）划分今日与本月。' + usageNote + '</p>' +
       '</div>';

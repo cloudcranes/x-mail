@@ -347,11 +347,13 @@ class MailService:
             "FROM translation_usage",
             (today, today, month_start, month_end, month_start, month_end),
         )
+        quota = self.config.translation_monthly_quota()
         return {
             "today_chars": int(row["today_chars"]),
             "today_requests": int(row["today_requests"]),
             "month_chars": int(row["month_chars"]),
             "month_requests": int(row["month_requests"]),
+            "month_quota": quota,
             "total_chars": int(row["total_chars"]),
             "total_requests": int(row["total_requests"]),
             "last_used_at": int(row["last_used_at"]),
