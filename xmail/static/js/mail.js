@@ -144,6 +144,204 @@
 
   /* ---------- 侧栏 ---------- */
   const mqMobile = window.matchMedia ? window.matchMedia('(max-width: 960px)') : null;
+  const mqPhone = window.matchMedia ? window.matchMedia('(max-width: 760px)') : null;
+
+  /* ---------- 移动端列表头部折叠 / 回顶 / 下拉刷新 ---------- */
+  const PULL_READY = 54;
+  const PULL_MAX = 92;
+  const PULL_HOLD_MS = 650;
+  let listHeaderCollapsed = false;
+  let lastListScrollTop = 0;
+  let listScrollDir = 0;
+  let listScrollAccum = 0;
+  let ptrBusy = false;
+  let ptrHideTimer = 0;
+  let ptrUiState = 'idle';
+
+  function canCollapseListHeader() {
+    if (window.innerWidth > 760) return false;
+    if (document.body.classList.contains('reading')) return false;
+    if (S.sidebarOpen) return false;
+    const active = document.activeElement;
+    if (active && active.closest && active.closest('#list-collapsible')) {
+      const tag = active.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable) return false;
+    }
+    const panel = $id('filter-panel');
+    if (panel && !panel.hidden) return false;
+    return true;
+  }
+
+  function setListHeaderCollapsed(collapsed) {
+    collapsed = !!collapsed;
+    if (collapsed && !canCollapseListHeader()) return;
+    if (listHeaderCollapsed === collapsed) return;
+    listHeaderCollapsed = collapsed;
+    const pane = document.querySelector('.list-pane');
+    const wrap = $id('list-collapsible');
+    if (pane) pane.classList.toggle('head-collapsed', collapsed);
+    if (wrap) {
+      const active = document.activeElement;
+      if (collapsed && active && wrap.contains(active) && typeof active.blur === 'function') active.blur();
+      wrap.toggleAttribute('inert', collapsed);
+      wrap.setAttribute('aria-hidden', collapsed ? 'true' : 'false');
+    }
+  }
+
+  function resetListScrollTracking(el) {
+    lastListScrollTop = el ? el.scrollTop : 0;
+    listScrollDir = 0;
+    listScrollAccum = 0;
+  }
+
+  function expandListHeader() { setListHeaderCollapsed(false); }
+  XM.expandListHeader = expandListHeader;
+
+  function updateScrollTopBtn() {
+    const btn = $id('scroll-top-btn');
+    const listEl = $id('message-list');
+    if (!btn || !listEl) return;
+    const show = window.innerWidth <= 760 && listEl.scrollTop > 620 && !document.body.classList.contains('reading');
+    if (btn.hidden === !show) return;
+    btn.hidden = !show;
+  }
+
+  function resetListScrollChrome() {
+    setListHeaderCollapsed(false);
+    const btn = $id('scroll-top-btn');
+    if (btn) btn.hidden = true;
+  }
+
+  function ptrApply(dist, opacity) {
+    const pane = document.querySelector('.list-pane');
+    if (!pane) return;
+    pane.style.setProperty('--ptr', Math.max(0, Number(dist) || 0).toFixed(1) + 'px');
+    const op = Math.max(0, Math.min(1, Number(opacity) || 0));
+    pane.style.setProperty('--ptr-opacity', String(op));
+    const el = $id('pull-refresh');
+    if (el) el.setAttribute('aria-hidden', op > 0 ? 'false' : 'true');
+  }
+
+  function ptrSetProgress(progress) {
+    const ring = $id('ptr-ring-fg');
+    if (!ring) return;
+    const v = Math.max(0, Math.min(1, Number(progress) || 0));
+    ring.style.strokeDashoffset = String(100 - v * 100);
+  }
+
+  function ptrSetState(state) {
+    if (ptrUiState === state) return;
+    ptrUiState = state;
+    const el = $id('pull-refresh');
+    if (!el) return;
+    el.classList.toggle('ptr-ready', state === 'ready');
+    el.classList.toggle('ptr-refreshing', state === 'refreshing');
+    el.classList.toggle('ptr-done', state === 'done');
+    el.classList.toggle('ptr-error', state === 'error');
+    const text = $id('ptr-text');
+    if (text) {
+      text.textContent = state === 'ready' ? '按住以刷新'
+        : state === 'refreshing' ? '正在刷新…'
+        : state === 'done' ? '已刷新'
+        : state === 'error' ? '刷新失败'
+        : '下拉刷新';
+    }
+    const icon = $id('ptr-icon');
+    if (icon) {
+      if (state === 'refreshing') icon.innerHTML = I('refresh', 'spin');
+      else if (state === 'done') icon.innerHTML = I('check');
+      else if (state === 'error') icon.innerHTML = I('alert-triangle');
+      else icon.innerHTML = I('chevron-down');
+    }
+  }
+
+  function finishPullRefresh(ok, msg) {
+    if (msg) toast(msg, ok ? 'success' : 'info', 2800);
+    ptrSetState(ok ? 'done' : 'error');
+    ptrApply(PULL_READY + 6, 1);
+    ptrSetProgress(1);
+    const el = $id('pull-refresh');
+    if (el) el.classList.remove('ptr-dragging');
+    clearTimeout(ptrHideTimer);
+    ptrHideTimer = setTimeout(() => {
+      ptrApply(0, 0);
+      ptrSetProgress(0);
+      ptrSetState('idle');
+      ptrBusy = false;
+    }, ok ? 700 : 1100);
+  }
+
+  async function doPullRefresh() {
+    if (ptrBusy) return;
+    ptrBusy = true;
+    let settled = false;
+    const settle = (ok, msg) => {
+      if (settled) return;
+      settled = true;
+      finishPullRefresh(ok, msg);
+    };
+    const el = $id('pull-refresh');
+    if (el) el.classList.remove('ptr-dragging');
+    ptrSetState('refreshing');
+    ptrApply(PULL_READY + 6, 1);
+    ptrSetProgress(1);
+    try {
+      const acc = S.accountId != null ? accountById(S.accountId) : null;
+      if (acc && acc.is_demo) { settle(false, '演示账户不会连接网络；添加真实邮箱后即可同步'); return; }
+      if (acc && (acc.enabled === 0 || acc.enabled === false)) { settle(false, '该邮箱已停用'); return; }
+      const allAccounts = S.overview.accounts || [];
+      const realAccounts = allAccounts.filter((a) => !a.is_demo && a.enabled !== 0 && a.enabled !== false);
+      if (!acc && realAccounts.length === 0) {
+        settle(false, allAccounts.length ? '演示账户不会连接网络；添加真实邮箱后即可同步' : '还没有可同步的真实邮箱');
+        return;
+      }
+      let started = [];
+      try {
+        const res = acc
+          ? await api('/api/accounts/' + Number(acc.id) + '/sync', { method: 'POST', body: {} })
+          : await api('/api/sync', { method: 'POST', body: {} });
+        started = (res && res.started) || [];
+      } catch (e) {
+        if (e.status !== 401) toast(e.message || '刷新失败', 'error', 4000);
+        settle(false, '');
+        return;
+      }
+      const targetIds = acc ? [Number(acc.id)] : (started.length ? started.map(Number) : realAccounts.map((a) => Number(a.id)));
+      const syncingNow = ((S.overview.sync && S.overview.sync.syncing) || []).map(Number);
+      const active = started.length > 0 || targetIds.some((id) => syncingNow.includes(id));
+      if (!active) { settle(false, '邮箱正在同步或已暂停'); return; }
+      S.manualSync = true;
+      updateSyncBtn();
+      XM.schedulePoll(600);
+      let finished = false;
+      const deadline = Date.now() + 25000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        let ov = null;
+        try { ov = await XM.refreshOverviewOnly(); } catch (e) { /* ignore */ }
+        if (!ov) continue;
+        const syncing = ((ov.sync && ov.sync.syncing) || []).map(Number);
+        if (!targetIds.some((id) => syncing.includes(id))) { finished = true; break; }
+      }
+      S.manualSync = false;
+      updateSyncBtn();
+      if (finished) {
+        try { await refreshLoaded(); } catch (e) { /* ignore */ }
+        settle(true, '');
+      } else {
+        settle(false, '仍在同步，完成后会自动更新');
+      }
+    } catch (e) {
+      if (!e || e.status !== 401) toast((e && e.message) || '刷新失败', 'error', 4000);
+      settle(false, '');
+    }
+  }
+
+  function triggerPullRefresh() {
+    if (ptrBusy) return false;
+    void doPullRefresh();
+    return true;
+  }
 
   function sidebarSig() {
     const ov = S.overview || {};
@@ -886,6 +1084,7 @@
     const anchor = captureAnchor(listEl);
     renderList();
     restoreAnchor(listEl, anchor);
+    resetListScrollTracking(listEl);
   }
 
   function listParams(offset, limit, opts) {
@@ -937,6 +1136,8 @@
       resetSelection();
       renderListHeader();
       renderList();
+      resetListScrollChrome();
+      resetListScrollTracking(null);
       return true;
     }
     if (opts.append) {
@@ -1045,6 +1246,8 @@
       renderList();
       if (anchor) restoreAnchor(listEl, anchor);
       else if (listEl && !opts.preserveScroll) listEl.scrollTop = 0;
+      if (!opts.preserveScroll && !keepCount) resetListScrollChrome();
+      resetListScrollTracking(listEl);
       syncUrlState();
       if (S.threaded && S.expandedThreads.size) {
         Array.from(S.expandedThreads).forEach((key) => {
@@ -1895,6 +2098,7 @@
     renderListHeader();
     renderList();
     if (anchor) restoreAnchor(listEl, anchor);
+    resetListScrollTracking(listEl);
     if (hadFocus && listEl) {
       const row = listEl.querySelector('.msg-row') || listEl;
       try { row.focus(); } catch (e) { /* ignore */ }
@@ -1998,7 +2202,13 @@
   function readerMenuHtml(d, attachments) {
     const role = d.folder_role || 'inbox';
     const inJunk = role === 'junk' || (d.folder || '').toLowerCase() === 'junk';
+    const phone = !!(mqPhone && mqPhone.matches);
     let html = '<div class="reader-menu" role="menu" hidden>';
+    if (phone) {
+      html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="prev-msg">' + I('chevron-up', 'ic-sm') + '上一封</button>';
+      html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="next-msg">' + I('chevron-down', 'ic-sm') + '下一封</button>';
+      html += '<div class="menu-sep"></div>';
+    }
     html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="reply-all">' + I('reply-all', 'ic-sm') + '回复全部</button>';
     html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="forward">' + I('forward', 'ic-sm') + '转发</button>';
     html += '<div class="menu-sep"></div>';
@@ -2023,8 +2233,12 @@
     if (d.thread_key) {
       html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="toggle-mute">' + I('bell', 'ic-sm') + (d.thread_muted ? '取消会话静音' : '静音此会话') + '</button>';
     }
-    html += '<div class="menu-sep"></div>' +
-      '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/raw" download>' + I('download', 'ic-sm') + '导出 .eml</a>' +
+    html += '<div class="menu-sep"></div>';
+    if (phone) {
+      html += '<button type="button" class="menu-item danger" role="menuitem" data-reader-action="delete">' + I('trash', 'ic-sm') + (role === 'trash' ? '永久删除' : '删除') + '</button>' +
+        '<div class="menu-sep"></div>';
+    }
+    html += '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/raw" download>' + I('download', 'ic-sm') + '导出 .eml</a>' +
       '<a class="menu-item" role="menuitem" href="' + esc(printUrl(d, XM.effectiveTheme())) + '" target="_blank" rel="noopener">' + I('printer', 'ic-sm') + '打印</a>';
     if (attachments.length > 1) {
       html += '<a class="menu-item" role="menuitem" href="/api/messages/' + d.id + '/attachments.zip" download>' + I('paperclip', 'ic-sm') + '全部附件（ZIP）</a>';
@@ -2212,6 +2426,7 @@
     document.body.classList.remove('reading');
     setActiveRow(null);
     renderReader();
+    updateScrollTopBtn();
     syncUrlState();
     if (releaseHistory) {
       try { history.back(); } catch (e) { /* ignore */ }
@@ -2798,8 +3013,8 @@
     if (action === 'open-wizard') { XM.openWizard(); return; }
     if (action === 'close-reader') { closeReader(); return; }
     if (action === 'retry-open') { if (S.selectedId != null) loadDetail(S.selectedId); return; }
-    if (action === 'prev-msg') { stepMessage(-1); return; }
-    if (action === 'next-msg') { stepMessage(1); return; }
+    if (action === 'prev-msg') { closeReaderMenu(); stepMessage(-1); return; }
+    if (action === 'next-msg') { closeReaderMenu(); stepMessage(1); return; }
     if (!d) return;
     if (action === 'reply') { XM.openCompose('reply', d); return; }
     if (action === 'reply-all') { XM.openCompose('reply_all', d); return; }
@@ -2816,7 +3031,7 @@
       if (folder) doAction([d.id], 'move', { folder });
       return;
     }
-    if (action === 'delete') { confirmDelete([d.id]); return; }
+    if (action === 'delete') { closeReaderMenu(); confirmDelete([d.id]); return; }
     if (action === 'rule-sender') {
       closeReaderMenu();
       if (XM.openRuleForSender && d.sender_email) XM.openRuleForSender(d.sender_email);
@@ -2977,6 +3192,14 @@
       if (mqMobile.addEventListener) mqMobile.addEventListener('change', onMq);
       else if (mqMobile.addListener) mqMobile.addListener(onMq);
     }
+    if (mqPhone) {
+      const onPhone = () => {
+        if (!mqPhone.matches) setListHeaderCollapsed(false);
+        updateScrollTopBtn();
+      };
+      if (mqPhone.addEventListener) mqPhone.addEventListener('change', onPhone);
+      else if (mqPhone.addListener) mqPhone.addListener(onPhone);
+    }
     syncSidebarA11y();
     const composeMini = $id('compose-mini-btn');
     if (composeMini) {
@@ -2985,6 +3208,19 @@
     }
     const syncBtn = $id('sync-btn');
     if (syncBtn) syncBtn.addEventListener('click', manualSync);
+    const scrollTopBtn = $id('scroll-top-btn');
+    if (scrollTopBtn) {
+      scrollTopBtn.innerHTML = I('chevron-up');
+      scrollTopBtn.addEventListener('click', () => {
+        const listEl = $id('message-list');
+        if (!listEl) return;
+        const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        try { listEl.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' }); }
+        catch (e) { listEl.scrollTop = 0; }
+      });
+    }
+    const ptrIcon = $id('ptr-icon');
+    if (ptrIcon) ptrIcon.innerHTML = I('chevron-down');
 
     const searchIcon = $id('search-icon');
     if (searchIcon) searchIcon.innerHTML = I('search', 'ic-sm');
@@ -3120,6 +3356,11 @@
           toggleFlag(Number(starBtn.dataset.rowStar), 'star');
           return;
         }
+        if (e.target.closest('[data-open-filters]')) {
+          e.preventDefault();
+          if (XM.toggleFilterPanel) XM.toggleFilterPanel();
+          return;
+        }
         const act = e.target.closest('[data-list-action]');
         if (act) {
           handleListAction(act.dataset.listAction);
@@ -3169,6 +3410,39 @@
           if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 180) loadMore();
         }, 180);
       });
+
+      /* 移动端：上滑隐藏搜索框与标签栏，回到顶部或下滑时展开 */
+      let headerScrollRaf = 0;
+      resetListScrollTracking(listEl);
+      const updateListScrollChrome = () => {
+        headerScrollRaf = 0;
+        const top = listEl.scrollTop;
+        const delta = top - lastListScrollTop;
+        if (top <= 28) {
+          listScrollDir = 0;
+          listScrollAccum = 0;
+          setListHeaderCollapsed(false);
+        } else if (delta > 0) {
+          if (listScrollDir !== 1) { listScrollDir = 1; listScrollAccum = 0; }
+          listScrollAccum += delta;
+          if (listScrollAccum >= 12 && top > 80) {
+            if (canCollapseListHeader()) setListHeaderCollapsed(true);
+            listScrollAccum = 0;
+          }
+        } else if (delta < 0) {
+          if (listScrollDir !== -1) { listScrollDir = -1; listScrollAccum = 0; }
+          listScrollAccum += -delta;
+          if (listScrollAccum >= 10) {
+            setListHeaderCollapsed(false);
+            listScrollAccum = 0;
+          }
+        }
+        lastListScrollTop = top;
+        updateScrollTopBtn();
+      };
+      listEl.addEventListener('scroll', () => {
+        if (!headerScrollRaf) headerScrollRaf = requestAnimationFrame(updateListScrollChrome);
+      }, { passive: true });
 
       /* 触屏滑动手势：右滑加星标，左滑归档 */
       let swipe = null;
@@ -3226,6 +3500,109 @@
         if (!swipe) return;
         clearSwipeVisual(swipe);
         swipe = null;
+      }, { passive: true });
+
+      /* 顶部下拉并按住：刷新当前邮箱账户（未选账户时同步全部） */
+      let pull = null;
+      const isTouchInteractive = (target) => !!(target && target.closest && target.closest('button, a, input, select, textarea, label, [contenteditable="true"]'));
+      const cancelPullHold = (p) => {
+        if (!p) return;
+        if (p.raf) { cancelAnimationFrame(p.raf); p.raf = 0; }
+        if (p.timer) { clearTimeout(p.timer); p.timer = 0; }
+      };
+      const firePullRefresh = () => {
+        if (!pull || pull.triggered) return;
+        pull.triggered = true;
+        pull.state = 'refreshing';
+        cancelPullHold(pull);
+        triggerPullRefresh();
+      };
+      const resetPullGesture = (p) => {
+        if (p) cancelPullHold(p);
+        const el = $id('pull-refresh');
+        if (el) el.classList.remove('ptr-dragging');
+        ptrApply(0, 0);
+        ptrSetProgress(0);
+        ptrSetState('idle');
+      };
+      listEl.addEventListener('touchstart', (e) => {
+        pull = null;
+        if (e.touches.length !== 1 || ptrBusy) return;
+        if (window.innerWidth > 760 || document.body.classList.contains('reading') || S.sidebarOpen) return;
+        if (listEl.scrollTop > 1) return;
+        if (isTouchInteractive(e.target)) return;
+        const t = e.touches[0];
+        pull = { startX: t.clientX, startY: t.clientY, axis: '', state: 'pull', readyAt: 0, raf: 0, timer: 0, triggered: false, dist: 0 };
+      }, { passive: true });
+      listEl.addEventListener('touchmove', (e) => {
+        if (!pull || pull.triggered) return;
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const dx = t.clientX - pull.startX;
+        const dy = t.clientY - pull.startY;
+        if (!pull.axis) {
+          if (Math.abs(dx) < 7 && Math.abs(dy) < 7) return;
+          if (Math.abs(dx) > Math.abs(dy) * 1.15 && Math.abs(dx) > 8) { pull = null; return; }
+          if (dy > 0) pull.axis = 'y';
+          else { pull = null; return; }
+        }
+        if (listEl.scrollTop > 1) { resetPullGesture(pull); pull = null; return; }
+        if (dy <= 0) { resetPullGesture(pull); pull = null; return; }
+        if (e.cancelable) e.preventDefault();
+        const raw = Math.max(0, dy - 6);
+        const dist = Math.min(PULL_MAX, raw * 0.62);
+        pull.dist = dist;
+        const el = $id('pull-refresh');
+        if (el) el.classList.add('ptr-dragging');
+        ptrApply(dist, Math.min(1, dist / 26));
+        if (pull.state === 'pull') ptrSetState('pull');
+        if (dist >= PULL_READY) {
+          if (pull.state !== 'ready') {
+            pull.state = 'ready';
+            pull.readyAt = performance.now();
+            ptrSetState('ready');
+            ptrSetProgress(0.5);
+            if (navigator.vibrate) { try { navigator.vibrate(10); } catch (err) { /* ignore */ } }
+            const tick = () => {
+              if (!pull || pull.state !== 'ready') return;
+              const elapsed = performance.now() - pull.readyAt;
+              const p = Math.min(1, elapsed / PULL_HOLD_MS);
+              ptrSetProgress(0.5 + p * 0.5);
+              if (p >= 1) { firePullRefresh(); return; }
+              pull.raf = requestAnimationFrame(tick);
+            };
+            pull.raf = requestAnimationFrame(tick);
+            pull.timer = setTimeout(firePullRefresh, PULL_HOLD_MS);
+          }
+        } else {
+          if (pull.state === 'ready') {
+            cancelPullHold(pull);
+            pull.state = 'pull';
+            ptrSetState('pull');
+          }
+          ptrSetProgress(Math.min(1, dist / PULL_READY) * 0.5);
+        }
+      }, { passive: false });
+      const endPullGesture = () => {
+        if (!pull) return;
+        const p = pull;
+        pull = null;
+        cancelPullHold(p);
+        if (p.triggered || p.state === 'refreshing') return;
+        if (p.state === 'ready' && performance.now() - p.readyAt >= 280) {
+          p.triggered = true;
+          triggerPullRefresh();
+          return;
+        }
+        resetPullGesture(p);
+      };
+      listEl.addEventListener('touchend', endPullGesture, { passive: true });
+      listEl.addEventListener('touchcancel', () => {
+        if (!pull) return;
+        const p = pull;
+        pull = null;
+        cancelPullHold(p);
+        if (!p.triggered && p.state !== 'refreshing') resetPullGesture(p);
       }, { passive: true });
     }
 

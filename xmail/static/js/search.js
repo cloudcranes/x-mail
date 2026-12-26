@@ -290,6 +290,7 @@
   function openFilterPanel() {
     S.filterPanelOpen = true;
     S.filterError = '';
+    if (XM.expandListHeader) XM.expandListHeader();
     renderFilterPanel();
     const first = document.querySelector('#filter-panel .filter-cond-row .f-value');
     if (first && first.focus) setTimeout(() => { try { first.focus(); } catch (e) { /* ignore */ } }, 20);
@@ -827,7 +828,7 @@
         if (e.target.closest('[data-open-filters]')) {
           e.preventDefault();
           e.stopPropagation();
-          if (!S.filterPanelOpen) renderFilterPanel(); else closeFilterPanel();
+          if (!S.filterPanelOpen) openFilterPanel(); else closeFilterPanel();
           return;
         }
         if (e.target.closest('[data-clear-advanced]')) {

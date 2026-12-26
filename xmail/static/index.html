@@ -81,24 +81,41 @@
           </div>
         </div>
 
-        <div class="search-box" id="search-box">
-          <span class="search-icon" id="search-icon"></span>
-          <input id="search-input" type="search" enterkeyhint="search" placeholder="搜索邮件，支持 from: subject: is:unread 等" aria-label="搜索邮件" autocomplete="off" spellcheck="false">
-          <button id="search-clear" class="search-clear" type="button" aria-label="清除搜索" hidden></button>
-          <button id="search-filter-btn" class="search-filter-btn" type="button" aria-label="高级筛选" aria-haspopup="dialog" aria-expanded="false" title="高级筛选"></button>
-          <button id="search-help" class="search-help" type="button" aria-label="搜索语法与快捷键" title="搜索语法与快捷键 (?)"></button>
-          <kbd class="search-kbd">/</kbd>
-        </div>
-        <div id="filter-panel" class="filter-panel" role="region" aria-label="高级筛选" hidden></div>
+        <div id="list-collapsible" class="list-collapsible">
+          <div class="list-collapsible-inner">
+            <div class="search-box" id="search-box">
+              <span class="search-icon" id="search-icon"></span>
+              <input id="search-input" type="search" enterkeyhint="search" placeholder="搜索邮件，支持 from: subject: is:unread 等" aria-label="搜索邮件" autocomplete="off" spellcheck="false">
+              <button id="search-clear" class="search-clear" type="button" aria-label="清除搜索" hidden></button>
+              <button id="search-filter-btn" class="search-filter-btn" type="button" aria-label="高级筛选" aria-haspopup="dialog" aria-expanded="false" title="高级筛选"></button>
+              <button id="search-help" class="search-help" type="button" aria-label="搜索语法与快捷键" title="搜索语法与快捷键 (?)"></button>
+              <kbd class="search-kbd">/</kbd>
+            </div>
+            <div id="filter-panel" class="filter-panel" role="region" aria-label="高级筛选" hidden></div>
 
-        <div id="category-tabs" class="category-tabs" role="group" aria-label="智能分类筛选"></div>
+            <div id="category-tabs" class="category-tabs" role="group" aria-label="智能分类筛选"></div>
+          </div>
+        </div>
         <div id="list-tools" class="list-tools" hidden></div>
         <div id="active-filters" class="active-filters" hidden></div>
         <div id="sync-banner" class="sync-banner" role="status" hidden></div>
         <div id="bulk-bar" class="bulk-bar" hidden></div>
       </header>
 
+      <div id="pull-refresh" class="pull-refresh" aria-live="polite" aria-hidden="true">
+        <div class="pull-refresh-pill">
+          <span class="ptr-badge">
+            <svg class="ptr-ring" viewBox="0 0 24 24" aria-hidden="true">
+              <circle class="ptr-ring-bg" cx="12" cy="12" r="9"></circle>
+              <circle class="ptr-ring-fg" id="ptr-ring-fg" cx="12" cy="12" r="9" pathLength="100"></circle>
+            </svg>
+            <span class="ptr-icon" id="ptr-icon"></span>
+          </span>
+          <span class="ptr-text" id="ptr-text">下拉刷新</span>
+        </div>
+      </div>
       <div id="message-list" class="message-list" tabindex="-1" aria-label="邮件列表"></div>
+      <button id="scroll-top-btn" class="scroll-top-btn" type="button" aria-label="回到顶部" title="回到顶部" hidden></button>
     </section>
 
     <main id="reader-pane" class="reader-pane" aria-label="邮件阅读"></main>

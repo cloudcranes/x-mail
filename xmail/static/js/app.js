@@ -170,6 +170,7 @@
     }
     if (key === 'c') { e.preventDefault(); XM.openCompose('new'); return; }
     if (key === '/') {
+      if (XM.expandListHeader) XM.expandListHeader();
       const inp = document.getElementById('search-input');
       if (inp) { e.preventDefault(); inp.focus(); inp.select(); }
       return;
