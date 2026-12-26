@@ -113,6 +113,7 @@ def validate_url(
     require_https: bool = True,
     allowed_ports: set[int] | None = None,
     resolver: Callable[[str, int], list[str]] | None = None,
+    require_explicit_allow: bool = False,
 ) -> Target:
     raw = str(url or "").strip()
     if not raw or any(ord(c) < 32 for c in raw) or len(raw) > 4000:
@@ -163,6 +164,8 @@ def validate_url(
             ip = ipaddress.ip_address(addr)
         except ValueError:
             raise NetGuardError("目标地址解析结果无效") from None
+        if require_explicit_allow and not (host_allowed or _ip_in_allowed_cidrs(ip)):
+            raise NetGuardError("目标地址未在允许列表中显式放行")
         if _ip_disallowed(ip) and not (host_allowed or _ip_in_allowed_cidrs(ip)):
             raise NetGuardError("目标地址不允许访问")
         parsed_ips.append(ip)
@@ -241,6 +244,7 @@ def safe_request(
     connector: Callable[[Target, str, dict[str, str], bytes | None, float], Any] | None = None,
     require_https: bool = True,
     allowed_ports: set[int] | None = None,
+    require_explicit_allow: bool = False,
     allowed_methods: tuple[str, ...] = ("GET", "POST"),
     bearer_token: str | None = None,
 ) -> NetResponse:
@@ -258,7 +262,13 @@ def safe_request(
             token.encode("latin-1")
         except UnicodeEncodeError:
             raise NetGuardError("认证令牌只能包含 ASCII 字符") from None
-    target = validate_url(url, require_https=require_https, allowed_ports=allowed_ports, resolver=resolver)
+    target = validate_url(
+        url,
+        require_https=require_https,
+        allowed_ports=allowed_ports,
+        resolver=resolver,
+        require_explicit_allow=require_explicit_allow,
+    )
     hdrs: dict[str, str] = {
         "User-Agent": "X-Mail/1.0",
         "Accept": "*/*",

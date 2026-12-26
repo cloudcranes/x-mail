@@ -728,13 +728,17 @@ def test_openai_compatible_endpoint_and_request():
     assert translate.normalize_custom_endpoint("https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/chat/completions"
     assert translate.normalize_custom_endpoint("https://gw.example/compatible-mode/v1") == "https://gw.example/compatible-mode/v1/chat/completions"
     assert translate.normalize_custom_endpoint("https://api.example.com/v1/中文") == "https://api.example.com/v1/%E4%B8%AD%E6%96%87/chat/completions"
+    assert translate.normalize_custom_endpoint("http://192.168.1.170:3425") == "http://192.168.1.170:3425/v1/chat/completions"
+    assert translate.normalize_custom_endpoint("http://192.168.1.170:3425/v1/") == "http://192.168.1.170:3425/v1/chat/completions"
+    assert translate.normalize_custom_endpoint("http://gw.example:8080/chat/completions") == "http://gw.example:8080/chat/completions"
     with pytest.raises(translate.TranslateError) as ei:
         translate.OpenAICompatibleTranslator(
             "https://api.example.com/v1", "sk-中文", "m1", "en",
         )
     assert ei.value.status == 400 and ei.value.code == "translation_config"
     for raw in (
-        "", "http://api.example.com/v1", "https://api.example.com:8443/v1",
+        "", "ftp://api.example.com/v1", "https://api.example.com:8443/v1",
+        "http://api.example.com:70000/v1",
         "https://user:pass@api.example.com/v1", "https://api.example.com/v1?x=1",
         "https://api.example.com/v1#frag",
     ):
@@ -762,6 +766,105 @@ def test_openai_compatible_endpoint_and_request():
     assert "英语" in system and "multiple lines" not in system
     assert payload["messages"][-1]["content"] == "你好"
     assert (tr.usage_chars, tr.usage_requests) == (2, 1)
+
+
+def test_openai_compatible_http_requires_explicit_allowlist(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen["host"] = self.headers.get("Host", "")
+            seen["auth"] = self.headers.get("Authorization", "")
+            seen["path"] = self.path
+            text = payload["messages"][-1]["content"]
+            body = json.dumps(
+                {"choices": [{"message": {"content": "T:" + text}}]}, ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        monkeypatch.setenv("XMAIL_NET_ALLOW_HOSTS", "127.0.0.1")
+        tr = translate.OpenAICompatibleTranslator(
+            f"http://127.0.0.1:{port}", "sk-local", "group/deepseek", "en",
+            min_interval=0, sleep=lambda seconds: None,
+        )
+        assert tr.translate("你好") == "T:你好"
+        assert seen == {
+            "host": f"127.0.0.1:{port}", "auth": "Bearer sk-local", "path": "/v1/chat/completions",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    calls: list = []
+    monkeypatch.setenv("XMAIL_NET_ALLOW_HOSTS", "gw.internal")
+    default_port = translate.OpenAICompatibleTranslator(
+        "http://gw.internal", "k", "m", "en",
+        resolver=lambda host, port: ["127.0.0.1"],
+        connector=_openai_connector(calls), min_interval=0, sleep=lambda seconds: None,
+    )
+    assert default_port.translate("a") == "T:a"
+    target, _method, headers, _payload, _timeout = calls[0]
+    assert target.scheme == "http" and target.port == 80 and target.host_header == "gw.internal"
+    assert headers["Host"] == "gw.internal"
+
+
+def test_openai_compatible_http_endpoint_requires_explicit_allowlist(monkeypatch):
+    monkeypatch.delenv("XMAIL_NET_ALLOW_HOSTS", raising=False)
+    monkeypatch.delenv("XMAIL_NET_ALLOW_CIDRS", raising=False)
+    calls: list = []
+    tr = translate.OpenAICompatibleTranslator(
+        "http://192.168.1.170:3425", "sk-local", "group/deepseek", "en",
+        resolver=lambda host, port: ["192.168.1.170"],
+        connector=_openai_connector(calls), min_interval=0, sleep=lambda seconds: None,
+    )
+    with pytest.raises(translate.TranslateError) as ei:
+        tr.translate("你好")
+    assert ei.value.status == 502 and ei.value.code == "translation_blocked"
+    assert "显式放行" in str(ei.value) and calls == []
+    assert (tr.usage_chars, tr.usage_requests) == (0, 0)
+
+    monkeypatch.setenv("XMAIL_NET_ALLOW_HOSTS", "192.168.1.170")
+    assert tr.translate("你好") == "T:你好"
+    assert len(calls) == 1
+    target, method, headers, payload, timeout = calls[0]
+    assert target.scheme == "http" and target.host == "192.168.1.170"
+    assert target.port == 3425 and target.path == "/v1/chat/completions"
+    assert target.host_header == "192.168.1.170:3425"
+    assert headers["Authorization"] == "Bearer sk-local"
+
+    monkeypatch.delenv("XMAIL_NET_ALLOW_HOSTS")
+    monkeypatch.setenv("XMAIL_NET_ALLOW_CIDRS", "192.168.1.0/24")
+    calls.clear()
+    assert tr.translate("世界") == "T:世界"
+    assert len(calls) == 1
+
+    monkeypatch.delenv("XMAIL_NET_ALLOW_CIDRS")
+    public_calls: list = []
+    public_http = translate.OpenAICompatibleTranslator(
+        "http://api.example.com/v1", "sk-x", "m1", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_openai_connector(public_calls), min_interval=0, sleep=lambda seconds: None,
+    )
+    with pytest.raises(translate.TranslateError) as ei:
+        public_http.translate("hello")
+    assert ei.value.code == "translation_blocked" and public_calls == []
 
 
 def test_openai_compatible_parsing_errors_and_usage():
@@ -908,8 +1011,8 @@ def test_custom_provider_validation_and_env_override(tmp_path):
     svc = MailService(make_config(tmp_path))
     try:
         with pytest.raises(ApiError) as ei:
-            svc.save_translation_settings({"provider": "custom", "base_url": "http://bad.example", "model": "m"})
-        assert ei.value.status == 400 and "HTTPS" in str(ei.value)
+            svc.save_translation_settings({"provider": "custom", "base_url": "ftp://bad.example", "model": "m"})
+        assert ei.value.status == 400 and "HTTP 或 HTTPS" in str(ei.value)
         with pytest.raises(ApiError):
             svc.save_translation_settings({"provider": "custom", "base_url": "https://api.example.com/v1"})
         with pytest.raises(ApiError):
@@ -918,6 +1021,10 @@ def test_custom_provider_validation_and_env_override(tmp_path):
             svc.save_translation_settings({"provider": "custom", "base_url": "https://a.example/v1", "model": "m", "key": "k", "clear_key": True})
         saved = svc.save_translation_settings({"provider": "custom", "base_url": "https://a.example/v1", "model": "m"})
         assert saved["configured"] is True and saved["has_key"] is False
+        saved_http = svc.save_translation_settings({
+            "provider": "custom", "base_url": "http://192.168.1.170:3425",
+        })
+        assert saved_http["base_url"] == "http://192.168.1.170:3425/v1/chat/completions"
         with pytest.raises(ApiError) as ei:
             svc.save_translation_settings({"provider": "custom", "base_url": "https://a.example/v1", "model": None})
         assert "模型" in str(ei.value)

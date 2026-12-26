@@ -1312,7 +1312,7 @@
     const cDis = cFromEnv ? ' disabled' : '';
     const customSection = '<div class="settings-oauth-section translation-provider-fields" data-provider="custom"' + (activeProvider === 'custom' ? '' : ' hidden') + '>' +
       '<h5>' + I('languages', 'ic-sm') + ' 自选平台（OpenAI 兼容） ' + statusOf(c) + '</h5>' +
-      '<p class="help">填写任意 OpenAI 兼容的聊天补全接口，例如 DeepSeek、通义千问兼容模式、硅基流动或自建网关。接口地址需为 HTTPS 443，密钥可留空用于无鉴权网关。密钥加密保存，保存后不再回显。</p>' +
+      '<p class="help">填写任意 OpenAI 兼容的聊天补全接口，例如 DeepSeek、通义千问兼容模式、硅基流动或自建网关。公网接口建议使用 HTTPS 443；使用 HTTP 接口需由运维通过 XMAIL_NET_ALLOW_HOSTS / XMAIL_NET_ALLOW_CIDRS 显式放行并填写端口（API Key 将明文传输，仅建议可信内网）。密钥可留空用于无鉴权网关，加密保存且不再回显。</p>' +
       '<label class="field-stack"><span>接口地址</span><input class="input" id="translation-base-url" type="text" placeholder="https://api.deepseek.com/v1" value="' + esc(c.base_url || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
       '<div class="form-grid-2">' +
       '<label class="field-stack"><span>模型</span><input class="input" id="translation-model" type="text" placeholder="例如 deepseek-chat" value="' + esc(c.model || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
@@ -1462,8 +1462,8 @@
           if (urlEl) urlEl.focus();
           return;
         }
-        if (!/^https:\/\//i.test(baseUrl)) {
-          toast('接口地址必须使用 HTTPS', 'error', 3600);
+        if (!/^https?:\/\//i.test(baseUrl)) {
+          toast('接口地址需以 http:// 或 https:// 开头', 'error', 3600);
           if (urlEl) urlEl.focus();
           return;
         }

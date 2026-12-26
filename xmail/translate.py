@@ -90,7 +90,11 @@ def _api_error(code: str, message: str) -> TranslateError:
 
 
 def normalize_custom_endpoint(raw: str) -> str:
-    """校验自选平台的 OpenAI 兼容接口地址，并补全标准聊天补全路径。"""
+    """校验自选平台的 OpenAI 兼容接口地址，并补全标准聊天补全路径。
+
+    HTTPS 仍只允许默认 443 端口；HTTP 仅用于显式放行列表内的自建/内网网关，
+    请求时由出站护栏强制校验，避免默认以明文发送 API Key。
+    """
     value = str(raw or "").strip()
     if not value:
         raise TranslateError("请填写接口地址", 400, "translation_config")
@@ -101,14 +105,17 @@ def normalize_custom_endpoint(raw: str) -> str:
         port = parts.port
     except ValueError:
         raise TranslateError("接口地址无效", 400, "translation_config") from None
-    if parts.scheme.lower() != "https":
-        raise TranslateError("接口地址必须使用 HTTPS", 400, "translation_config")
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise TranslateError("接口地址必须使用 HTTP 或 HTTPS", 400, "translation_config")
     if parts.username is not None or parts.password is not None:
         raise TranslateError("接口地址不能包含用户名或密码", 400, "translation_config")
     if not parts.hostname:
         raise TranslateError("接口地址缺少主机名", 400, "translation_config")
-    if port not in (None, 443):
-        raise TranslateError("接口地址仅支持 443 端口", 400, "translation_config")
+    if scheme == "https" and port not in (None, 443):
+        raise TranslateError("HTTPS 接口地址仅支持 443 端口", 400, "translation_config")
+    if scheme == "http" and port is not None and not (1 <= port <= 65535):
+        raise TranslateError("接口地址端口无效", 400, "translation_config")
     if parts.query or parts.fragment:
         raise TranslateError("接口地址不能包含查询参数或片段", 400, "translation_config")
     host = parts.hostname.strip().rstrip(".").lower()
@@ -125,7 +132,10 @@ def normalize_custom_endpoint(raw: str) -> str:
         path += "/chat/completions"
     path = quote(path, safe="/%:@!$&'()*+,;=-._~")
     host_display = f"[{host}]" if ":" in host else host
-    return f"https://{host_display}{path}"
+    default_port = 443 if scheme == "https" else 80
+    actual_port = port or default_port
+    authority = host_display if actual_port == default_port else f"{host_display}:{actual_port}"
+    return f"{scheme}://{authority}{path}"
 
 
 def _openai_error(status: int, code: str, message: str) -> TranslateError:
@@ -471,6 +481,9 @@ class OpenAICompatibleTranslator:
             "stream": False,
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        endpoint_parts = urlsplit(self.endpoint)
+        is_https = endpoint_parts.scheme == "https"
+        endpoint_port = endpoint_parts.port or (443 if is_https else 80)
         try:
             resp = net_guard.safe_request(
                 "POST",
@@ -484,8 +497,9 @@ class OpenAICompatibleTranslator:
                 max_bytes=262144,
                 resolver=self.resolver,
                 connector=self.connector,
-                require_https=True,
-                allowed_ports={443},
+                require_https=is_https,
+                allowed_ports={endpoint_port},
+                require_explicit_allow=not is_https,
                 allowed_methods=("POST",),
                 bearer_token=self.api_key or None,
             )
