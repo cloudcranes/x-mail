@@ -51,6 +51,11 @@ MAX_ATTACHMENTS = 20
 EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$|^[^@\s<>]+@[^@\s<>]+$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 CTYPE_RE = re.compile(r"^[A-Za-z0-9][\w.+-]*/[\w.+-]+$")
+TRANSLATION_UTC_OFFSET = 8 * 3600
+
+
+def _translation_day(ts: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(int(ts) + TRANSLATION_UTC_OFFSET))
 
 
 class ApiError(Exception):
@@ -324,6 +329,53 @@ class MailService:
         raw = str(self.get_preference(self.TRANSLATE_TARGET_KEY, translate_mod.DEFAULT_LANGUAGE) or "")
         return translate_mod.normalize_language(raw)
 
+    def translation_usage(self, *, now: int | None = None) -> dict[str, Any]:
+        ts = self._now() if now is None else int(now)
+        today = _translation_day(ts)
+        month = today[:7]
+        month_start = month + "-01"
+        month_end = month + "-31"
+        row = self.db.query_one(
+            "SELECT "
+            "COALESCE(SUM(chars),0) AS total_chars, "
+            "COALESCE(SUM(requests),0) AS total_requests, "
+            "COALESCE(SUM(CASE WHEN day=? THEN chars ELSE 0 END),0) AS today_chars, "
+            "COALESCE(SUM(CASE WHEN day=? THEN requests ELSE 0 END),0) AS today_requests, "
+            "COALESCE(SUM(CASE WHEN day>=? AND day<=? THEN chars ELSE 0 END),0) AS month_chars, "
+            "COALESCE(SUM(CASE WHEN day>=? AND day<=? THEN requests ELSE 0 END),0) AS month_requests, "
+            "COALESCE(MAX(updated_at),0) AS last_used_at "
+            "FROM translation_usage",
+            (today, today, month_start, month_end, month_start, month_end),
+        )
+        return {
+            "today_chars": int(row["today_chars"]),
+            "today_requests": int(row["today_requests"]),
+            "month_chars": int(row["month_chars"]),
+            "month_requests": int(row["month_requests"]),
+            "total_chars": int(row["total_chars"]),
+            "total_requests": int(row["total_requests"]),
+            "last_used_at": int(row["last_used_at"]),
+            "month": month,
+            "timezone": "UTC+8",
+        }
+
+    def _record_translation_usage(self, chars: int, requests: int, *, now: int | None = None) -> bool:
+        chars = int(chars or 0)
+        requests = int(requests or 0)
+        if chars <= 0 or requests <= 0:
+            return False
+        ts = self._now() if now is None else int(now)
+        day = _translation_day(ts)
+        self.db.execute(
+            "INSERT INTO translation_usage(day, chars, requests, updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(day) DO UPDATE SET "
+            "chars=translation_usage.chars+excluded.chars, "
+            "requests=translation_usage.requests+excluded.requests, "
+            "updated_at=MAX(translation_usage.updated_at, excluded.updated_at)",
+            (day, chars, requests, ts),
+        )
+        return True
+
     def translation_status(self, *, include_app_id: bool = True) -> dict[str, Any]:
         app_id, key, from_env = self._translation_credentials()
         out: dict[str, Any] = {
@@ -334,6 +386,7 @@ class MailService:
             "target_lang": self.translation_target_lang(),
             "target_label": translate_mod.language_label(self.translation_target_lang()),
             "languages": translate_mod.language_options(),
+            "usage": self.translation_usage(),
         }
         if include_app_id:
             out["app_id"] = app_id
@@ -490,6 +543,12 @@ class MailService:
                 truncated = len(raw_plain) > translate_mod.MAX_BODY_CHARS
         except translate_mod.TranslateError as exc:
             raise ApiError(exc.message, exc.status, exc.code) from None
+        finally:
+            try:
+                if self._record_translation_usage(translator.usage_chars, translator.usage_requests):
+                    self.events.publish("change", {"scope": "translation"})
+            except Exception:  # noqa: BLE001
+                pass
         now = self._now()
         self.db.execute(
             "INSERT INTO message_translations(message_id, provider, target_lang, source_hash, subject, body_text, "

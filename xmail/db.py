@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 # 当前程序能理解的最高结构版本。旧版本的 user_version 仅作提示，升级判断以 schema_migrations 为准。
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 SNAPSHOT_KEEP = 3
 
 SCHEMA = """
@@ -341,6 +341,15 @@ def _migration_v10(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE message_translations ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0")
 
 
+def _migration_v11(conn: sqlite3.Connection) -> None:
+    """本地翻译字符用量（按北京时间自然日累计，成功请求才计数）。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS translation_usage ("
+        "day TEXT PRIMARY KEY, chars INTEGER NOT NULL DEFAULT 0, "
+        "requests INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (4, "foundation_settings_meta", _migration_v4),
     (5, "governance_labels_rules", _migration_v5),
@@ -349,6 +358,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (8, "thread_refs_and_indexes", _migration_v8),
     (9, "message_translations", _migration_v9),
     (10, "translation_html", _migration_v10),
+    (11, "translation_usage", _migration_v11),
 ]
 
 

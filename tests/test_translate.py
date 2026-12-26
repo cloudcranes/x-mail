@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
@@ -89,6 +90,88 @@ def test_baidu_translator_signs_form_and_parses_response():
     assert translate.language_label("en") == "英语"
     assert translate.normalize_language("EN") == "en"
     assert translate.normalize_language("bogus") == translate.DEFAULT_LANGUAGE
+
+
+def test_baidu_translator_usage_counts_only_successful_requests():
+    forms: list[dict[str, str]] = []
+    tr = translate.BaiduTranslator(
+        "app-id", "secret-key", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_connector_lines_from(forms),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    assert tr.usage_chars == 0 and tr.usage_requests == 0
+    assert tr.translate("   ") == "" and forms == []
+    assert tr.translate("你好") == "T:你好"
+    assert (tr.usage_chars, tr.usage_requests) == (2, 1)
+    assert tr.translate_lines(["ab", "cd"]) == ["T:ab", "T:cd"]
+    assert forms[-1]["q"] == "ab\ncd"
+    assert (tr.usage_chars, tr.usage_requests) == (7, 2)
+
+    bad = translate.BaiduTranslator(
+        "app-id", "secret-key", "en",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=lambda target, method, headers, body, timeout: (
+            200, json.dumps({"error_code": "54004", "error_msg": "quota"}).encode(), {}
+        ),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    with pytest.raises(translate.TranslateError):
+        bad.translate("hello")
+    assert (bad.usage_chars, bad.usage_requests) == (0, 0)
+
+
+def test_translation_usage_persists_by_beijing_day_and_month(service):
+    svc = service
+    svc.translate_interval = 0
+    svc.translate_sleep = lambda seconds: None
+    forms: list[dict[str, str]] = []
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = _connector_from(forms)
+    svc.save_translation_settings({"app_id": "app-1", "key": "secret-1", "target_lang": "en"})
+    aid = add_account(svc)["id"]
+    mid1 = _ingest(svc, aid, "一月邮件", "一月正文")
+    mid2 = _ingest(svc, aid, "二月邮件", "二月正文")
+
+    jan_ts = int(datetime(2025, 1, 31, 15, 59, tzinfo=timezone.utc).timestamp())  # 北京时间 2025-01-31 23:59
+    feb_ts = int(datetime(2025, 1, 31, 16, 1, tzinfo=timezone.utc).timestamp())   # 北京时间 2025-02-01 00:01
+
+    svc.clock = lambda: jan_ts
+    svc.translate_message(mid1)
+    expected1 = sum(len(f["q"]) for f in forms)
+    assert len(forms) == 2
+    usage = svc.translation_status()["usage"]
+    assert usage["month"] == "2025-01" and usage["timezone"] == "UTC+8"
+    assert usage["today_chars"] == expected1 and usage["month_chars"] == expected1
+    assert usage["total_chars"] == expected1 and usage["today_requests"] == 2
+    assert usage["month_requests"] == 2 and usage["total_requests"] == 2
+    assert usage["last_used_at"] == jan_ts
+
+    cached = svc.translate_message(mid1)
+    assert cached["cached"] is True and len(forms) == 2
+    assert svc.translation_status()["usage"] == usage
+
+    svc.clock = lambda: feb_ts
+    svc.translate_message(mid2)
+    expected2 = sum(len(f["q"]) for f in forms[2:])
+    usage2 = svc.translation_status()["usage"]
+    assert usage2["month"] == "2025-02"
+    assert usage2["today_chars"] == expected2 and usage2["month_chars"] == expected2
+    assert usage2["total_chars"] == expected1 + expected2
+    assert usage2["today_requests"] == 2 and usage2["month_requests"] == 2
+    assert usage2["total_requests"] == 4 and usage2["last_used_at"] == feb_ts
+
+    # 失败响应不增加本地用量。
+    mid3 = _ingest(svc, aid, "失败邮件", "失败正文")
+    svc.net_connector = lambda target, method, headers, body, timeout: (
+        200, json.dumps({"error_code": "54004", "error_msg": "quota"}).encode(), {}
+    )
+    with pytest.raises(ApiError) as ei:
+        svc.translate_message(mid3)
+    assert ei.value.status == 502 and "余额" in str(ei.value)
+    assert svc.translation_status()["usage"] == usage2
 
 
 def test_baidu_error_mapping_and_boundaries():
@@ -516,6 +599,7 @@ def test_translation_http_settings_and_endpoint(tmp_path):
         data = r.json()
         assert data["provider"] == "baidu" and data["configured"] is False
         assert data["target_lang"] == "zh" and data["target_label"] == "简体中文"
+        assert data["usage"]["month_chars"] == 0 and data["usage"]["total_requests"] == 0
         assert any(l["code"] == "en" for l in data["languages"])
 
         r = s.put(base + "/api/settings/translation", json={"target_lang": "en"}, headers={"Origin": "http://evil.example"})
@@ -537,11 +621,18 @@ def test_translation_http_settings_and_endpoint(tmp_path):
         assert first["subject"] == "T:HTTP 主题" and "HTTP 正文" in first["body_text"]
         assert "T:HTTP 正文" in first["html"] and "img-src data:" in first["html"]
         assert len(forms) == 2
+        usage = s.get(base + "/api/settings/translation").json()["usage"]
+        assert usage["total_chars"] == sum(len(f["q"]) for f in forms)
+        assert usage["total_requests"] == len(forms) == usage["month_requests"]
         second = s.post(base + f"/api/messages/{mid}/translate", json={}).json()
         assert second["cached"] is True and len(forms) == 2
+        assert s.get(base + "/api/settings/translation").json()["usage"] == usage
 
         override = s.post(base + f"/api/messages/{mid}/translate", json={"target_lang": "jp"}).json()
         assert override["target_lang"] == "jp" and override["cached"] is False and len(forms) == 4
+        usage2 = s.get(base + "/api/settings/translation").json()["usage"]
+        assert usage2["total_chars"] == sum(len(f["q"]) for f in forms)
+        assert usage2["total_requests"] == len(forms)
         assert s.post(base + f"/api/messages/{mid}/translate", json={"target_lang": "bogus"}).status_code == 400
         assert s.post(base + "/api/messages/999999/translate", json={}).status_code == 404
 

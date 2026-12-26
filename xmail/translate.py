@@ -158,6 +158,8 @@ class BaiduTranslator:
         self.sleep = sleep
         self.monotonic = monotonic
         self._last_call: float | None = None
+        self.usage_chars = 0
+        self.usage_requests = 0
 
     def _throttle(self) -> None:
         if self.min_interval > 0 and self._last_call is not None:
@@ -229,6 +231,8 @@ class BaiduTranslator:
                 parts.append(str(dst))
         if not parts:
             raise TranslateError("百度翻译未返回结果", 502, "translation_empty")
+        self.usage_chars += len(text)
+        self.usage_requests += 1
         return parts
 
     def _call(self, text: str) -> str:

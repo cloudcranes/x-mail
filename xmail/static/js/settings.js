@@ -1267,6 +1267,24 @@
         '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
         '</div>';
     }
+    const usage = data.usage || {};
+    const fmtUsage = (value) => {
+      const n = Number(value) || 0;
+      try { return n.toLocaleString('zh-CN'); } catch (e) { return String(n); }
+    };
+    const usageNote = Number(usage.last_used_at) > 0
+      ? '最近调用 ' + esc(fmtFull(Number(usage.last_used_at))) + '。'
+      : '尚无调用记录。';
+    const usageHtml = '<div class="settings-oauth-section">' +
+      '<h5>' + I('languages', 'ic-sm') + ' 本地字符用量 <span class="pill-status">本地统计</span></h5>' +
+      '<p class="help">按本机实际成功发往百度翻译的源字符数累计，仅供额度参考，不代表百度官方余额。</p>' +
+      '<div class="translation-usage-grid">' +
+        '<div class="translation-usage-item"><span>本月（' + esc(usage.month || '') + '）</span><strong>' + fmtUsage(usage.month_chars) + '</strong><small>字符 · ' + fmtUsage(usage.month_requests) + ' 次请求</small></div>' +
+        '<div class="translation-usage-item"><span>今日</span><strong>' + fmtUsage(usage.today_chars) + '</strong><small>字符 · ' + fmtUsage(usage.today_requests) + ' 次请求</small></div>' +
+        '<div class="translation-usage-item"><span>累计</span><strong>' + fmtUsage(usage.total_chars) + '</strong><small>字符 · ' + fmtUsage(usage.total_requests) + ' 次请求</small></div>' +
+      '</div>' +
+      '<p class="help" style="margin:10px 0 0">成功请求的源文本才算一次；缓存命中不计入，HTML 标签不计入，批量请求包含换行符。按北京时间（UTC+8）划分今日与本月。' + usageNote + '</p>' +
+      '</div>';
     return '<div class="settings-pane">' +
       '<h4>邮件翻译</h4>' +
       '<p class="lead">使用百度翻译 API 按需翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到百度翻译；译文缓存保存在本机数据库。</p>' +
@@ -1283,6 +1301,7 @@
       '<label class="field-stack" style="max-width:280px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
       (fromEnv ? '<div class="settings-actions-row" style="justify-content:flex-start;margin-top:12px"><button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存目标语言</button></div>' : '') +
       '</div>' +
+      usageHtml +
       '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给百度翻译；原文与译文缓存保存在本机数据库。也可通过环境变量提供凭据，避免在界面中录入密钥。</div></div>' +
       '</div>';
   }
