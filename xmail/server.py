@@ -689,6 +689,10 @@ class Handler(BaseHTTPRequestHandler):
         if m and method == "POST":
             self._send_json(200, svc.unsubscribe_message(int(m.group(1)), self._read_json()))
             return
+        m = re.fullmatch(r"/api/messages/(\d+)/translate", path)
+        if m and method == "POST":
+            self._send_json(200, svc.translate_message(int(m.group(1)), self._read_json()))
+            return
         m = re.fullmatch(r"/api/messages/(\d+)/attachments/(\d+)", path)
         if m and method == "GET":
             filename, ctype, data = svc.get_attachment(int(m.group(1)), int(m.group(2)))
@@ -760,6 +764,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if method == "PUT":
                 self._send_json(200, svc.update_preferences(self._read_json()))
+                return
+        if path == "/api/settings/translation":
+            if method == "GET":
+                self._send_json(200, svc.translation_status())
+                return
+            if method == "PUT":
+                self._send_json(200, svc.save_translation_settings(self._read_json()))
                 return
 
         # ---- OAuth 配置与发起 ----

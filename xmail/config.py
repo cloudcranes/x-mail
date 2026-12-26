@@ -66,6 +66,8 @@ class Config:
     google_client_secret: str = ""
     microsoft_client_id: str = ""
     microsoft_client_secret: str = ""
+    baidu_app_id: str = ""
+    baidu_key: str = ""
     root: Path = ROOT
 
     @property
@@ -98,5 +100,7 @@ class Config:
             google_client_secret=os.environ.get("XMAIL_GOOGLE_CLIENT_SECRET", "").strip(),
             microsoft_client_id=os.environ.get("XMAIL_MICROSOFT_CLIENT_ID", "").strip(),
             microsoft_client_secret=os.environ.get("XMAIL_MICROSOFT_CLIENT_SECRET", "").strip(),
+            baidu_app_id=os.environ.get("XMAIL_BAIDU_APP_ID", "").strip(),
+            baidu_key=os.environ.get("XMAIL_BAIDU_KEY", "").strip(),
             root=root,
         )

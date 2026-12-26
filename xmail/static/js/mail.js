@@ -2259,6 +2259,110 @@
     return html;
   }
 
+  function emptyTranslationState() {
+    return {
+      messageId: null, showTranslated: false, loading: false, error: '',
+      subject: '', bodyText: '', targetLang: '', targetLabel: '',
+      translatedAt: 0, cached: false, truncated: false,
+    };
+  }
+
+  function resetReaderTranslation() {
+    if (S.translationAbort) {
+      try { S.translationAbort.abort(); } catch (e) { /* ignore */ }
+      S.translationAbort = null;
+    }
+    S.translationSeq = (S.translationSeq || 0) + 1;
+    S.translation = emptyTranslationState();
+  }
+
+  function translationFor(d) {
+    const tr = S.translation;
+    return tr && Number(tr.messageId) === Number(d && d.id) ? tr : null;
+  }
+
+  function translationViewState(d) {
+    const tr = translationFor(d);
+    const loading = !!(tr && tr.loading);
+    const error = (tr && tr.error) || '';
+    const hasTranslation = !!(tr && !loading && !error && (tr.targetLang || tr.bodyText || tr.subject || tr.translatedAt));
+    return { tr, loading, error, hasTranslation, showing: !!(hasTranslation && tr.showTranslated) };
+  }
+
+  function translationButtonMeta(d) {
+    const st = translationViewState(d);
+    let text = '翻译';
+    let label = '翻译邮件';
+    let title = '翻译邮件（百度翻译）';
+    if (st.loading) {
+      text = '翻译中';
+      label = '正在翻译';
+      title = '正在翻译…';
+    } else if (st.showing) {
+      text = '原文';
+      label = '查看原文';
+      title = '查看邮件原文';
+    } else if (st.hasTranslation) {
+      text = '译文';
+      label = '查看译文';
+      title = '查看邮件译文';
+    } else if (st.error) {
+      text = '重试';
+      label = '重试翻译';
+      title = '重试翻译';
+    }
+    return { st, text, label, title, icon: st.loading ? 'loader' : 'languages', spin: st.loading ? 'spin' : '' };
+  }
+
+  function translationButtonHtml(d) {
+    const meta = translationButtonMeta(d);
+    const active = meta.st.showing ? ' active' : '';
+    const disabled = meta.st.loading ? ' disabled' : '';
+    return '<button type="button" class="tb-btn tb-translate' + active + '" data-reader-action="toggle-translation" aria-label="' + meta.label + '" aria-pressed="' + (meta.st.showing ? 'true' : 'false') + '" title="' + meta.title + '"' + disabled + '>' +
+      I(meta.icon, meta.spin) + '<span>' + meta.text + '</span></button>';
+  }
+
+  function translationBannerHtml(d) {
+    const st = translationViewState(d);
+    if (!st.tr) return '';
+    if (st.loading) {
+      return '<div class="translation-banner loading" role="status">' + I('loader', 'spin') +
+        '<div class="translation-text"><strong>正在翻译</strong><span>主题与正文将发送至百度翻译，请稍候…</span></div></div>';
+    }
+    if (st.error) {
+      return '<div class="translation-banner error" role="alert">' + I('alert-circle') +
+        '<div class="translation-text"><strong>翻译失败</strong><span>' + esc(st.error) + '</span></div>' +
+        '<div class="translation-actions"><button type="button" class="btn btn-secondary btn-sm" data-reader-action="toggle-translation">' + I('refresh', 'ic-sm') + '重试</button></div></div>';
+    }
+    if (st.hasTranslation) {
+      const lang = st.tr.targetLabel || st.tr.targetLang || '目标语言';
+      const cacheNote = st.tr.cached ? ' · 缓存' : '';
+      return '<div class="translation-banner" role="status">' + I('languages') +
+        '<div class="translation-text"><strong>' + (st.showing ? '正在查看译文' : '译文已就绪') + '</strong>' +
+        '<span>百度翻译 · ' + esc(lang) + cacheNote + '</span></div>' +
+        '<div class="translation-actions"><button type="button" class="btn ' + (st.showing ? 'btn-secondary' : 'btn-primary') + ' btn-sm" data-reader-action="toggle-translation">' + (st.showing ? '查看原文' : '查看译文') + '</button></div></div>';
+    }
+    return '';
+  }
+
+  function updateReaderTranslationDom() {
+    const d = S.detail;
+    const pane = $id('reader-pane');
+    if (!d || !pane) return;
+    const meta = translationButtonMeta(d);
+    const btn = pane.querySelector('.tb-translate');
+    if (btn) {
+      btn.disabled = meta.st.loading;
+      btn.classList.toggle('active', meta.st.showing);
+      btn.setAttribute('aria-pressed', meta.st.showing ? 'true' : 'false');
+      btn.setAttribute('aria-label', meta.label);
+      btn.setAttribute('title', meta.title);
+      btn.innerHTML = I(meta.icon, meta.spin) + '<span>' + meta.text + '</span>';
+    }
+    const slot = pane.querySelector('.reader-translation-slot');
+    if (slot) slot.innerHTML = translationBannerHtml(d);
+  }
+
   function renderReader() {
     const pane = $id('reader-pane');
     if (!pane) return;
@@ -2287,6 +2391,7 @@
     const cat = catInfo(d.category, d.category_label);
     const attachments = (d.attachments || []).filter((a) => !a.inline);
     const avPrev = stepAvailability();
+    const trView = translationViewState(d);
 
     let html = '<div class="reader-view">';
     html += '<div class="reader-toolbar">' +
@@ -2302,6 +2407,7 @@
       '<button type="button" class="tb-btn primary" data-reader-action="reply" aria-label="回复" title="回复 (R)">' + I('reply') + '<span>回复</span></button>' +
       '<button type="button" class="icon-btn" data-reader-action="reply-all" aria-label="回复全部" title="回复全部">' + I('reply-all') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="forward" aria-label="转发" title="转发 (F)">' + I('forward') + '</button>' +
+      translationButtonHtml(d) +
       '<span class="tb-sep"></span>' +
       '<button type="button" class="icon-btn' + (d.flagged ? ' active' : '') + '" data-reader-action="toggle-star" aria-label="' + (d.flagged ? '取消星标' : '加星标') + '" aria-pressed="' + (d.flagged ? 'true' : 'false') + '" title="' + (d.flagged ? '取消星标' : '加星标') + '">' + I(d.flagged ? 'star-filled' : 'star') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-read" aria-label="' + (d.seen ? '标为未读' : '标为已读') + '" aria-pressed="' + (d.seen ? 'true' : 'false') + '" title="' + (d.seen ? '标为未读' : '标为已读') + '">' + I(d.seen ? 'mail-open' : 'mail') + '</button>' +
@@ -2315,7 +2421,8 @@
       '</div></div>';
 
     html += '<div class="reader-head">';
-    html += '<h2 class="reader-subject">' + esc(d.subject || '（无主题）') + '</h2>';
+    const subjectText = trView.showing && trView.tr.subject ? trView.tr.subject : (d.subject || '（无主题）');
+    html += '<h2 class="reader-subject">' + esc(subjectText) + '</h2>';
     html += '<div class="sender-row">' +
       '<span class="avatar avatar-lg" style="' + av + '" aria-hidden="true">' + esc(initialOf(d.sender_name, d.sender_email)) + '</span>' +
       '<div class="sender-info">' +
@@ -2334,6 +2441,7 @@
     html += '<div class="reader-mute-slot">' + readerMuteChipHtml(d) + '</div>';
     if (XM.privacyBannerHtml) html += XM.privacyBannerHtml(d);
     if (XM.unsubscribeBarHtml) html += XM.unsubscribeBarHtml(d);
+    html += '<div class="reader-translation-slot">' + translationBannerHtml(d) + '</div>';
 
     if (d.code_value) {
       html += '<div class="code-callout"><div><div class="cc-label">验证码</div><div class="cc-value">' + esc(d.code_value) + '</div></div>' +
@@ -2361,7 +2469,12 @@
     }
     html += '</div>';
 
-    html += '<div class="reader-body"><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe></div>';
+    if (trView.showing) {
+      html += '<div class="reader-body translation-body"><div class="translated-content">' + esc(trView.tr.bodyText || '（无正文）') + '</div>' +
+        (trView.tr.truncated ? '<p class="translation-note">' + I('info', 'ic-sm') + '正文较长，仅翻译了前部内容。</p>' : '') + '</div>';
+    } else {
+      html += '<div class="reader-body"><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe></div>';
+    }
     html += '</div>';
     pane.innerHTML = html;
     const frame = pane.querySelector('iframe.email-frame');
@@ -2429,6 +2542,7 @@
       try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
       S.detailAbort = null;
     }
+    resetReaderTranslation();
     S.readerPushed = false;
     S.selectedId = null;
     S.detail = null;
@@ -2457,6 +2571,7 @@
     const ctrl = new AbortController();
     S.detailAbort = ctrl;
     if (!silent) {
+      resetReaderTranslation();
       S.readerLoading = true;
       S.readerError = '';
       S.detail = null;
@@ -3020,6 +3135,75 @@
   }
   XM.onThemeChanged = onThemeChanged;
 
+  async function requestTranslation(id) {
+    const d = S.detail;
+    if (!d || Number(d.id) !== Number(id)) return;
+    if (S.translationAbort) {
+      try { S.translationAbort.abort(); } catch (e) { /* ignore */ }
+      S.translationAbort = null;
+    }
+    const ctrl = new AbortController();
+    S.translationAbort = ctrl;
+    const seq = ++S.translationSeq;
+    if (!S.translation || Number(S.translation.messageId) !== Number(id)) {
+      S.translation = Object.assign(emptyTranslationState(), { messageId: Number(id) });
+    }
+    const tr = S.translation;
+    tr.messageId = Number(id);
+    tr.loading = true;
+    tr.error = '';
+    tr.showTranslated = false;
+    updateReaderTranslationDom();
+    try {
+      const res = await api('/api/messages/' + encodeURIComponent(id) + '/translate', {
+        method: 'POST',
+        body: {},
+        timeout: 90000,
+        signal: ctrl.signal,
+      });
+      if (S.translationAbort === ctrl) S.translationAbort = null;
+      if (seq !== S.translationSeq) return;
+      if (!S.detail || Number(S.detail.id) !== Number(id)) return;
+      if (!res || !res.ok) throw new Error((res && res.error) || '翻译失败');
+      S.translation = Object.assign(emptyTranslationState(), {
+        messageId: Number(id),
+        showTranslated: true,
+        loading: false,
+        error: '',
+        subject: res.subject || '',
+        bodyText: res.body_text || '',
+        targetLang: res.target_lang || '',
+        targetLabel: res.target_label || '',
+        translatedAt: res.translated_at || 0,
+        cached: !!res.cached,
+        truncated: !!res.truncated,
+      });
+      renderReader();
+    } catch (e) {
+      if (S.translationAbort === ctrl) S.translationAbort = null;
+      if (seq !== S.translationSeq) return;
+      if (e.status === 401 || e.canceled) return;
+      if (!S.detail || Number(S.detail.id) !== Number(id)) return;
+      S.translation.loading = false;
+      S.translation.showTranslated = false;
+      S.translation.error = e.message || '翻译失败';
+      updateReaderTranslationDom();
+    }
+  }
+
+  function handleToggleTranslation() {
+    const d = S.detail;
+    if (!d) return;
+    const st = translationViewState(d);
+    if (st.loading) return;
+    if (st.hasTranslation) {
+      S.translation.showTranslated = !S.translation.showTranslated;
+      renderReader();
+      return;
+    }
+    requestTranslation(Number(d.id));
+  }
+
   async function handleReaderAction(action, el) {
     const d = S.detail;
     if (action === 'open-wizard') { XM.openWizard(); return; }
@@ -3031,6 +3215,7 @@
     if (action === 'reply') { XM.openCompose('reply', d); return; }
     if (action === 'reply-all') { XM.openCompose('reply_all', d); return; }
     if (action === 'forward') { XM.openCompose('forward', d); return; }
+    if (action === 'toggle-translation') { handleToggleTranslation(); return; }
     if (action === 'toggle-star') { toggleFlag(d.id, 'star'); return; }
     if (action === 'toggle-read') { toggleFlag(d.id, 'read'); return; }
     if (action === 'toggle-more') { toggleReaderMenu(el); return; }

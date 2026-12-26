@@ -62,6 +62,13 @@
     nextCursor: '',
     threadsOverride: null,
     sessionImages: new Set(),
+    translation: {
+      messageId: null, showTranslated: false, loading: false, error: '',
+      subject: '', bodyText: '', targetLang: '', targetLabel: '',
+      translatedAt: 0, cached: false, truncated: false,
+    },
+    translationSeq: 0,
+    translationAbort: null,
     preferences: null,
     capabilities: null,
     organize: { labelEditId: null },
@@ -72,6 +79,9 @@
     settingsPrefsError: '',
     settingsCaps: null,
     settingsCapsError: '',
+    settingsTranslation: null,
+    settingsTranslationLoading: false,
+    settingsTranslationError: '',
     items: [],
     total: 0,
     messageTotal: 0,
@@ -565,6 +575,10 @@
       try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
       S.detailAbort = null;
     }
+    if (S.translationAbort) {
+      try { S.translationAbort.abort(); } catch (e) { /* ignore */ }
+      S.translationAbort = null;
+    }
     if (XM.saveComposeDraftNow) {
       try { XM.saveComposeDraftNow(); } catch (e) { /* ignore */ }
     }
@@ -609,6 +623,12 @@
     S.nextCursor = '';
     S.threadsOverride = null;
     S.sessionImages = new Set();
+    S.translation = {
+      messageId: null, showTranslated: false, loading: false, error: '',
+      subject: '', bodyText: '', targetLang: '', targetLabel: '',
+      translatedAt: 0, cached: false, truncated: false,
+    };
+    S.translationSeq++;
     S.preferences = null;
     S.capabilities = null;
     S.organize = { labelEditId: null };
@@ -619,6 +639,9 @@
     S.settingsPrefsError = '';
     S.settingsCaps = null;
     S.settingsCapsError = '';
+    S.settingsTranslation = null;
+    S.settingsTranslationLoading = false;
+    S.settingsTranslationError = '';
     S.readerPushed = false;
     S.localChangeAt = 0;
     S.localPrefsAt = 0;
@@ -975,6 +998,8 @@
         if (XM.onPreferencesEvent) XM.onPreferencesEvent();
       } else if (msg.scope === 'search') {
         if (XM.onSearchEvent) XM.onSearchEvent();
+      } else if (msg.scope === 'translation') {
+        if (XM.onTranslationEvent) XM.onTranslationEvent();
       }
     }
   }

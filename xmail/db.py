@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 # 当前程序能理解的最高结构版本。旧版本的 user_version 仅作提示，升级判断以 schema_migrations 为准。
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 SNAPSHOT_KEEP = 3
 
 SCHEMA = """
@@ -320,12 +320,25 @@ def _migration_v8(conn: sqlite3.Connection) -> None:
     conn.execute("ANALYZE")
 
 
+def _migration_v9(conn: sqlite3.Connection) -> None:
+    """邮件译文缓存（按邮件、翻译服务与目标语言保存，随邮件删除级联清理）。"""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_translations ("
+        "message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, "
+        "provider TEXT NOT NULL DEFAULT 'baidu', target_lang TEXT NOT NULL, "
+        "source_hash TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', "
+        "body_text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+        "PRIMARY KEY(message_id, provider, target_lang))"
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (4, "foundation_settings_meta", _migration_v4),
     (5, "governance_labels_rules", _migration_v5),
     (6, "jobs_and_snooze", _migration_v6),
     (7, "unsubscribe_audit", _migration_v7),
     (8, "thread_refs_and_indexes", _migration_v8),
+    (9, "message_translations", _migration_v9),
 ]
 
 

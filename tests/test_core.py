@@ -556,7 +556,7 @@ def test_db_migrates_old_messages_table(tmp_path):
     assert "last_reconcile_at" in {r["name"] for r in db.query("PRAGMA table_info(folders)")}
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
     versions = [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     db.close()
     db2 = Database(path)
     assert db2.query_one("SELECT thread_key FROM messages WHERE folder='INBOX'")["thread_key"] == row["thread_key"]
@@ -632,10 +632,10 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     path = tmp_path / "app.db"
     db = Database(path)
     assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
-        1, 2, 3, 4, 5, 6, 7, 8
+        1, 2, 3, 4, 5, 6, 7, 8, 9
     ]
     for table in ("settings", "message_meta", "labels", "message_labels", "views", "sender_blocks",
-                  "thread_mutes", "jobs", "unsubscribe_log"):
+                  "thread_mutes", "jobs", "unsubscribe_log", "message_translations"):
         assert db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", (table,)) == 1
     db.close()
 
@@ -646,7 +646,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     conn.close()
     db = Database(path)
     assert db.scalar("PRAGMA user_version") == dbmod.SCHEMA_VERSION
-    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 8
+    assert db.scalar("SELECT COUNT(*) FROM schema_migrations") == 9
     db.close()
 
     # 较新版本数据库拒绝启动
@@ -690,7 +690,7 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     monkeypatch.setattr(dbmod, "MIGRATIONS", original)
     db = Database(path)
     assert [r["version"] for r in db.query("SELECT version FROM schema_migrations ORDER BY version")] == [
-        1, 2, 3, 4, 5, 6, 7, 8
+        1, 2, 3, 4, 5, 6, 7, 8, 9
     ]
     assert db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='labels'") == 1
     db.close()

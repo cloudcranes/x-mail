@@ -25,7 +25,7 @@ from typing import Any
 import unicodedata
 from urllib.parse import urlsplit
 
-from . import imap_client, net_guard, query as querymod, render_cache, smtp_client
+from . import imap_client, net_guard, query as querymod, render_cache, smtp_client, translate as translate_mod
 from .classifier import CATEGORIES, CATEGORY_LABELS
 from .config import Config
 from .crypto import Crypto
@@ -84,6 +84,8 @@ class MailService:
         self._unsub_lock = threading.Lock()
         self.net_resolver = None
         self.net_connector = None
+        self.translate_sleep = time.sleep
+        self.translate_interval = 0.15
         self._contacts_lock = threading.Lock()
         self._contacts_cache: tuple[float, list[dict[str, Any]]] | None = None
         self.cleanup_uploads()
@@ -299,6 +301,158 @@ class MailService:
         self.events.publish("change", {"scope": "preferences"})
         return self.preferences_public()
 
+    # ---------- 邮件翻译 ----------
+    TRANSLATE_TARGET_KEY = "translate_target_lang"
+    TRANSLATE_APP_KEY = "translate.baidu.app_id"
+    TRANSLATE_SECRET_KEY = "translate.baidu.key_enc"
+
+    def _translation_credentials(self) -> tuple[str, str, bool]:
+        env_app = str(getattr(self.config, "baidu_app_id", "") or "").strip()
+        env_key = str(getattr(self.config, "baidu_key", "") or "").strip()
+        app_id = env_app or str(self.db.get_meta(self.TRANSLATE_APP_KEY, "") or "").strip()
+        key = env_key
+        if not key:
+            enc = self.db.get_meta(self.TRANSLATE_SECRET_KEY, "")
+            if enc:
+                try:
+                    key = self.crypto.decrypt(enc)
+                except ValueError:
+                    key = ""
+        return app_id, str(key or "").strip(), bool(env_app or env_key)
+
+    def translation_target_lang(self) -> str:
+        raw = str(self.get_preference(self.TRANSLATE_TARGET_KEY, translate_mod.DEFAULT_LANGUAGE) or "")
+        return translate_mod.normalize_language(raw)
+
+    def translation_status(self, *, include_app_id: bool = True) -> dict[str, Any]:
+        app_id, key, from_env = self._translation_credentials()
+        out: dict[str, Any] = {
+            "provider": "baidu",
+            "configured": bool(app_id and key),
+            "has_key": bool(key),
+            "from_env": from_env,
+            "target_lang": self.translation_target_lang(),
+            "target_label": translate_mod.language_label(self.translation_target_lang()),
+            "languages": translate_mod.language_options(),
+        }
+        if include_app_id:
+            out["app_id"] = app_id
+        return out
+
+    def save_translation_settings(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ApiError("请求内容格式错误")
+        lang: str | None = None
+        if "target_lang" in data:
+            raw = str(data.get("target_lang") or "").strip().lower()
+            if raw not in translate_mod.LANGUAGE_LABELS:
+                raise ApiError("不支持的目标语言")
+            lang = raw
+        current_app, current_key, from_env = self._translation_credentials()
+        has_key = bool(current_key)
+        credential_fields = any(k in data for k in ("app_id", "key", "clear_key"))
+        if from_env and credential_fields:
+            raise ApiError("当前翻译凭据由环境变量提供，不能在此修改")
+        if not from_env and credential_fields:
+            clear = bool(data.get("clear_key"))
+            raw_key = data.get("key")
+            new_key = None if raw_key is None else str(raw_key).strip()
+            if clear and new_key:
+                raise ApiError("不能同时填写新密钥和清除密钥")
+            next_app = str(data.get("app_id") or "").strip() if "app_id" in data else current_app
+            if len(next_app) > 128:
+                raise ApiError("APPID 过长")
+            if new_key is not None and len(new_key) > 256:
+                raise ApiError("密钥过长")
+            if clear:
+                self.db.set_meta(self.TRANSLATE_APP_KEY, next_app)
+                self.db.delete_meta(self.TRANSLATE_SECRET_KEY)
+            else:
+                if not next_app:
+                    raise ApiError("请填写 APPID")
+                if not new_key and not has_key:
+                    raise ApiError("请填写密钥")
+                self.db.set_meta(self.TRANSLATE_APP_KEY, next_app)
+                if new_key:
+                    self.db.set_meta(self.TRANSLATE_SECRET_KEY, self.crypto.encrypt(new_key))
+        if lang is not None:
+            self._set_preference_raw(self.TRANSLATE_TARGET_KEY, lang)
+        self.events.publish("change", {"scope": "translation"})
+        return self.translation_status()
+
+    def _translation_result(
+        self, row: Any, stored: Any, target_lang: str, *, cached: bool, truncated: bool,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "message_id": int(row["id"]),
+            "provider": "baidu",
+            "target_lang": target_lang,
+            "target_label": translate_mod.language_label(target_lang),
+            "subject": str(stored["subject"] or ""),
+            "body_text": str(stored["body_text"] or ""),
+            "cached": bool(cached),
+            "truncated": bool(truncated),
+            "translated_at": int(stored["updated_at"] or 0),
+        }
+
+    def translate_message(self, message_id: int, data: Any = None) -> dict[str, Any]:
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ApiError("请求内容格式错误")
+        target_lang = self.translation_target_lang()
+        if "target_lang" in data and str(data.get("target_lang") or "").strip():
+            raw = str(data.get("target_lang") or "").strip().lower()
+            if raw not in translate_mod.LANGUAGE_LABELS:
+                raise ApiError("不支持的目标语言")
+            target_lang = raw
+        row = self._message_row(message_id)
+        app_id, key, _ = self._translation_credentials()
+        if not app_id or not key:
+            raise ApiError("请先在「设置 → 邮件翻译」中配置百度翻译 API", 400, "translation_not_configured")
+        subject = str(row["subject"] or "")
+        raw_plain = row["body_text"] or strip_html(row["body_html"] or "")
+        truncated = len(raw_plain) > translate_mod.MAX_BODY_CHARS
+        body_source = raw_plain[:translate_mod.MAX_BODY_CHARS]
+        if not subject.strip() and not body_source.strip():
+            raise ApiError("这封邮件没有可翻译的内容", 400)
+        source_hash = hashlib.sha1(
+            b"\0".join((subject.encode("utf-8", "replace"), body_source.encode("utf-8", "replace")))
+        ).hexdigest()
+        existing = self.db.query_one(
+            "SELECT * FROM message_translations WHERE message_id=? AND provider='baidu' AND target_lang=?",
+            (int(row["id"]), target_lang),
+        )
+        if existing is not None and existing["source_hash"] == source_hash:
+            return self._translation_result(row, existing, target_lang, cached=True, truncated=truncated)
+        translator = translate_mod.BaiduTranslator(
+            app_id, key, target_lang,
+            resolver=self.net_resolver, connector=self.net_connector, timeout=15.0,
+            min_interval=self.translate_interval, sleep=self.translate_sleep,
+        )
+        try:
+            translated_subject = translator.translate(subject) if subject.strip() else ""
+            translated_body = translator.translate(body_source) if body_source.strip() else ""
+        except translate_mod.TranslateError as exc:
+            raise ApiError(exc.message, exc.status, exc.code) from None
+        now = self._now()
+        self.db.execute(
+            "INSERT INTO message_translations(message_id, provider, target_lang, source_hash, subject, body_text, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(message_id, provider, target_lang) DO UPDATE SET "
+            "source_hash=excluded.source_hash, subject=excluded.subject, body_text=excluded.body_text, "
+            "updated_at=excluded.updated_at",
+            (int(row["id"]), "baidu", target_lang, source_hash, translated_subject, translated_body, now, now),
+        )
+        stored = self.db.query_one(
+            "SELECT * FROM message_translations WHERE message_id=? AND provider='baidu' AND target_lang=?",
+            (int(row["id"]), target_lang),
+        )
+        if stored is None:
+            raise ApiError("译文缓存写入失败", 500)
+        return self._translation_result(row, stored, target_lang, cached=False, truncated=truncated)
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "search": self.search.status_public(),
@@ -310,8 +464,10 @@ class MailService:
                 "unsubscribe": True,
                 "snooze": True,
                 "privacy_images": True,
+                "translation": True,
             },
             "privacy_images": self.privacy_policy(),
+            "translation": self.translation_status(include_app_id=False),
         }
 
     def rebuild_search_index(self) -> dict[str, Any]:

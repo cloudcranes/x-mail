@@ -429,6 +429,8 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
 .tb-btn:hover { background: var(--paper-2); color: var(--ink); }
 .tb-btn.primary { background: var(--accent-soft); color: var(--accent); }
 .tb-btn.primary:hover { background: #dbeae2; }
+.tb-btn.active { background: var(--accent-soft); color: var(--accent); }
+.tb-btn.active:hover { background: #dbeae2; }
 .tb-sep { width: 1px; height: 18px; background: var(--line); margin: 0 3px; flex-shrink: 0; }
 .mobile-back { display: none; }
 
@@ -465,6 +467,20 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
 .att-dl:hover { background: var(--paper-2); color: var(--ink); }
 .reader-body { flex: 1; min-height: 0; border-top: 1px solid var(--line-2); background: #fff; position: relative; }
 .email-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; color-scheme: light; }
+.reader-translation-slot:not(:empty) { margin-top: 12px; }
+.translation-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 9px 12px; border: 1px solid #cfe1d6; border-radius: 12px; background: var(--accent-softer); color: var(--ink-2); font-size: 12.5px; line-height: 1.45; }
+.translation-banner > .ic { flex-shrink: 0; color: var(--accent); }
+.translation-banner.loading { border-color: var(--line); background: var(--paper-2); }
+.translation-banner.loading > .ic { color: var(--ink-3); }
+.translation-banner.error { border-color: #efcfc6; background: var(--terra-soft); }
+.translation-banner.error > .ic { color: #b54835; }
+.translation-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
+.translation-text strong { font-size: 12.5px; color: var(--ink); }
+.translation-text span { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.translation-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.reader-body.translation-body { background: var(--paper); overflow-y: auto; padding: 24px 30px 40px; }
+.translated-content { max-width: 760px; margin: 0 auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.85; color: var(--ink); }
+.translation-note { max-width: 760px; margin: 18px auto 0; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .reader-loading { padding: 28px 30px; }
 .reader-loading .skel-line { height: 14px; margin-bottom: 12px; }
 .reader-loading .skel-title { height: 28px; width: 62%; margin-bottom: 20px; }
@@ -719,6 +735,8 @@ kbd.key { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2);
   .reader-toolbar .icon-btn { width: 32px; height: 32px; }
   .reader-head { padding: 14px 16px 11px; max-height: 44vh; }
   .reader-subject { font-size: 21px; margin-bottom: 12px; }
+  .reader-body.translation-body { padding: 18px 16px 28px; }
+  .translated-content { font-size: 14.5px; line-height: 1.8; }
   .sender-row { flex-wrap: wrap; }
   .reader-date { width: calc(100% - 53px); margin: 2px 0 0 53px; padding: 0; }
   .code-callout { flex-wrap: wrap; gap: 8px 12px; }
@@ -974,6 +992,12 @@ html[data-theme="dark"] .skel { background: linear-gradient(90deg, #1d2823 25%, 
 html[data-theme="dark"] .reader-empty { background: radial-gradient(90% 70% at 50% 30%, #19241f 0%, var(--paper) 70%); }
 html[data-theme="dark"] .tb-btn.primary { background: var(--accent-soft); color: #9fe0c8; }
 html[data-theme="dark"] .tb-btn.primary:hover { background: #234438; }
+html[data-theme="dark"] .tb-btn.active { background: var(--accent-soft); color: #9fe0c8; }
+html[data-theme="dark"] .tb-btn.active:hover { background: #234438; }
+html[data-theme="dark"] .translation-banner { background: #1b2a24; border-color: #2b4d40; }
+html[data-theme="dark"] .translation-banner.loading { background: var(--paper-2); border-color: var(--line); }
+html[data-theme="dark"] .translation-banner.error { background: var(--terra-soft); border-color: #5a3128; }
+html[data-theme="dark"] .translation-banner.error > .ic { color: #f2a895; }
 html[data-theme="dark"] .code-callout { background: linear-gradient(135deg, #2f2717, #2a2214); border-color: #4a3a1f; }
 html[data-theme="dark"] .code-callout .cc-label { color: #d3ad6a; }
 html[data-theme="dark"] .code-callout .cc-value { color: #f3cf8b; }
