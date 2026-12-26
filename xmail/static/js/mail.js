@@ -1453,7 +1453,7 @@
     html += '<div class="msg-top">' + (unread ? '<span class="unread-dot"></span>' : '') +
       '<span class="msg-sender">' + esc(sender) + '</span>' +
       (thread ? '<span class="thread-count" title="会话内 ' + item.thread_count + ' 封邮件">' + item.thread_count + '</span>' : '') +
-      (acc ? '<span class="msg-acct" title="' + esc(acc.email) + '"><i style="background:' + esc(acc.color) + '"></i>' + esc(shortAccount(acc)) + '</span>' : '') +
+      (acc ? '<span class="msg-acct" title="' + esc(acc.email) + '"><i style="background:' + esc(acc.color) + '"></i><span class="msg-acct-name">' + esc(shortAccount(acc)) + '</span></span>' : '') +
       '<span class="msg-time">' + esc(fmtTime(item.date_ts)) + '</span>' +
       (thread ? '<button type="button" class="thread-toggle" data-thread-toggle="' + esc(item.thread_key) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '" aria-label="' + (expanded ? '收起会话' : '展开会话') + '" title="' + (expanded ? '收起会话' : '展开会话') + '">' + I(expanded ? 'chevron-up' : 'chevron-down', 'ic-sm') + '</button>' : '') +
       '</div>';
@@ -2221,6 +2221,7 @@
       html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="next-msg">' + I('chevron-down', 'ic-sm') + '下一封</button>';
       html += '<div class="menu-sep"></div>';
     }
+    html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="toggle-read">' + I(d.seen ? 'mail-open' : 'mail', 'ic-sm') + (d.seen ? '标为未读' : '标为已读') + '</button>';
     html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="reply-all">' + I('reply-all', 'ic-sm') + '回复全部</button>';
     html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="forward">' + I('forward', 'ic-sm') + '转发</button>';
     html += '<div class="menu-sep"></div>';
@@ -2503,21 +2504,29 @@
     if (!d) return;
     const pane = $id('reader-pane');
     if (!pane) return;
-    const starBtn = pane.querySelector('[data-reader-action="toggle-star"]');
-    if (starBtn) {
+    pane.querySelectorAll('[data-reader-action="toggle-star"]').forEach((starBtn) => {
+      const label = d.flagged ? '取消星标' : '加星标';
+      if (starBtn.classList.contains('menu-item')) {
+        starBtn.innerHTML = I(d.flagged ? 'star-filled' : 'star', 'ic-sm') + label;
+        return;
+      }
       starBtn.classList.toggle('active', !!d.flagged);
-      starBtn.title = d.flagged ? '取消星标' : '加星标';
-      starBtn.setAttribute('aria-label', d.flagged ? '取消星标' : '加星标');
+      starBtn.title = label;
+      starBtn.setAttribute('aria-label', label);
       starBtn.setAttribute('aria-pressed', d.flagged ? 'true' : 'false');
       starBtn.innerHTML = I(d.flagged ? 'star-filled' : 'star');
-    }
-    const readBtn = pane.querySelector('[data-reader-action="toggle-read"]');
-    if (readBtn) {
-      readBtn.title = d.seen ? '标为未读' : '标为已读';
-      readBtn.setAttribute('aria-label', d.seen ? '标为未读' : '标为已读');
+    });
+    pane.querySelectorAll('[data-reader-action="toggle-read"]').forEach((readBtn) => {
+      const label = d.seen ? '标为未读' : '标为已读';
+      if (readBtn.classList.contains('menu-item')) {
+        readBtn.innerHTML = I(d.seen ? 'mail-open' : 'mail', 'ic-sm') + label;
+        return;
+      }
+      readBtn.title = label;
+      readBtn.setAttribute('aria-label', label);
       readBtn.setAttribute('aria-pressed', d.seen ? 'true' : 'false');
       readBtn.innerHTML = I(d.seen ? 'mail-open' : 'mail');
-    }
+    });
     const av = stepAvailability();
     const prevBtn = pane.querySelector('[data-reader-action="prev-msg"]');
     if (prevBtn) prevBtn.disabled = !av.prev;
@@ -2946,8 +2955,19 @@
 
   async function markAllRead() {
     if (S.bulkBusy) return;
-    const total = Math.max(0, Number(S.unreadTotal) || 0);
+    let total = Math.max(0, Number(S.unreadTotal) || 0);
     if (total <= 0) return;
+    if (mqPhone && mqPhone.matches) {
+      const ok = await confirmDialog({
+        title: '将当前范围的 ' + total + ' 封未读邮件标为已读？',
+        message: '这会改变这些邮件的已读状态；需要时可在每封邮件中重新标为未读。',
+        confirmText: '全部标为已读',
+      });
+      if (!ok) return;
+      if (S.bulkBusy) return;
+      total = Math.max(0, Number(S.unreadTotal) || 0);
+      if (total <= 0) return;
+    }
     resetSelection();
     syncSelectionDom();
     if (XM.announce) XM.announce('正在将当前范围的 ' + total + ' 封未读邮件标为已读');
@@ -3272,8 +3292,17 @@
     if (action === 'reply-all') { XM.openCompose('reply_all', d); return; }
     if (action === 'forward') { XM.openCompose('forward', d); return; }
     if (action === 'toggle-translation') { handleToggleTranslation(); return; }
-    if (action === 'toggle-star') { toggleFlag(d.id, 'star'); return; }
-    if (action === 'toggle-read') { toggleFlag(d.id, 'read'); return; }
+    if (action === 'toggle-star' || action === 'toggle-read') {
+      if (el && el.closest && el.closest('.reader-menu')) {
+        closeReaderMenu();
+        const more = document.querySelector('#reader-pane [data-reader-action="toggle-more"]');
+        if (more) {
+          try { more.focus({ preventScroll: true }); } catch (e) { try { more.focus(); } catch (err) { /* ignore */ } }
+        }
+      }
+      toggleFlag(d.id, action === 'toggle-star' ? 'star' : 'read');
+      return;
+    }
     if (action === 'toggle-more') { toggleReaderMenu(el); return; }
     if (action === 'archive') { closeReaderMenu(); doAction([d.id], 'archive'); return; }
     if (action === 'junk') { closeReaderMenu(); doAction([d.id], 'junk'); return; }
