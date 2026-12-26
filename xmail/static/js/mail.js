@@ -2262,7 +2262,7 @@
   function emptyTranslationState() {
     return {
       messageId: null, showTranslated: false, loading: false, error: '',
-      subject: '', bodyText: '', targetLang: '', targetLabel: '',
+      subject: '', bodyText: '', html: '', htmlImages: '', theme: '', targetLang: '', targetLabel: '',
       translatedAt: 0, cached: false, truncated: false,
     };
   }
@@ -2336,7 +2336,7 @@
     }
     if (st.hasTranslation) {
       const lang = st.tr.targetLabel || st.tr.targetLang || '目标语言';
-      const cacheNote = st.tr.cached ? ' · 缓存' : '';
+      const cacheNote = (st.tr.cached ? ' · 缓存' : '') + (st.tr.truncated ? ' · 仅翻译前部' : '');
       return '<div class="translation-banner" role="status">' + I('languages') +
         '<div class="translation-text"><strong>' + (st.showing ? '正在查看译文' : '译文已就绪') + '</strong>' +
         '<span>百度翻译 · ' + esc(lang) + cacheNote + '</span></div>' +
@@ -2469,8 +2469,11 @@
     }
     html += '</div>';
 
-    if (trView.showing) {
-      html += '<div class="reader-body translation-body"><div class="translated-content">' + esc(trView.tr.bodyText || '（无正文）') + '</div>' +
+    const trHasHtml = !!(trView.tr && (trView.tr.html || trView.tr.htmlImages));
+    if (trView.showing && trHasHtml) {
+      html += '<div class="reader-body translation-body"><iframe class="email-frame translation-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件译文"></iframe></div>';
+    } else if (trView.showing) {
+      html += '<div class="reader-body translation-body plain"><div class="translated-content">' + esc(trView.tr.bodyText || '（无正文）') + '</div>' +
         (trView.tr.truncated ? '<p class="translation-note">' + I('info', 'ic-sm') + '正文较长，仅翻译了前部内容。</p>' : '') + '</div>';
     } else {
       html += '<div class="reader-body"><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe></div>';
@@ -2478,7 +2481,13 @@
     html += '</div>';
     pane.innerHTML = html;
     const frame = pane.querySelector('iframe.email-frame');
-    if (frame) frame.srcdoc = d.html_images || d.html || '';
+    if (frame) {
+      if (trView.showing) {
+        frame.srcdoc = (d.images_loaded && trView.tr.htmlImages) ? trView.tr.htmlImages : (trView.tr.html || '');
+      } else {
+        frame.srcdoc = d.html_images || d.html || '';
+      }
+    }
     if (focusAction) {
       const back = pane.querySelector('[data-reader-action="' + focusAction + '"]');
       if (back && !back.disabled) {
@@ -2590,6 +2599,13 @@
       S.readerLoading = false;
       S.readerError = '';
       renderReader();
+      if (
+        S.translation && Number(S.translation.messageId) === Number(id)
+        && S.translation.showTranslated && !S.translation.loading
+        && detail.images_loaded && !S.translation.htmlImages
+      ) {
+        refreshTranslationTheme(id, XM.effectiveTheme());
+      }
       if (!silent) markReadOnOpen(id);
     } catch (e) {
       if (S.detailAbort === ctrl) S.detailAbort = null;
@@ -3118,10 +3134,13 @@
         if (themeAbort === ctrl) themeAbort = null;
         if (seq !== themeRefetchSeq || !S.detail || Number(S.detail.id) !== id) return;
         S.detail = detail;
+        const tr = S.translation && Number(S.translation.messageId) === id ? S.translation : null;
+        const trShowing = !!(tr && tr.showTranslated && (tr.html || tr.htmlImages));
         const frame = document.querySelector('#reader-pane iframe.email-frame');
-        if (frame) frame.srcdoc = detail.html_images || detail.html || '';
+        if (frame && !trShowing) frame.srcdoc = detail.html_images || detail.html || '';
         const printLink = document.querySelector('#reader-pane .reader-menu a[href*="/print"]');
         if (printLink) printLink.href = printUrl(detail, theme);
+        if (tr && (tr.html || tr.htmlImages) && !tr.loading) refreshTranslationTheme(id, theme);
       } catch (e) {
         if (themeAbort === ctrl) themeAbort = null;
       }
@@ -3134,6 +3153,32 @@
     }
   }
   XM.onThemeChanged = onThemeChanged;
+
+  async function refreshTranslationTheme(id, theme) {
+    try {
+      const current = S.detail;
+      if (!current || Number(current.id) !== Number(id)) return;
+      const images = !!current.images_loaded;
+      const res = await api('/api/messages/' + encodeURIComponent(id) + '/translate', {
+        method: 'POST',
+        body: { theme, images, target_lang: (S.translation && S.translation.targetLang) || '' },
+        timeout: 90000,
+      });
+      if (!res || !res.ok) return;
+      if (theme !== XM.effectiveTheme()) return;
+      if (!S.translation || Number(S.translation.messageId) !== Number(id)) return;
+      S.translation.html = res.html || '';
+      S.translation.htmlImages = res.html_images || '';
+      S.translation.theme = res.theme || theme;
+      const d = S.detail;
+      const frame = document.querySelector('#reader-pane iframe.email-frame');
+      if (frame && d && Number(d.id) === Number(id) && S.translation.showTranslated) {
+        frame.srcdoc = (d.images_loaded && S.translation.htmlImages)
+          ? S.translation.htmlImages
+          : (S.translation.html || '');
+      }
+    } catch (e) { /* ignore */ }
+  }
 
   async function requestTranslation(id) {
     const d = S.detail;
@@ -3155,9 +3200,10 @@
     tr.showTranslated = false;
     updateReaderTranslationDom();
     try {
+      const theme = XM.effectiveTheme();
       const res = await api('/api/messages/' + encodeURIComponent(id) + '/translate', {
         method: 'POST',
-        body: {},
+        body: { theme, images: !!d.images_loaded },
         timeout: 90000,
         signal: ctrl.signal,
       });
@@ -3172,6 +3218,9 @@
         error: '',
         subject: res.subject || '',
         bodyText: res.body_text || '',
+        html: res.html || '',
+        htmlImages: res.html_images || '',
+        theme: res.theme || theme,
         targetLang: res.target_lang || '',
         targetLabel: res.target_label || '',
         translatedAt: res.translated_at || 0,
@@ -3179,6 +3228,7 @@
         truncated: !!res.truncated,
       });
       renderReader();
+      if (theme !== XM.effectiveTheme()) refreshTranslationTheme(id, XM.effectiveTheme());
     } catch (e) {
       if (S.translationAbort === ctrl) S.translationAbort = null;
       if (seq !== S.translationSeq) return;

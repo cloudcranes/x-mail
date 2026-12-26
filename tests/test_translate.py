@@ -34,6 +34,19 @@ def _connector_from(forms: list[dict[str, str]]):
     return connector
 
 
+def _connector_lines_from(forms: list[dict[str, str]]):
+    def connector(target, method, headers, body, timeout):
+        form = _form(body)
+        forms.append(form)
+        text = form.get("q", "")
+        payload = json.dumps(
+            {"trans_result": [{"src": line, "dst": "T:" + line} for line in text.split("\n")]},
+            ensure_ascii=False,
+        )
+        return (200, payload.encode("utf-8"), {"Content-Type": "application/json"})
+    return connector
+
+
 # ---------------- 分块与客户端 ----------------
 def test_chunk_text_respects_limits_and_reconstructs():
     text = "第一行" * 900 + "\n" + "word " * 1200 + "。结束"
@@ -162,7 +175,11 @@ def test_translation_settings_cache_invalidation_and_cascade(service):
     assert svc.translate_message(mid)["cached"] is True and len(forms) == 4
 
     # 正文变化使源哈希失效
-    svc.db.execute("UPDATE messages SET body_text=? WHERE id=?", ("更新后的正文", mid))
+    new_html = '<div class="xmail-plain">更新后的正文</div>'
+    svc.db.execute(
+        "UPDATE messages SET body_text=?, body_html=?, body_html_images=? WHERE id=?",
+        ("更新后的正文", new_html, new_html, mid),
+    )
     changed = svc.translate_message(mid)
     assert changed["target_lang"] == "jp" and changed["cached"] is False
     assert changed["body_text"] == "T:更新后的正文"
@@ -186,14 +203,79 @@ def test_translation_truncates_long_body(service, monkeypatch):
     monkeypatch.setattr(translate, "MAX_BODY_CHARS", 20)
 
     aid = add_account(svc)["id"]
-    mid = _ingest(svc, aid, "长邮件", "0123456789" * 3)
+    mid = _ingest(svc, aid, "长邮件", "abcdefghij" * 3)
     svc.save_translation_settings({"app_id": "app-1", "key": "secret-1", "target_lang": "zh"})
     res = svc.translate_message(mid)
     assert res["truncated"] is True
     body_forms = [f for f in forms if f["q"] != "长邮件"]
     assert body_forms and all(len(f["q"]) <= 20 for f in body_forms)
-    assert body_forms[0]["q"] == ("0123456789" * 3)[:20]
-    assert res["body_text"] == "T:" + ("0123456789" * 3)[:20]
+    assert body_forms[0]["q"] == ("abcdefghij" * 3)[:20]
+    # 超出预算的后半段保留原文，仅前部翻译
+    assert res["body_text"] == "T:" + ("abcdefghij" * 3)
+
+
+def test_translate_empty_html_only_message_rejected_without_calls(service):
+    svc = service
+    svc.translate_interval = 0
+    svc.translate_sleep = lambda seconds: None
+    forms: list[dict[str, str]] = []
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = _connector_from(forms)
+    aid = add_account(svc)["id"]
+    mid = _ingest(svc, aid, " ", "", html='<img src="https://example.com/a.png" alt="a">')
+    svc.save_translation_settings({"app_id": "app-1", "key": "secret-1", "target_lang": "zh"})
+    with pytest.raises(ApiError) as ei:
+        svc.translate_message(mid)
+    assert ei.value.status == 400 and "没有可翻译" in str(ei.value) and forms == []
+
+
+def test_translation_returns_translated_html_docs(service):
+    svc = service
+    svc.translate_interval = 0
+    svc.translate_sleep = lambda seconds: None
+    forms: list[dict[str, str]] = []
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = _connector_lines_from(forms)
+
+    aid = add_account(svc)["id"]
+    mid = _ingest(
+        svc, aid, "图片邮件", "Hello there",
+        html='<p>Hello <b>there</b></p><img src="https://example.com/a.png" alt="A" width="100" />',
+    )
+    svc.save_translation_settings({"app_id": "app-1", "key": "secret-1", "target_lang": "zh"})
+    res = svc.translate_message(mid)
+    assert res["ok"] is True and res["truncated"] is False
+    assert "T:Hello" in res["html"] and "T:there" in res["html"]
+    assert 'src="data:image/gif;base64' in res["html"]
+    assert 'data-xmail-src="https://example.com/a.png"' in res["html"]
+    assert "img-src data:;" in res["html"]
+    assert 'src="https://example.com/a.png"' in res["html_images"]
+    assert "img-src data: https: http:;" in res["html_images"]
+
+    cached = svc.translate_message(mid)
+    assert cached["cached"] is True and cached["html"] == res["html"]
+    dark = svc.translate_message(mid, {"theme": "dark"})
+    assert dark["cached"] is True and dark["theme"] == "dark"
+    assert 'data-xmail-theme="dark"' in dark["html"]
+    assert "html_images" in dark and 'data-xmail-theme="dark"' in dark["html_images"]
+
+    svc.update_preferences({"privacy_images": "prompt"})
+    blocked = svc.translate_message(mid)
+    assert blocked["cached"] is True
+    assert "html_images" not in blocked
+    assert 'data-xmail-src="https://example.com/a.png"' in blocked["html"]
+    assert "img-src data:;" in blocked["html"]
+    one = svc.translate_message(mid, {"images": True})
+    assert 'src="https://example.com/a.png"' in one["html_images"]
+    assert "img-src data: https: http:;" in one["html_images"]
+    svc.update_preferences({"privacy_images": "load"})
+    loaded = svc.translate_message(mid)
+    assert "html_images" in loaded
+    storage = svc.db.query_one("SELECT * FROM message_translations WHERE message_id=?", (mid,))
+    assert "there" in storage["body_html"] and storage["truncated"] == 0
+    with pytest.raises(ApiError) as ei:
+        svc.translate_message(mid, {"theme": "bogus"})
+    assert ei.value.status == 400
 
 
 def test_translation_env_credentials_override(tmp_path):
@@ -223,6 +305,174 @@ def test_translation_env_credentials_override(tmp_path):
         assert form["sign"] == expected
     finally:
         svc.db.close()
+
+
+def test_translate_html_preserves_structure_images_and_skips_code():
+    forms: list[dict[str, str]] = []
+    tr = translate.BaiduTranslator(
+        "app-id", "secret-key", "zh",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_connector_lines_from(forms),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    html = (
+        '<style>.x{color:red}</style>'
+        '<table><tr><td><h1>Hello world</h1></td></tr></table>'
+        '<p>Read <a href="https://example.com/x">the story</a> &amp; more.</p>'
+        '<img src="https://example.com/a.png" alt="A" width="100" />'
+        '<pre>def f():\n  return 1</pre>'
+    )
+    out, truncated = translate.translate_html(tr, html)
+    assert truncated is False
+    assert '<style>.x{color:red}</style>' in out
+    assert '<a href="https://example.com/x"' in out
+    assert '<img src="https://example.com/a.png" alt="A" width="100" />' in out
+    assert '<pre>def f():\n  return 1</pre>' in out
+    assert "T:Hello world" in out and "T:the story" in out and "T:&amp; more." in out
+    assert "T:" + "<h1" not in out
+    # 标签与样式内容不发送给翻译接口，文本节点批量成行
+    assert len(forms) == 1
+    sent = forms[0]["q"]
+    assert "color:red" not in sent and "def f()" not in sent and "<h1>" not in sent
+    assert sent.split("\n") == ["Hello world", "Read", "the story", "& more."]
+
+
+def test_translate_html_translates_text_around_email_address():
+    calls: list[str] = []
+
+    class Fake:
+        def translate_lines(self, lines):
+            calls.extend(lines)
+            return [f"T:{line}" for line in lines]
+
+    out, truncated = translate.translate_html(
+        Fake(), '<p>你好，2761673190@qq.com:</p><p>contact me@example.com</p>'
+    )
+    assert truncated is False
+    assert calls == ["你好，2761673190@qq.com:", "contact me@example.com"]
+    assert "T:你好，2761673190@qq.com:" in out
+    assert "T:contact me@example.com" in out
+
+    plain, _ = translate.translate_html(Fake(), '<a href="mailto:a@b.com">a@b.com</a>')
+    assert "T:a@b.com" not in plain and ">a@b.com<" in plain
+
+
+def test_translate_html_skip_code_handles_nested_or_misplaced_end_tags():
+    calls: list[str] = []
+
+    class Fake:
+        def translate_lines(self, lines):
+            calls.extend(lines)
+            return [f"T:{line}" for line in lines]
+
+    out, truncated = translate.translate_html(
+        Fake(), '<pre>a</br>b</wrong>c</pre><p>after</p>'
+    )
+    assert truncated is False
+    assert calls == ["after"]
+    assert "<pre>a</br>b</wrong>c</pre>" in out
+    assert "T:after" in out
+
+    out2, _ = translate.translate_html(Fake(), '<p>one</p><code>x</b>y</code><p>two</p>')
+    assert "T:one" in out2 and "T:two" in out2
+    assert calls[-2:] == ["one", "two"]
+
+
+def test_translate_html_budget_truncates_without_losing_tail():
+    forms: list[dict[str, str]] = []
+    tr = translate.BaiduTranslator(
+        "app-id", "secret-key", "zh",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_connector_lines_from(forms),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    out, truncated = translate.translate_html(tr, "<p>abcdefghij</p><p>klmnopqrst</p>", max_chars=10)
+    assert truncated is True
+    assert "T:abcdefghij" in out and "<p>klmnopqrst</p>" in out
+    assert forms and forms[0]["q"] == "abcdefghij"
+
+
+def test_translate_html_keeps_same_text_once_and_escapes_translation():
+    calls: list[str] = []
+
+    class Fake:
+        def translate_lines(self, lines):
+            calls.extend(lines)
+            return [f"T:{line}" for line in lines]
+
+    out, truncated = translate.translate_html(Fake(), '<p>Hello</p><p>Hello</p><p>&lt;ok&gt; world</p>')
+    assert truncated is False
+    assert out.count("T:Hello") == 2
+    assert len(calls) == 2
+    assert "<ok> world" in calls
+    assert "&lt;ok&gt; world" in out and "T:<ok> world" not in out
+
+
+def test_translate_html_preserves_whitespace_in_preformatted_nodes():
+    calls: list[str] = []
+    forms: list[dict[str, str]] = []
+
+    class Fake:
+        def translate_lines(self, lines):
+            calls.extend(lines)
+            return [f"T:{line}" for line in lines]
+
+    html = '<div style="white-space: pre-wrap">Hello    world\nline2</div><p>tail</p>'
+    out, truncated = translate.translate_html(Fake(), html)
+    assert truncated is False
+    assert calls == ["Hello    world\nline2", "tail"]
+    assert "T:Hello    world\nline2" in out
+
+    tr = translate.BaiduTranslator(
+        "app-id", "secret-key", "zh",
+        resolver=lambda host, port: ["93.184.216.34"],
+        connector=_connector_lines_from(forms),
+        min_interval=0,
+        sleep=lambda seconds: None,
+    )
+    results = tr.translate_lines(["Hello world", "line1\nline2", "tail"])
+    assert results == ["T:Hello world", "T:line1\nT:line2", "T:tail"]
+    assert [f["q"] for f in forms] == ["Hello world", "line1\nline2", "tail"]
+
+
+def test_translate_html_escapes_entities_in_noscript_and_textarea():
+    calls: list[str] = []
+
+    class Fake:
+        def translate_lines(self, lines):
+            calls.extend(lines)
+            return [f"T:{line}" for line in lines]
+
+    html = (
+        '<noscript>&lt;b&gt;x&lt;/b&gt;</noscript>'
+        '<textarea>&lt;i&gt;y&lt;/i&gt;</textarea>'
+        '<p>after</p>'
+    )
+    out, truncated = translate.translate_html(Fake(), html)
+    assert truncated is False
+    assert calls == ["after"]
+    assert out == '<noscript>&lt;b&gt;x&lt;/b&gt;</noscript><textarea>&lt;i&gt;y&lt;/i&gt;</textarea><p>T:after</p>'
+
+
+def test_translate_html_translates_text_appended_to_url():
+    calls: list[str] = []
+
+    class Fake:
+        def translate_lines(self, lines):
+            calls.extend(lines)
+            return [f"T:{line}" for line in lines]
+
+    html = (
+        '<p>https://example.com，请点击查看</p>'
+        '<a href="https://example.com/path?q=1">https://example.com/path?q=1</a>'
+    )
+    out, truncated = translate.translate_html(Fake(), html)
+    assert truncated is False
+    assert calls == ["https://example.com，请点击查看"]
+    assert "T:https://example.com，请点击查看" in out
+    assert ">https://example.com/path?q=1</a>" in out
 
 
 # ---------------- HTTP ----------------
@@ -285,6 +535,7 @@ def test_translation_http_settings_and_endpoint(tmp_path):
         first = r.json()
         assert first["ok"] is True and first["cached"] is False and first["target_lang"] == "en"
         assert first["subject"] == "T:HTTP 主题" and "HTTP 正文" in first["body_text"]
+        assert "T:HTTP 正文" in first["html"] and "img-src data:" in first["html"]
         assert len(forms) == 2
         second = s.post(base + f"/api/messages/{mid}/translate", json={}).json()
         assert second["cached"] is True and len(forms) == 2

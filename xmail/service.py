@@ -381,9 +381,23 @@ class MailService:
         return self.translation_status()
 
     def _translation_result(
-        self, row: Any, stored: Any, target_lang: str, *, cached: bool, truncated: bool,
+        self, row: Any, stored: Any, target_lang: str, *, cached: bool, theme: str = "light",
+        images_loaded: bool = True,
     ) -> dict[str, Any]:
-        return {
+        html_fragment = str(stored["body_html"] or "") if "body_html" in stored.keys() else ""
+        if html_fragment:
+            html_doc = render_email_document(
+                harden_blocked_fragment(html_fragment), allow_remote=False, theme=theme
+            )
+            html_images = (
+                render_email_document(html_fragment, allow_remote=True, theme=theme)
+                if images_loaded else ""
+            )
+        else:
+            plain_fragment = text_to_html(str(stored["body_text"] or ""))
+            html_doc = render_email_document(plain_fragment, allow_remote=False, theme=theme)
+            html_images = html_doc if images_loaded else ""
+        out = {
             "ok": True,
             "message_id": int(row["id"]),
             "provider": "baidu",
@@ -391,16 +405,31 @@ class MailService:
             "target_label": translate_mod.language_label(target_lang),
             "subject": str(stored["subject"] or ""),
             "body_text": str(stored["body_text"] or ""),
+            "html": html_doc,
+            "theme": theme,
             "cached": bool(cached),
-            "truncated": bool(truncated),
+            "truncated": bool(stored["truncated"]) if "truncated" in stored.keys() else False,
             "translated_at": int(stored["updated_at"] or 0),
         }
+        if images_loaded:
+            out["html_images"] = html_images
+        return out
 
     def translate_message(self, message_id: int, data: Any = None) -> dict[str, Any]:
         if data is None:
             data = {}
         if not isinstance(data, dict):
             raise ApiError("请求内容格式错误")
+        theme = str(data.get("theme") or "light").strip().lower()
+        if theme not in ("light", "dark"):
+            raise ApiError("无效的主题")
+        raw_images = data.get("images")
+        if raw_images is None:
+            images: bool | None = None
+        elif isinstance(raw_images, bool):
+            images = raw_images
+        else:
+            images = str(raw_images).strip().lower() not in ("", "0", "false", "no")
         target_lang = self.translation_target_lang()
         if "target_lang" in data and str(data.get("target_lang") or "").strip():
             raw = str(data.get("target_lang") or "").strip().lower()
@@ -408,24 +437,41 @@ class MailService:
                 raise ApiError("不支持的目标语言")
             target_lang = raw
         row = self._message_row(message_id)
+        images_loaded, _ = self._image_loading(row, images)
         app_id, key, _ = self._translation_credentials()
         if not app_id or not key:
             raise ApiError("请先在「设置 → 邮件翻译」中配置百度翻译 API", 400, "translation_not_configured")
         subject = str(row["subject"] or "")
         raw_plain = row["body_text"] or strip_html(row["body_html"] or "")
-        truncated = len(raw_plain) > translate_mod.MAX_BODY_CHARS
         body_source = raw_plain[:translate_mod.MAX_BODY_CHARS]
-        if not subject.strip() and not body_source.strip():
+        html_source = str(row["body_html_images"] or row["body_html"] or "").strip()
+        if (
+            not subject.strip()
+            and not body_source.strip()
+            and not strip_html(html_source).strip()
+        ):
             raise ApiError("这封邮件没有可翻译的内容", 400)
         source_hash = hashlib.sha1(
-            b"\0".join((subject.encode("utf-8", "replace"), body_source.encode("utf-8", "replace")))
+            b"\0".join(
+                (
+                    subject.encode("utf-8", "replace"),
+                    body_source.encode("utf-8", "replace"),
+                    html_source.encode("utf-8", "replace"),
+                )
+            )
         ).hexdigest()
         existing = self.db.query_one(
             "SELECT * FROM message_translations WHERE message_id=? AND provider='baidu' AND target_lang=?",
             (int(row["id"]), target_lang),
         )
-        if existing is not None and existing["source_hash"] == source_hash:
-            return self._translation_result(row, existing, target_lang, cached=True, truncated=truncated)
+        if (
+            existing is not None
+            and existing["source_hash"] == source_hash
+            and (not html_source or existing["body_html"])
+        ):
+            return self._translation_result(
+                row, existing, target_lang, cached=True, theme=theme, images_loaded=images_loaded
+            )
         translator = translate_mod.BaiduTranslator(
             app_id, key, target_lang,
             resolver=self.net_resolver, connector=self.net_connector, timeout=15.0,
@@ -433,17 +479,28 @@ class MailService:
         )
         try:
             translated_subject = translator.translate(subject) if subject.strip() else ""
-            translated_body = translator.translate(body_source) if body_source.strip() else ""
+            if html_source:
+                translated_html, truncated = translate_mod.translate_html(
+                    translator, html_source, max_chars=translate_mod.MAX_BODY_CHARS
+                )
+                translated_body = strip_html(translated_html)
+            else:
+                translated_html = ""
+                translated_body = translator.translate(body_source) if body_source.strip() else ""
+                truncated = len(raw_plain) > translate_mod.MAX_BODY_CHARS
         except translate_mod.TranslateError as exc:
             raise ApiError(exc.message, exc.status, exc.code) from None
         now = self._now()
         self.db.execute(
             "INSERT INTO message_translations(message_id, provider, target_lang, source_hash, subject, body_text, "
-            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "body_html, truncated, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(message_id, provider, target_lang) DO UPDATE SET "
             "source_hash=excluded.source_hash, subject=excluded.subject, body_text=excluded.body_text, "
-            "updated_at=excluded.updated_at",
-            (int(row["id"]), "baidu", target_lang, source_hash, translated_subject, translated_body, now, now),
+            "body_html=excluded.body_html, truncated=excluded.truncated, updated_at=excluded.updated_at",
+            (
+                int(row["id"]), "baidu", target_lang, source_hash, translated_subject, translated_body,
+                translated_html, 1 if truncated else 0, now, now,
+            ),
         )
         stored = self.db.query_one(
             "SELECT * FROM message_translations WHERE message_id=? AND provider='baidu' AND target_lang=?",
@@ -451,7 +508,9 @@ class MailService:
         )
         if stored is None:
             raise ApiError("译文缓存写入失败", 500)
-        return self._translation_result(row, stored, target_lang, cached=False, truncated=truncated)
+        return self._translation_result(
+            row, stored, target_lang, cached=False, theme=theme, images_loaded=images_loaded
+        )
 
     def capabilities(self) -> dict[str, Any]:
         return {

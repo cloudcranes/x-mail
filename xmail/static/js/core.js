@@ -64,7 +64,7 @@
     sessionImages: new Set(),
     translation: {
       messageId: null, showTranslated: false, loading: false, error: '',
-      subject: '', bodyText: '', targetLang: '', targetLabel: '',
+      subject: '', bodyText: '', html: '', htmlImages: '', theme: '', targetLang: '', targetLabel: '',
       translatedAt: 0, cached: false, truncated: false,
     },
     translationSeq: 0,
@@ -625,7 +625,7 @@
     S.sessionImages = new Set();
     S.translation = {
       messageId: null, showTranslated: false, loading: false, error: '',
-      subject: '', bodyText: '', targetLang: '', targetLabel: '',
+      subject: '', bodyText: '', html: '', htmlImages: '', theme: '', targetLang: '', targetLabel: '',
       translatedAt: 0, cached: false, truncated: false,
     };
     S.translationSeq++;

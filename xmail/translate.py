@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
+import re
 import secrets
 import time
+from html.parser import HTMLParser
 from typing import Any, Callable
 from urllib.parse import urlencode
 
@@ -163,7 +166,7 @@ class BaiduTranslator:
                 self.sleep(wait)
         self._last_call = float(self.monotonic())
 
-    def _call(self, text: str) -> str:
+    def _request(self, text: str) -> list[str]:
         salt = secrets.token_hex(8)
         sign = hashlib.md5(
             f"{self.app_id}{text}{salt}{self.key}".encode("utf-8")
@@ -226,7 +229,65 @@ class BaiduTranslator:
                 parts.append(str(dst))
         if not parts:
             raise TranslateError("百度翻译未返回结果", 502, "translation_empty")
-        return "\n".join(parts)
+        return parts
+
+    def _call(self, text: str) -> str:
+        return "\n".join(self._request(text))
+
+    def translate_lines(self, lines: list[str]) -> list[str]:
+        """按行批量翻译：少量请求覆盖多个文本节点，结果与输入等长同序。"""
+        values = [str(item or "") for item in lines]
+        results = [""] * len(values)
+        todo = [i for i, value in enumerate(values) if value.strip()]
+        pos = 0
+        while pos < len(todo):
+            first = todo[pos]
+            line = values[first]
+            if (
+                "\n" in line
+                or "\r" in line
+                or len(line) > MAX_CHUNK_CHARS
+                or len(line.encode("utf-8")) > MAX_CHUNK_BYTES
+            ):
+                results[first] = self.translate(line)
+                pos += 1
+                continue
+            batch: list[int] = []
+            chars = 0
+            size = 0
+            cursor = pos
+            while cursor < len(todo):
+                idx = todo[cursor]
+                item = values[idx]
+                if (
+                    "\n" in item
+                    or "\r" in item
+                    or len(item) > MAX_CHUNK_CHARS
+                    or len(item.encode("utf-8")) > MAX_CHUNK_BYTES
+                ):
+                    break
+                extra_chars = len(item) + (1 if batch else 0)
+                extra_bytes = len(item.encode("utf-8")) + (1 if batch else 0)
+                if batch and (chars + extra_chars > MAX_CHUNK_CHARS or size + extra_bytes > MAX_CHUNK_BYTES):
+                    break
+                batch.append(idx)
+                chars += extra_chars
+                size += extra_bytes
+                cursor += 1
+            if not batch:
+                results[first] = self.translate(line)
+                pos += 1
+                continue
+            self._throttle()
+            parts = self._request("\n".join(values[idx] for idx in batch))
+            if len(parts) == len(batch):
+                for idx, dst in zip(batch, parts):
+                    results[idx] = dst
+            else:
+                for idx in batch:
+                    results[idx] = self.translate(values[idx])
+            pos = cursor
+        return results
 
     def translate(self, text: str) -> str:
         text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -241,3 +302,181 @@ class BaiduTranslator:
                 output.append(chunk)
             output.append(sep)
         return "".join(output)
+
+
+# ---------- HTML 文本节点翻译（保留排版、链接与图片） ----------
+_HTML_SKIP_TAGS = {"style", "script", "noscript", "title", "pre", "code", "svg", "textarea", "template"}
+_HTML_RAW_SKIP_TAGS = {"style", "script"}
+_HTML_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+    "source", "track", "wbr",
+}
+_URL_ONLY_RE = re.compile(r"(?i)^(?:https?://|www\.)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$")
+_EMAIL_ONLY_RE = re.compile(
+    r"(?i)^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
+)
+
+
+class _HTMLSegmenter(HTMLParser):
+    """把 HTML 拆成原样标签/跳过内容与待翻译文本节点。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tokens: list[tuple[str, Any]] = []
+        self._skip_root = ""
+        self._skip_depth = 0
+
+    def _raw(self, text: str) -> None:
+        if text:
+            self.tokens.append(("raw", text))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        name = (tag or "").lower()
+        raw = self.get_starttag_text() or f"<{name}>"
+        self._raw(raw)
+        void = name in _HTML_VOID_TAGS or raw.rstrip().endswith("/>")
+        if self._skip_depth:
+            if name == self._skip_root and not void:
+                self._skip_depth += 1
+            return
+        if name in _HTML_SKIP_TAGS and not void:
+            self._skip_root = name
+            self._skip_depth = 1
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        name = (tag or "").lower()
+        raw = self.get_starttag_text() or f"<{name} />"
+        self._raw(raw)
+
+    def handle_endtag(self, tag: str) -> None:
+        name = (tag or "").lower()
+        self._raw(f"</{name}>")
+        if self._skip_depth and name == self._skip_root:
+            self._skip_depth -= 1
+            if self._skip_depth == 0:
+                self._skip_root = ""
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        if self._skip_depth:
+            if self._skip_root in _HTML_RAW_SKIP_TAGS:
+                self._raw(data)
+            else:
+                self._raw(html_lib.escape(data, quote=False))
+            return
+        self.tokens.append(("text", data))
+
+    def handle_entityref(self, name: str) -> None:
+        if self._skip_depth:
+            self._raw("&" + name + ";")
+        else:
+            self.tokens.append(("text", "&" + name + ";"))
+
+    def handle_charref(self, name: str) -> None:
+        if self._skip_depth:
+            self._raw("&#" + name + ";")
+        else:
+            self.tokens.append(("text", "&#" + name + ";"))
+
+    def handle_comment(self, data: str) -> None:
+        self._raw("<!--" + data + "-->")
+
+    def handle_decl(self, decl: str) -> None:
+        self._raw("<!" + decl + ">")
+
+    def handle_pi(self, data: str) -> None:
+        self._raw("<?" + data + ">")
+
+
+def _should_translate(core: str) -> bool:
+    if not core or not any(ch.isalpha() for ch in core):
+        return False
+    if _URL_ONLY_RE.match(core) or _EMAIL_ONLY_RE.match(core):
+        return False
+    return True
+
+
+def translate_html(translator: BaiduTranslator, html_text: str, max_chars: int | None = None) -> tuple[str, bool]:
+    """翻译 HTML 文本节点并保留标签、样式、链接与图片。
+
+    返回 (译后 HTML, 是否因正文上限截断)。相同文本节点只发送一次；批量按行请求百度。
+    """
+    source = str(html_text or "")
+    if not source.strip():
+        return source, False
+    budget = MAX_BODY_CHARS if max_chars is None else max(0, int(max_chars))
+    segmenter = _HTMLSegmenter()
+    try:
+        segmenter.feed(source)
+        segmenter.close()
+    except Exception:  # noqa: BLE001
+        return source, False
+
+    tokens: list[tuple[Any, ...]] = []
+    keys: list[str] = []
+    key_to_index: dict[str, int] = {}
+    remaining = budget
+    truncated = False
+
+    for kind, payload in segmenter.tokens:
+        if kind == "raw":
+            tokens.append(("raw", payload))
+            continue
+        data = str(payload or "")
+        stripped = data.strip()
+        if not stripped:
+            tokens.append(("raw", html_lib.escape(data, quote=False)))
+            continue
+        left = data.lstrip()
+        lead_len = len(data) - len(left)
+        lead = data[:lead_len]
+        trimmed_right = left.rstrip()
+        trail = left[len(trimmed_right):]
+        core = trimmed_right.replace("\r\n", "\n").replace("\r", "\n")
+        if not _should_translate(core):
+            tokens.append(("raw", html_lib.escape(data, quote=False)))
+            continue
+        existing = key_to_index.get(core)
+        if existing is not None:
+            tokens.append(("tr", lead, existing, trail))
+            continue
+        if remaining <= 0:
+            truncated = True
+            tokens.append(("raw", html_lib.escape(data, quote=False)))
+            continue
+        if len(core) > remaining:
+            prefix = core[:remaining]
+            suffix = core[len(prefix):]
+            idx = len(keys)
+            keys.append(prefix)
+            tokens.append(("partial", lead, idx, suffix, trail))
+            remaining = 0
+            truncated = True
+            continue
+        idx = len(keys)
+        keys.append(core)
+        key_to_index[core] = idx
+        remaining -= len(core)
+        tokens.append(("tr", lead, idx, trail))
+
+    translations = translator.translate_lines(keys) if keys else []
+    if len(translations) != len(keys):
+        translations = list(translations) + [""] * (len(keys) - len(translations))
+
+    out: list[str] = []
+    for token in tokens:
+        if token[0] == "raw":
+            out.append(str(token[1]))
+        elif token[0] == "tr":
+            _, lead, idx, trail = token
+            dst = translations[idx].strip() or keys[idx]
+            out.append(str(lead) + html_lib.escape(dst, quote=False) + str(trail))
+        else:
+            _, lead, idx, suffix, trail = token
+            dst = translations[idx].strip() or keys[idx]
+            out.append(
+                str(lead) + html_lib.escape(dst, quote=False)
+                + html_lib.escape(str(suffix), quote=False) + str(trail)
+            )
+    return "".join(out), truncated
