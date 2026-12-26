@@ -165,7 +165,8 @@ def test_overview_providers_and_accounts_crud(web):
     }
     assert ov["folders"] == []
     assert ov["categories"] == {"important": 0, "code": 0, "bill": 0, "notice": 0, "promo": 0, "social": 0}
-    assert ov["sync"] == {"syncing": [], "errors": {}}
+    assert ov["sync"]["syncing"] == [] and ov["sync"]["pending"] == []
+    assert ov["sync"]["errors"] == {} and ov["sync"]["seq"] == 0
 
     providers = s.get(web.base + "/api/providers").json()["providers"]
     by_key = {p["key"]: p for p in providers}
@@ -572,8 +573,19 @@ def test_uploads_send_and_demo_block(web):
     assert r.status_code == 400 and "演示账户不能发信" in r.json()["error"]
     assert s.post(web.base + "/api/send", json={"to": "a@example.com"}).status_code == 400
     assert s.post(web.base + "/api/send", data=b"not json").status_code == 400
-    assert s.post(web.base + "/api/sync", json={}).json() == {"started": []}
-    assert s.post(web.base + f"/api/accounts/{demo_id}/sync", json={}).json() == {"started": []}
+    res = s.post(web.base + "/api/sync", json={}).json()
+    assert res["started"] == [] and res["running"] == [] and res["queued"] == [] and res["scope"] == "inbox"
+    res = s.post(web.base + "/api/sync", json={"scope": "full"}).json()
+    assert res["scope"] == "full" and res["started"] == []
+    res = s.post(web.base + f"/api/accounts/{demo_id}/sync", json={}).json()
+    assert res["started"] == [] and res["running"] == [] and res["queued"] == []
+    res = s.post(web.base + f"/api/accounts/{demo_id}/sync", json={"scope": "full"}).json()
+    assert res["scope"] == "full" and res["started"] == []
+    assert s.post(web.base + "/api/sync", json={"scope": "bogus"}).status_code == 400
+    assert s.post(web.base + f"/api/accounts/{demo_id}/sync", json={"scope": "background"}).status_code == 400
+    assert s.post(web.base + "/api/sync/status").status_code in (404, 405)
+    st = s.get(web.base + "/api/sync/status").json()
+    assert st["pending"] == [] and "syncing" in st and "seq" in st and "last_done_at" in st
     assert s.post(web.base + "/api/accounts/99999/sync", json={}).status_code == 404
 
 
@@ -638,7 +650,7 @@ def test_oauth_callback_redirects_and_success(web):
     svc.oauth.exchange_code = lambda provider, code, redirect_uri: {
         "access_token": "at", "refresh_token": "rt-cb", "expires_in": 3600, "id_token": id_token,
     }
-    svc.sync.request_sync = lambda account_id=None: []
+    svc.sync.request_sync = lambda account_id=None, **kwargs: {}
 
     r = s.get(web.base + f"/api/oauth/callback?code=code-1&state={state}", allow_redirects=False)
     assert r.status_code == 302
@@ -694,7 +706,7 @@ def test_auth_required_flow(secure_web):
     s.cookies.set("xmail_session", token)
     assert s.get(base + "/api/overview").status_code == 200
     assert s.get(base + "/api/providers").status_code == 200
-    assert s.post(base + "/api/sync", json={}).json() == {"started": []}
+    assert s.post(base + "/api/sync", json={}).json()["started"] == []
     # 已登录的写请求也校验来源
     r = s.post(base + "/api/messages/action", json={"ids": [1], "action": "read"}, headers={"Origin": "http://evil.example"})
     assert r.status_code == 403
@@ -735,7 +747,7 @@ def test_login_behind_host_rewriting_proxy(secure_web):
     st = s.get(base + "/api/settings/oauth").json()
     assert st["public_url"] == "https://mail.example.com"
     assert st["redirect_uri"] == "https://mail.example.com/api/oauth/callback"
-    assert s.post(base + "/api/sync", json={}, headers={"Origin": "https://mail.example.com"}).json() == {"started": []}
+    assert s.post(base + "/api/sync", json={}, headers={"Origin": "https://mail.example.com"}).json()["started"] == []
     assert s.post(base + "/api/sync", json={}, headers={"Origin": "https://evil.example"}).status_code == 403
 
 

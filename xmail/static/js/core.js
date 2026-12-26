@@ -41,7 +41,7 @@
   const S = (XM.S = {
     auth: null,
     providers: [],
-    overview: { accounts: [], counts: {}, categories: {}, sync: { syncing: [], errors: {} } },
+    overview: { accounts: [], counts: {}, categories: {}, sync: { syncing: [], pending: [], errors: {}, seq: 0, last_done_at: 0 } },
     overviewSig: '',
     view: 'inbox',
     folder: '',
@@ -257,6 +257,9 @@
         ov.counts, ov.categories,
         (ov.accounts || []).map((a) => [a.id, a.unread, a.total, a.last_sync_at, a.last_error, a.enabled, a.syncing]),
         (ov.sync && ov.sync.syncing) || [],
+        (ov.sync && ov.sync.pending) || [],
+        (ov.sync && ov.sync.seq) || 0,
+        (ov.sync && ov.sync.last_done_at) || 0,
         foldersSig(ov),
         ov.latest_inbox ? ov.latest_inbox.id : null,
         ov.labels || [],
@@ -938,8 +941,8 @@
 
   function handleServerEvent(msg) {
     if (!msg || !msg.kind) return;
-    if (msg.kind === 'sync') {
-      if (msg.ok && Number(msg.fetched) > 0) scheduleEventRefresh();
+    if (msg.kind === 'sync_start' || msg.kind === 'sync_done' || msg.kind === 'sync') {
+      scheduleEventRefresh();
       return;
     }
     if (msg.kind === 'notify') {
@@ -950,6 +953,10 @@
       if (msg.scope === 'messages') {
         if (msg.action === 'snooze_due') {
           if (Date.now() - S.localChangeAt >= 1200) scheduleEventRefresh();
+          return;
+        }
+        if (msg.action === 'sync') {
+          scheduleEventRefresh();
           return;
         }
         if (Date.now() - S.localChangeAt < 1200) return;
@@ -1001,7 +1008,7 @@
   XM.stopEventStream = stopEventStream;
 
   function hasSyncing(ov) {
-    return !!(ov && ov.sync && ov.sync.syncing && ov.sync.syncing.length);
+    return !!(ov && ov.sync && ((ov.sync.syncing && ov.sync.syncing.length) || (ov.sync.pending && ov.sync.pending.length)));
   }
 
   async function enterApp() {

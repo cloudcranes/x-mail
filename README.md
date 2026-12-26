@@ -62,6 +62,8 @@ python app.py
 | `XMAIL_IDLE` | `1` | 用 IMAP IDLE 实时监听新邮件，到达后立即同步；服务器不支持时自动退回定时同步 |
 | `XMAIL_INITIAL_SYNC` | `80` | 首次同步每个文件夹拉取的最新邮件数（10–500） |
 | `XMAIL_SYNC_ON_START` | `1` | 启动后是否立即同步一次 |
+| `XMAIL_SYNC_RECONCILE_INTERVAL` | `900` | 全文件夹完整对账间隔（秒，最小 60）；其余同步只查新增邮件 |
+| `XMAIL_SYNC_WORKERS` | `3` | 后台定时同步的并发账户数（1–8） |
 | `XMAIL_GOOGLE_CLIENT_ID` / `XMAIL_GOOGLE_CLIENT_SECRET` | 空 | Google OAuth 应用凭据（也可在页面设置中填写） |
 | `XMAIL_MICROSOFT_CLIENT_ID` / `XMAIL_MICROSOFT_CLIENT_SECRET` | 空 | Microsoft OAuth 应用凭据（也可在页面设置中填写） |
 | `XMAIL_LOG_LEVEL` | `INFO` | 日志级别 |

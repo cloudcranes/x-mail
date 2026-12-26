@@ -301,22 +301,30 @@ def pick_special_folders(folders: list[dict[str, Any]]) -> dict[str, str | None]
     }
 
 
-def select_folder(imap: imaplib.IMAP4, name: str, readonly: bool = False) -> int:
+def _response_int(imap: imaplib.IMAP4, key: str) -> int:
+    try:
+        typ, vdata = imap.response(key)
+        if typ != key or not vdata or not vdata[0]:
+            return 0
+        raw = vdata[0]
+        if isinstance(raw, bytes):
+            raw = raw.decode("ascii", "replace")
+        token = str(raw).strip().split()[0]
+        return int(token)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def select_folder_ex(imap: imaplib.IMAP4, name: str, readonly: bool = False) -> tuple[int, int]:
     typ, data = imap.select(quote_mailbox(name), readonly=readonly)
     if typ != "OK":
         detail = (data[0] if data else b"").decode("utf-8", "replace") if data else ""
         raise MailError(f"无法打开文件夹「{name}」：{detail[:120]}")
-    uidvalidity = 0
-    try:
-        typ, vdata = imap.response("UIDVALIDITY")
-        if typ == "UIDVALIDITY" and vdata and vdata[0]:
-            raw = vdata[0]
-            if isinstance(raw, bytes):
-                raw = raw.decode("ascii", "replace")
-            uidvalidity = int(str(raw).strip())
-    except Exception:  # noqa: BLE001
-        uidvalidity = 0
-    return uidvalidity
+    return _response_int(imap, "UIDVALIDITY"), _response_int(imap, "UIDNEXT")
+
+
+def select_folder(imap: imaplib.IMAP4, name: str, readonly: bool = False) -> int:
+    return select_folder_ex(imap, name, readonly=readonly)[0]
 
 
 def idle_wait(imap: imaplib.IMAP4, stop: threading.Event | None = None, max_wait: int = 1680, poll: float = 0.5) -> bool:
@@ -397,9 +405,12 @@ def search_all_uids(imap: imaplib.IMAP4, *, strict: bool = False) -> list[int]:
     return _parse_uids(data)
 
 
-def search_uids_since(imap: imaplib.IMAP4, last_uid: int) -> list[int]:
+def search_uids_since(imap: imaplib.IMAP4, last_uid: int, *, strict: bool = False) -> list[int]:
     typ, data = imap.uid("SEARCH", None, "UID", f"{last_uid + 1}:*")
     if typ != "OK":
+        if strict:
+            detail = data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else ""
+            raise MailError(f"增量列出邮件失败：{detail[:120]}")
         return []
     return [u for u in _parse_uids(data) if u > last_uid]
 

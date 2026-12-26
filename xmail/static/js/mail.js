@@ -236,19 +236,21 @@
     if (!el) return;
     el.classList.toggle('ptr-ready', state === 'ready');
     el.classList.toggle('ptr-refreshing', state === 'refreshing');
+    el.classList.toggle('ptr-pending', state === 'pending');
     el.classList.toggle('ptr-done', state === 'done');
     el.classList.toggle('ptr-error', state === 'error');
     const text = $id('ptr-text');
     if (text) {
       text.textContent = state === 'ready' ? '按住以刷新'
         : state === 'refreshing' ? '正在刷新…'
+        : state === 'pending' ? '后台同步中'
         : state === 'done' ? '已刷新'
         : state === 'error' ? '刷新失败'
         : '下拉刷新';
     }
     const icon = $id('ptr-icon');
     if (icon) {
-      if (state === 'refreshing') icon.innerHTML = I('refresh', 'spin');
+      if (state === 'refreshing' || state === 'pending') icon.innerHTML = I('refresh', 'spin');
       else if (state === 'done') icon.innerHTML = I('check');
       else if (state === 'error') icon.innerHTML = I('alert-triangle');
       else icon.innerHTML = I('chevron-down');
@@ -256,8 +258,9 @@
   }
 
   function finishPullRefresh(ok, msg) {
-    if (msg) toast(msg, ok ? 'success' : 'info', 2800);
-    ptrSetState(ok ? 'done' : 'error');
+    const neutral = ok === null || ok === undefined;
+    if (msg) toast(msg, neutral ? 'info' : (ok ? 'success' : 'info'), 2800);
+    ptrSetState(neutral ? 'pending' : (ok ? 'done' : 'error'));
     ptrApply(PULL_READY + 6, 1);
     ptrSetProgress(1);
     const el = $id('pull-refresh');
@@ -268,7 +271,7 @@
       ptrSetProgress(0);
       ptrSetState('idle');
       ptrBusy = false;
-    }, ok ? 700 : 1100);
+    }, neutral ? 1100 : (ok ? 700 : 1100));
   }
 
   async function doPullRefresh() {
@@ -295,41 +298,45 @@
         settle(false, allAccounts.length ? '演示账户不会连接网络；添加真实邮箱后即可同步' : '还没有可同步的真实邮箱');
         return;
       }
-      let started = [];
+      let res = null;
       try {
-        const res = acc
-          ? await api('/api/accounts/' + Number(acc.id) + '/sync', { method: 'POST', body: {} })
-          : await api('/api/sync', { method: 'POST', body: {} });
-        started = (res && res.started) || [];
+        res = acc
+          ? await api('/api/accounts/' + Number(acc.id) + '/sync', { method: 'POST', body: { scope: 'inbox' } })
+          : await api('/api/sync', { method: 'POST', body: { scope: 'inbox' } });
       } catch (e) {
         if (e.status !== 401) toast(e.message || '刷新失败', 'error', 4000);
         settle(false, '');
         return;
       }
-      const targetIds = acc ? [Number(acc.id)] : (started.length ? started.map(Number) : realAccounts.map((a) => Number(a.id)));
-      const syncingNow = ((S.overview.sync && S.overview.sync.syncing) || []).map(Number);
-      const active = started.length > 0 || targetIds.some((id) => syncingNow.includes(id));
-      if (!active) { settle(false, '邮箱正在同步或已暂停'); return; }
+      const targetIds = Array.from(new Set([
+        ...((res && res.started) || []),
+        ...((res && res.running) || []),
+        ...((res && res.queued) || []),
+      ].map(Number).filter(Boolean)));
+      if (!targetIds.length) { settle(false, '没有可同步的已启用邮箱'); return; }
       S.manualSync = true;
       updateSyncBtn();
-      XM.schedulePoll(600);
       let finished = false;
       const deadline = Date.now() + 25000;
       while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 650));
-        let ov = null;
-        try { ov = await XM.refreshOverviewOnly(); } catch (e) { /* ignore */ }
-        if (!ov) continue;
-        const syncing = ((ov.sync && ov.sync.syncing) || []).map(Number);
-        if (!targetIds.some((id) => syncing.includes(id))) { finished = true; break; }
+        try {
+          const st = await api('/api/sync/status', { timeout: 4000 });
+          const active = new Set([...((st && st.syncing) || []), ...((st && st.pending) || [])].map(Number));
+          if (!targetIds.some((id) => active.has(id))) { finished = true; break; }
+        } catch (e) {
+          if (e && e.status === 401) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300));
       }
-      S.manualSync = false;
-      updateSyncBtn();
       if (finished) {
+        S.manualSync = false;
+        updateSyncBtn();
+        try { await refreshOverviewOnly(); } catch (e) { /* ignore */ }
         try { await refreshLoaded(); } catch (e) { /* ignore */ }
         settle(true, '');
       } else {
-        settle(false, '仍在同步，完成后会自动更新');
+        XM.schedulePoll(1500);
+        settle(null, '后台同步中，完成后会自动更新');
       }
     } catch (e) {
       if (!e || e.status !== 401) toast((e && e.message) || '刷新失败', 'error', 4000);
@@ -347,7 +354,7 @@
     const ov = S.overview || {};
     return JSON.stringify([
       (ov.accounts || []).map((a) => [a.id, a.display_name, a.email, a.color, a.unread, a.syncing, a.last_error, a.last_sync_at, a.enabled]),
-      ov.counts || {}, (ov.sync && ov.sync.syncing) || [],
+      ov.counts || {}, (ov.sync && ov.sync.syncing) || [], (ov.sync && ov.sync.pending) || [],
       ov.folders || [],
       ov.snoozed || null,
       (S.labels || []).map((l) => [l.id, l.name, l.color, l.count, l.unread]),
@@ -379,7 +386,7 @@
     const accounts = ov.accounts || [];
     const counts = ov.counts || {};
     const sync = ov.sync || {};
-    const syncingIds = sync.syncing || [];
+    const syncingIds = Array.from(new Set([...(sync.syncing || []), ...(sync.pending || [])]));
     const totalUnread = accounts.reduce((n, a) => n + (a.unread || 0), 0);
     const eff = XM.effectiveTheme();
 
@@ -679,7 +686,8 @@
   function updateSyncBtn() {
     const btn = $id('sync-btn');
     if (!btn) return;
-    const syncing = S.manualSync || !!(S.overview.sync && S.overview.sync.syncing && S.overview.sync.syncing.length);
+    const sync = S.overview.sync || {};
+    const syncing = S.manualSync || !!((sync.syncing && sync.syncing.length) || (sync.pending && sync.pending.length));
     btn.innerHTML = I('refresh', syncing ? 'spin' : '');
     btn.title = syncing ? '正在同步…' : '同步全部邮箱';
     btn.setAttribute('aria-label', syncing ? '正在同步' : '同步全部邮箱');
@@ -1672,16 +1680,20 @@
     S.manualSync = true;
     updateSyncBtn();
     try {
-      const res = await api('/api/sync', { method: 'POST', body: {} });
+      const res = await api('/api/sync', { method: 'POST', body: { scope: 'inbox' } });
       const started = (res && res.started) || [];
-      if (!started.length) {
+      const running = (res && res.running) || [];
+      const queued = (res && res.queued) || [];
+      const targetIds = Array.from(new Set([...started, ...running, ...queued].map(Number).filter(Boolean)));
+      if (!targetIds.length) {
         S.manualSync = false;
         updateSyncBtn();
         const hasReal = accounts.some((a) => !a.is_demo && a.enabled);
-        toast(hasReal ? '邮箱正在同步或已暂停' : '演示账户不会连接网络；添加真实邮箱后即可同步', 'info', 3000);
+        toast(hasReal ? '当前没有可同步的已启用邮箱' : '演示账户不会连接网络；添加真实邮箱后即可同步', 'info', 3000);
         return;
       }
-      toast('正在同步 ' + started.length + ' 个邮箱…', 'info', 2200);
+      if (running.length || queued.length) toast('已有同步任务，正在等待完成…', 'info', 2400);
+      else toast('正在同步 ' + targetIds.length + ' 个邮箱…', 'info', 2200);
       XM.schedulePoll(800);
     } catch (e) {
       S.manualSync = false;

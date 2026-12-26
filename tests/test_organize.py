@@ -728,6 +728,11 @@ def test_sync_publishes_events(service, fake_imap):
         kinds = []
         while not q.empty():
             kinds.append(q.get_nowait())
-        assert any(k["kind"] == "sync" and k["account_id"] == acc["id"] and k["ok"] is True for k in kinds)
+        done = next(k for k in kinds if k["kind"] == "sync_done" and k["account_id"] == acc["id"])
+        start = next(k for k in kinds if k["kind"] == "sync_start" and k["account_id"] == acc["id"])
+        assert done["ok"] is True and done["scope"] == "full" and done["seq"] >= 1
+        assert svc.sync.status()["seq"] == done["seq"]
+        assert start["scope"] == "full"
+        assert any(k["kind"] == "change" and k.get("action") == "sync" for k in kinds)
     finally:
         svc.events.unsubscribe(q)

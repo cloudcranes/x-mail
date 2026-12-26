@@ -207,8 +207,8 @@ def test_demo_account_is_skipped_and_actions_local(service, fake_imap):
     from xmail.store import ingest_message
     mid = ingest_message(svc.db, svc.data_dir, demo_id, "INBOX", make_raw("演示邮件", "x", date_ts=1700000000), uid=1)
 
-    assert svc.sync.request_sync(demo_id) == []
-    assert svc.sync.request_sync(None) == []
+    assert svc.sync.request_sync(demo_id)["started"] == []
+    assert svc.sync.request_sync(None)["started"] == []
     assert svc.sync.sync_account(demo_id) == {"ok": True, "skipped": True, "demo": True}
     assert svc.list_accounts()[0]["is_demo"] is True
 
@@ -228,7 +228,7 @@ def test_request_sync_background_and_errors(service, fake_imap):
     state.add_message("INBOX", make_raw("后台同步", "x", date_ts=1700000001))
     acc = _account(svc, fake_imap)
     started = svc.sync.request_sync(acc["id"])
-    assert started == [acc["id"]]
+    assert started["started"] == [acc["id"]] and started["scope"] == "inbox"
     assert _wait_sync(svc, acc["id"])
     assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 1
     assert svc.sync.status()["errors"] == {}
@@ -392,10 +392,13 @@ def test_idle_watcher_triggers_sync_on_push(service, fake_imap, monkeypatch):
         return False
 
     monkeypatch.setattr(imap_client, "idle_wait", fake_idle)
-    monkeypatch.setattr(service.sync, "request_sync", lambda aid: events.append(("sync", aid)) or [aid])
+    monkeypatch.setattr(
+        service.sync, "request_sync",
+        lambda aid, **kw: events.append(("sync", aid, kw.get("scope"))) or {"started": [aid]},
+    )
     service.sync._idle_account(int(acc["id"]), stop_ev)
     assert ("select", "INBOX", True) in events
-    assert ("sync", int(acc["id"])) in events
+    assert ("sync", int(acc["id"]), "inbox") in events
     assert calls["idle"] == 2
 
 
@@ -419,8 +422,11 @@ def test_request_sync_pending_while_already_syncing(service, fake_imap):
     with service.sync._lock:
         service.sync._syncing.add(aid)
     try:
-        assert service.sync.request_sync(aid) == []
+        res = service.sync.request_sync(aid)
+        assert res["started"] == []
+        assert res["running"] == [aid]
         assert aid in service.sync._pending
+        assert service.sync.status()["pending"] == [aid]
     finally:
         with service.sync._lock:
             service.sync._syncing.discard(aid)
@@ -432,9 +438,9 @@ def test_sync_account_runs_pending_followup(service, fake_imap, monkeypatch):
     calls = []
     orig = service.sync.sync_account
 
-    def counting(account_id, force=False):
+    def counting(account_id, force=False, **kwargs):
         calls.append(account_id)
-        return orig(account_id, force)
+        return orig(account_id, force, **kwargs)
 
     monkeypatch.setattr(service.sync, "sync_account", counting)
     with service.sync._lock:
@@ -446,3 +452,159 @@ def test_sync_account_runs_pending_followup(service, fake_imap, monkeypatch):
     assert len(calls) >= 2
     while time.time() < deadline and service.sync.is_syncing(int(acc["id"])):
         time.sleep(0.02)
+
+
+def test_inbox_quick_sync_only_touches_inbox(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("旧收件", "a", date_ts=1700000001))
+    state.add_message("已发送", make_raw("旧已发", "s", sender_email="user@example.com", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+
+    assert svc.sync.sync_account(acc["id"])["ok"]
+    state.commands.clear()
+    state.add_message("INBOX", make_raw("新收件", "b", date_ts=1700000003))
+    state.add_message("已发送", make_raw("新已发", "t", sender_email="user@example.com", date_ts=1700000004))
+
+    res = svc.sync.sync_account(acc["id"], scope="inbox")
+    assert res == {"ok": True, "fetched": 1}
+    inbox = [r["subject"] for r in svc.db.query("SELECT subject FROM messages WHERE folder='INBOX' ORDER BY uid")]
+    sent = [r["subject"] for r in svc.db.query("SELECT subject FROM messages WHERE folder='已发送' ORDER BY uid")]
+    assert inbox == ["旧收件", "新收件"]
+    assert sent == ["旧已发"]
+
+    cmds = [c.split() for c in state.commands if c.strip()]
+    assert not any(len(c) > 1 and c[1].upper() == "LIST" for c in cmds)
+    selects = [c for c in cmds if len(c) > 1 and c[1].upper() == "SELECT"]
+    assert len(selects) == 1 and "INBOX" in selects[0]
+    search = [c for c in state.commands if "UID SEARCH" in c.upper()]
+    assert search and all(" ALL" not in c.upper() for c in search)
+    assert any("BODY.PEEK[]" in c.upper() for c in state.commands)
+
+
+def test_inbox_quick_sync_uses_uidnext_shortcut(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("已有", "a", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"])["ok"]
+
+    state.commands.clear()
+    res = svc.sync.sync_account(acc["id"], scope="inbox")
+    assert res == {"ok": True, "fetched": 0}
+    assert any("SELECT" in c.upper() and "INBOX" in c for c in state.commands)
+    assert not any("UID SEARCH" in c.upper() for c in state.commands)
+    assert not any("FETCH" in c.upper() for c in state.commands)
+
+
+def test_inbox_quick_sync_defers_reconcile_until_due(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("保留", "a", date_ts=1700000001))
+    state.add_message("INBOX", make_raw("将删除", "b", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    assert svc.sync.sync_account(aid)["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 2
+
+    state.folders["INBOX"]["messages"].pop(1)
+    state.commands.clear()
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 2
+    assert not any("UID SEARCH ALL" in c.upper() for c in state.commands)
+
+    svc.db.execute("UPDATE folders SET last_reconcile_at=0 WHERE account_id=? AND name='INBOX'", (aid,))
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 1
+    folder = svc.db.query_one("SELECT * FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
+    assert folder["last_reconcile_at"] and folder["last_reconcile_at"] > 0
+    assert any("UID SEARCH ALL" in c.upper() for c in state.commands)
+
+
+def test_inbox_quick_sync_backlog_advances_without_skipping(service, fake_imap, monkeypatch):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("起点", "a", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    assert svc.sync.sync_account(aid)["ok"]
+    for i in range(505):
+        state.add_message("INBOX", make_raw(f"积压{i}", "x", date_ts=1700000002 + i))
+
+    seen: list[list[int]] = []
+    monkeypatch.setattr(
+        imap_client, "fetch_messages",
+        lambda imap, uids, chunk=8: seen.append(list(uids)) or [],
+    )
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+    assert seen[0] == list(range(2, 502))
+    folder = svc.db.query_one("SELECT last_uid FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
+    assert folder["last_uid"] == 501
+
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+    assert seen[1] == list(range(502, 507))
+    folder = svc.db.query_one("SELECT last_uid FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
+    assert folder["last_uid"] == 506
+
+
+def test_sync_all_uses_bounded_concurrency(service, fake_imap, monkeypatch):
+    for i in range(4):
+        add_account(
+            service, email=f"user{i}@example.com", username="user@example.com",
+            imap_host="127.0.0.1", imap_port=fake_imap.port, imap_security="none",
+            smtp_host="127.0.0.1", smtp_port=fake_imap.port, smtp_security="none",
+        )
+    state = {"active": 0, "max": 0, "calls": [], "queue": []}
+    lock = threading.Lock()
+
+    def fake_sync(account_id, force=False, scope="full", **kwargs):
+        with lock:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+            state["calls"].append((int(account_id), scope))
+            state["queue"].append(bool(kwargs.get("_queue_if_busy")))
+        time.sleep(0.15)
+        with lock:
+            state["active"] -= 1
+        return {"ok": True}
+
+    monkeypatch.setattr(service.sync, "sync_account", fake_sync)
+    service.config.sync_workers = 2
+    start = time.monotonic()
+    service.sync.sync_all()
+    elapsed = time.monotonic() - start
+    assert len(state["calls"]) == 4
+    assert all(scope == "background" for _, scope in state["calls"])
+    assert all(state["queue"])
+    assert state["max"] == 2
+    assert elapsed < 0.55
+
+
+def test_background_sync_queues_when_account_busy(service, fake_imap):
+    svc = service
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    with svc.sync._lock:
+        svc.sync._syncing.add(aid)
+    try:
+        res = svc.sync.sync_account(aid, scope="background", _queue_if_busy=True)
+        assert res["skipped"] is True
+        with svc.sync._lock:
+            assert aid in svc.sync._pending
+            assert svc.sync._pending_scope[aid] == "background"
+    finally:
+        with svc.sync._lock:
+            svc.sync._syncing.discard(aid)
+            svc.sync._pending.discard(aid)
+            svc.sync._pending_scope.pop(aid, None)
+            svc.sync._pending_force.discard(aid)
+
+
+def test_pending_followup_cleared_when_stopping(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("停止前收件", "x", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    with svc.sync._lock:
+        svc.sync._pending.add(aid)
+        svc.sync._pending_scope[aid] = "inbox"
+    svc.sync._stop.set()
+    assert svc.sync.sync_account(aid, scope="inbox")["ok"]
+    st = svc.sync.status()
+    assert st["syncing"] == [] and st["pending"] == []

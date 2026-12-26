@@ -1104,6 +1104,7 @@ html[data-theme="dark"] .seg-btn.active { color: #0f1a16; }
   .ptr-ring-fg { stroke: var(--accent); stroke-linecap: round; stroke-dasharray: 100; stroke-dashoffset: 100; }
   .pull-refresh.ptr-ready .ptr-icon { transform: rotate(180deg); }
   .pull-refresh.ptr-refreshing .ptr-icon { transform: none; }
+  .pull-refresh.ptr-pending .ptr-icon { color: var(--accent); }
   .pull-refresh.ptr-done .ptr-icon { color: var(--accent-2); }
   .pull-refresh.ptr-error .ptr-icon { color: #b3402c; }
 

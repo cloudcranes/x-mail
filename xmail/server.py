@@ -620,9 +620,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(201, svc.create_account(self._read_json()))
             return
         if method == "POST" and path == "/api/sync":
-            self._read_json()
-            started = svc.sync.request_sync(None)
-            self._send_json(200, {"started": started})
+            body = self._read_json()
+            scope = str(body.get("scope") or "inbox").strip().lower()
+            if scope not in ("inbox", "full"):
+                raise ApiError("同步范围只能是 inbox 或 full", 400)
+            result = svc.sync.request_sync(None, scope=scope)
+            self._send_json(200, result)
+            return
+        if method == "GET" and path == "/api/sync/status":
+            self._send_json(200, svc.sync.status())
             return
         m = re.fullmatch(r"/api/accounts/(\d+)", path)
         if m:
@@ -636,11 +642,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
         m = re.fullmatch(r"/api/accounts/(\d+)/sync", path)
         if m and method == "POST":
-            self._read_json()
+            body = self._read_json()
+            scope = str(body.get("scope") or "inbox").strip().lower()
+            if scope not in ("inbox", "full"):
+                raise ApiError("同步范围只能是 inbox 或 full", 400)
             account_id = int(m.group(1))
             svc._account_row(account_id)
-            started = svc.sync.request_sync(account_id)
-            self._send_json(200, {"started": started})
+            result = svc.sync.request_sync(account_id, scope=scope)
+            self._send_json(200, result)
             return
 
         # ---- 邮件 ----

@@ -56,6 +56,8 @@ class Config:
     master_key: str = ""
     public_url: str = ""
     sync_interval: int = 300
+    sync_reconcile_interval: int = 900
+    sync_workers: int = 3
     initial_sync: int = 80
     demo: bool = False
     sync_on_start: bool = True
@@ -87,6 +89,8 @@ class Config:
             master_key=os.environ.get("XMAIL_MASTER_KEY", "").strip(),
             public_url=os.environ.get("XMAIL_PUBLIC_URL", "").strip().rstrip("/"),
             sync_interval=max(30, _int_env("XMAIL_SYNC_INTERVAL", 300)),
+            sync_reconcile_interval=max(60, _int_env("XMAIL_SYNC_RECONCILE_INTERVAL", 900)),
+            sync_workers=max(1, min(8, _int_env("XMAIL_SYNC_WORKERS", 3))),
             initial_sync=max(10, min(500, _int_env("XMAIL_INITIAL_SYNC", 80))),
             sync_on_start=_bool_env("XMAIL_SYNC_ON_START", True),
             idle_enabled=_bool_env("XMAIL_IDLE", True),
