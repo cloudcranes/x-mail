@@ -302,6 +302,7 @@
     const a = ac();
     titleEl.textContent = '附件中心';
     titleEl.title = '附件中心';
+    if (XM.updateSyncBtn) XM.updateSyncBtn();
     if (!subEl) return;
     if (a.loading && !a.items.length) {
       subEl.textContent = '正在加载附件…';

@@ -133,6 +133,7 @@
     settingsRuleEdit: null,
     settingsRuleProgress: '',
     manualSync: false,
+    manualSyncIds: new Set(),
     syncedErrors: new Set(),
     sidebarOpen: false,
     customFoldersOpen: false,
@@ -701,6 +702,7 @@
     S.readerLoading = false;
     S.readerError = '';
     S.manualSync = false;
+    S.manualSyncIds.clear();
     S.sidebarOpen = false;
     S.customFoldersOpen = false;
     S.accountsExpanded = false;
@@ -933,12 +935,25 @@
     const latest = ov && ov.latest_inbox;
     if (!latest) return;
     let last = 0;
-    try { last = Number(localStorage.getItem('xmail.notifyLastId') || '0'); } catch (e) { last = 0; }
-    if (!last) {
-      try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (e) { /* ignore */ }
+    let lastTs = 0;
+    let rawTs = null;
+    try {
+      last = Number(localStorage.getItem('xmail.notifyLastId') || '0');
+      rawTs = localStorage.getItem('xmail.notifyLastTs');
+      lastTs = Number(rawTs || '0');
+    } catch (e) { last = 0; lastTs = 0; rawTs = null; }
+    const latestId = Number(latest.id) || 0;
+    const latestTs = Number(latest.date_ts) || 0;
+    if (!last || rawTs === null) {
+      // 首次记录（或升级后首次记录时间水位）：以当前最新一封为基线，避免把存量邮件当新邮件。
+      try {
+        localStorage.setItem('xmail.notifyLastId', String(latestId));
+        localStorage.setItem('xmail.notifyLastTs', String(latestTs));
+      } catch (e) { /* ignore */ }
       return;
     }
-    if (document.hidden && notificationsActive() && Number(latest.id) > last && !latest.seen && !latest.notify_suppressed) {
+    // 历史邮件回填会拿到更大的自增 id，但 date_ts 早于水位线，不弹「新邮件」通知也不卡住后续新邮件。
+    if (document.hidden && notificationsActive() && latestId > last && latestTs >= lastTs && !latest.seen && !latest.notify_suppressed) {
       try {
         const n = new Notification('新邮件 · ' + (latest.sender_name || latest.sender_email || '未知发件人'), {
           body: latest.subject || '（无主题）',
@@ -951,8 +966,11 @@
         };
       } catch (e) { /* ignore */ }
     }
-    if (Number(latest.id) > last) {
-      try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (e) { /* ignore */ }
+    if (latestId > last || latestTs > lastTs) {
+      try {
+        if (latestId > last) localStorage.setItem('xmail.notifyLastId', String(latestId));
+        if (latestTs > lastTs) localStorage.setItem('xmail.notifyLastTs', String(latestTs));
+      } catch (e) { /* ignore */ }
     }
   }
   XM.notifyBaseline = notifyBaseline;

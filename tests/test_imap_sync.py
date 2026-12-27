@@ -9,7 +9,7 @@ import pytest
 
 from fakes import FakeIMAPServer, FakeSMTPServer
 from helpers import add_account, make_raw
-from xmail import imap_client
+from xmail import imap_client, sync as sync_module
 from xmail.imap_client import MailError
 
 
@@ -541,6 +541,198 @@ def test_inbox_quick_sync_backlog_advances_without_skipping(service, fake_imap, 
     assert seen[1] == list(range(502, 507))
     folder = svc.db.query_one("SELECT last_uid FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
     assert folder["last_uid"] == 506
+
+
+def test_full_sync_backfills_older_messages(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"旧邮件{i}", f"正文{i}", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    svc.config.initial_sync = 3
+
+    assert svc.sync.sync_account(acc["id"]) == {"ok": True, "fetched": 3}
+    rows = svc.db.query("SELECT uid, subject FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [3, 4, 5]
+
+    assert svc.sync.sync_account(acc["id"], scope="full") == {"ok": True, "fetched": 2}
+    rows = svc.db.query("SELECT uid, subject FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [1, 2, 3, 4, 5]
+    assert [r["subject"] for r in rows] == [f"旧邮件{i}" for i in range(5)]
+
+
+def test_background_sync_backfills_inbox_but_not_sent(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"收件{i}", "x", date_ts=1700000000 + i))
+        state.add_message("已发送", make_raw(f"已发{i}", "y", sender_email="user@example.com", date_ts=1700001000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 3
+
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 6}
+    svc.db.execute("UPDATE folders SET last_reconcile_at=0 WHERE account_id=?", (aid,))
+    assert svc.sync.sync_account(aid, scope="background") == {"ok": True, "fetched": 2}
+    inbox = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    sent = svc.db.query("SELECT uid FROM messages WHERE folder='已发送' ORDER BY uid")
+    assert [r["uid"] for r in inbox] == [1, 2, 3, 4, 5]
+    assert [r["uid"] for r in sent] == [3, 4, 5]
+
+    # 手动 full 同步才补齐已发送等非收件箱文件夹
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    sent = svc.db.query("SELECT uid FROM messages WHERE folder='已发送' ORDER BY uid")
+    assert [r["uid"] for r in sent] == [1, 2, 3, 4, 5]
+
+
+def test_backfill_respects_batch_limit(service, fake_imap, monkeypatch):
+    svc, state = service, fake_imap.state
+    monkeypatch.setattr(sync_module, "BACKFILL_BATCH", 2)
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"批次{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 1
+
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 1}
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [3, 4, 5]
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [1, 2, 3, 4, 5]
+
+
+def test_backfill_skips_unfetchable_uid_without_repeating(service, fake_imap, monkeypatch):
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"容错{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 3
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 3}
+
+    orig = imap_client.fetch_messages
+    attempted: list[int] = []
+
+    def flaky(imap, uids, chunk=8):
+        attempted.extend(uids)
+        return [it for it in orig(imap, uids, chunk) if int(it["uid"]) != 2]
+
+    monkeypatch.setattr(imap_client, "fetch_messages", flaky)
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
+    rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [1, 3, 4, 5]
+    assert attempted == [2, 1]
+
+    # 服务器返回 OK 但该 UID 无正文时不能每轮反复重拉
+    attempted.clear()
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 0}
+    assert attempted == []
+
+
+def test_backfill_retries_transient_ingest_failure(service, fake_imap, monkeypatch):
+    svc, state = service, fake_imap.state
+    for i in range(4):
+        state.add_message("INBOX", make_raw(f"瞬断{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 2
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 2}
+
+    import xmail.sync as sync_mod
+    orig_ingest = sync_mod.ingest_message
+    fail_once = {"done": False}
+
+    def flaky_ingest(*args, **kwargs):
+        if not fail_once["done"] and kwargs.get("uid") == 1:
+            fail_once["done"] = True
+            raise RuntimeError("simulated transient disk error")
+        return orig_ingest(*args, **kwargs)
+
+    monkeypatch.setattr(sync_mod, "ingest_message", flaky_ingest)
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
+    rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [2, 3, 4]
+
+    # 游标退回到失败 UID=1，下一轮能补回它；已入库的 uid=2 不会重复拉
+    monkeypatch.setattr(sync_mod, "ingest_message", orig_ingest)
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
+    rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [1, 2, 3, 4]
+
+
+def test_backfill_skips_rules_on_historical_messages(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_folder("垃圾邮件", special="\\Junk")
+    for i in range(5):
+        subject = f"订阅归档{i}" if i < 3 else f"日常邮件{i}"
+        raw = (
+            f"From: News <news@news.example>\r\nTo: user@example.com\r\n"
+            f"Subject: {subject}\r\nDate: Mon, 13 Nov 2023 00:00:0{i} +0000\r\n\r\n正文{i}\r\n"
+        ).encode("utf-8")
+        state.add_message("INBOX", raw)
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.create_rule({
+        "name": "订阅归档入垃圾箱", "account_id": aid,
+        "match_subject": "订阅归档", "action_move": "junk",
+    })
+    svc.config.initial_sync = 2
+
+    # 首同步拉到最新 2 封（不匹配规则），留在 INBOX
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 2}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 2
+
+    # 回填的旧邮件不触发「新邮件规则」，避免把历史归档重新搬运
+    assert svc.sync.sync_account(aid, scope="inbox", _force_reconcile=True) == {"ok": True, "fetched": 3}
+    inbox = svc.db.query("SELECT subject FROM messages WHERE folder='INBOX' ORDER BY date_ts")
+    assert [r["subject"] for r in inbox] == ["订阅归档0", "订阅归档1", "订阅归档2", "日常邮件3", "日常邮件4"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='垃圾邮件'") == 0
+
+    # 游标已归零后，即便有旧邮件后来被移出 INBOX，也不会被当缺失邮件拉回
+    svc.db.execute("UPDATE messages SET folder='归档', folder_role='archive' WHERE subject='订阅归档0'")
+    assert svc.sync.sync_account(aid, scope="inbox", _force_reconcile=True) == {"ok": True, "fetched": 0}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 4
+
+
+def test_manual_inbox_sync_force_reconciles_without_touching_other_folders(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"收件{i}", "x", date_ts=1700000000 + i))
+        state.add_message("已发送", make_raw(f"已发{i}", "y", sender_email="user@example.com", date_ts=1700001000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 2
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 4}
+    # full 已把已发送游标推满但本地仍只有最近 2 封；INBOX 同样只有最近 2 封
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 2
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='已发送'") == 2
+    # last_reconcile_at 刚更新，普通快路径不会对账
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+
+    # 手动点击同步：强制对账 INBOX 并立即补齐旧邮件，但不拉取其他文件夹
+    assert svc.sync.sync_account(aid, scope="inbox", _force_reconcile=True) == {"ok": True, "fetched": 3}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 5
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='已发送'") == 2
+
+
+def test_uidvalidity_reset_clears_backfill_cursor(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"旧{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 2
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 2}
+
+    state.uidvalidity = 500
+    state.folders["INBOX"] = {"uidvalidity": 500, "next_uid": 1, "messages": {}, "special": ""}
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"新{i}", "y", date_ts=1700001000 + i))
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 2}
+    assert svc.db.get_meta(svc.sync._backfill_key(aid, "INBOX"), "") == ""
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 3}
+    rows = svc.db.query("SELECT uidvalidity, subject FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [(r["uidvalidity"], r["subject"]) for r in rows] == [(500, f"新{i}") for i in range(5)]
 
 
 def test_sync_all_uses_bounded_concurrency(service, fake_imap, monkeypatch):

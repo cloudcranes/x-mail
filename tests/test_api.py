@@ -673,6 +673,35 @@ def test_uploads_send_and_demo_block(web):
     assert s.post(web.base + "/api/accounts/99999/sync", json={}).status_code == 404
 
 
+def test_manual_sync_endpoint_scopes_to_selected_account(web, monkeypatch):
+    s = _session(web.base)
+    base = web.base
+    svc = web.app.service
+    calls = []
+
+    def fake_request_sync(account_id=None, scope="inbox", force=False, force_reconcile=False):
+        calls.append((account_id, scope, force, force_reconcile))
+        return {"started": [account_id] if account_id is not None else [1, 2], "running": [], "queued": [],
+                "scope": scope, "seq": 1}
+
+    monkeypatch.setattr(svc.sync, "request_sync", fake_request_sync)
+    cur = svc.db.execute(
+        "INSERT INTO accounts(email, display_name, provider, color, auth_type, secret_enc, imap_host, created_at) "
+        "VALUES('sync-scope@example.com','同步测试','custom','#2f6f5e','password','','imap.example.com',?)",
+        (svc.db.now(),),
+    )
+    aid = int(cur.lastrowid)
+
+    r = s.post(f"{base}/api/accounts/{aid}/sync", json={"scope": "inbox"})
+    assert r.status_code == 200 and r.json()["started"] == [aid]
+    assert calls[-1] == (aid, "inbox", False, True)
+
+    r = s.post(f"{base}/api/sync", json={"scope": "inbox"})
+    assert r.status_code == 200 and r.json()["started"] == [1, 2]
+    assert calls[-1] == (None, "inbox", False, True)
+
+
+
 def test_oauth_settings_and_start(web):
     s = _session(web.base)
     base = web.base

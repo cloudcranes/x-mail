@@ -19,6 +19,7 @@ log = logging.getLogger("xmail.sync")
 
 SCOPES = ("inbox", "background", "full")
 _SCOPE_RANK = {"inbox": 1, "background": 2, "full": 3}
+BACKFILL_BATCH = 200
 
 
 def normalize_scope(scope: str | None) -> str:
@@ -44,6 +45,7 @@ class SyncManager:
         self._pending: set[int] = set()
         self._pending_scope: dict[int, str] = {}
         self._pending_force: set[int] = set()
+        self._pending_reconcile: set[int] = set()
         self._errors: dict[int, str] = {}
         self._seq = 0
         self._last_done_at = 0
@@ -128,6 +130,7 @@ class SyncManager:
 
     def request_sync(
         self, account_id: int | None = None, scope: str = "inbox", force: bool = False,
+        force_reconcile: bool = False,
     ) -> dict[str, Any]:
         scope = normalize_scope(scope)
         if account_id is not None:
@@ -144,25 +147,27 @@ class SyncManager:
         started: list[int] = []
         running: list[int] = []
         queued: list[int] = []
-        to_start: list[int] = []
+        to_start: list[tuple[int, bool]] = []
         with self._lock:
             seq = self._seq
             for aid in targets:
                 if aid in self._syncing:
                     running.append(aid)
-                    self._queue_pending_locked(aid, scope, force)
+                    self._queue_pending_locked(aid, scope, force, force_reconcile)
                 elif aid in self._pending:
                     queued.append(aid)
-                    self._queue_pending_locked(aid, scope, force)
+                    self._queue_pending_locked(aid, scope, force, force_reconcile)
                 else:
                     self._syncing.add(aid)
-                    to_start.append(aid)
+                    to_start.append((aid, force_reconcile))
                     started.append(aid)
-        for aid in to_start:
-            self._start_claimed_worker(aid, scope, force)
+        for aid, rec in to_start:
+            self._start_claimed_worker(aid, scope, force, rec)
         return {"started": started, "running": running, "queued": queued, "scope": scope, "seq": seq}
 
-    def _queue_pending_locked(self, account_id: int, scope: str, force: bool) -> None:
+    def _queue_pending_locked(
+        self, account_id: int, scope: str, force: bool, force_reconcile: bool = False,
+    ) -> None:
         self._pending.add(account_id)
         previous = self._pending_scope.get(account_id, "inbox")
         if _SCOPE_RANK.get(scope, 0) > _SCOPE_RANK.get(previous, 0):
@@ -171,11 +176,15 @@ class SyncManager:
             self._pending_scope.setdefault(account_id, scope)
         if force:
             self._pending_force.add(account_id)
+        if force_reconcile:
+            self._pending_reconcile.add(account_id)
 
-    def _start_claimed_worker(self, account_id: int, scope: str, force: bool) -> None:
+    def _start_claimed_worker(
+        self, account_id: int, scope: str, force: bool, force_reconcile: bool = False,
+    ) -> None:
         t = threading.Thread(
             target=self._request_sync_worker,
-            args=(account_id, scope, force),
+            args=(account_id, scope, force, force_reconcile),
             name=f"xmail-sync-{account_id}",
             daemon=True,
         )
@@ -187,10 +196,13 @@ class SyncManager:
                 self._pending.discard(account_id)
                 self._pending_scope.pop(account_id, None)
                 self._pending_force.discard(account_id)
+                self._pending_reconcile.discard(account_id)
             log.exception("failed to start sync worker for account %s", account_id)
 
-    def _request_sync_worker(self, account_id: int, scope: str = "inbox", force: bool = False) -> None:
-        self.sync_account(account_id, force=force, scope=scope, _claimed=True)
+    def _request_sync_worker(
+        self, account_id: int, scope: str = "inbox", force: bool = False, force_reconcile: bool = False,
+    ) -> None:
+        self.sync_account(account_id, force=force, scope=scope, _claimed=True, _force_reconcile=force_reconcile)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -309,7 +321,7 @@ class SyncManager:
 
     def sync_account(
         self, account_id: int, force: bool = False, scope: str = "full",
-        _claimed: bool = False, _queue_if_busy: bool = False,
+        _claimed: bool = False, _queue_if_busy: bool = False, _force_reconcile: bool = False,
     ) -> dict[str, Any]:
         account_id = int(account_id)
         scope = normalize_scope(scope)
@@ -317,7 +329,7 @@ class SyncManager:
             with self._lock:
                 if account_id in self._syncing:
                     if _queue_if_busy:
-                        self._queue_pending_locked(account_id, scope, force)
+                        self._queue_pending_locked(account_id, scope, force, _force_reconcile)
                     return {"ok": False, "skipped": True, "reason": "正在同步"}
                 self._syncing.add(account_id)
 
@@ -351,7 +363,7 @@ class SyncManager:
                     if scope == "inbox":
                         inbox_fetched = self._sync_folder(
                             imap, account_id, "INBOX", self.config.initial_sync, None,
-                            role="inbox", scope="inbox",
+                            role="inbox", scope="inbox", force_reconcile=_force_reconcile,
                         )
                         fetched_total += inbox_fetched
                         if inbox_fetched:
@@ -427,7 +439,7 @@ class SyncManager:
                     imap.logout()
                 except Exception:  # noqa: BLE001
                     pass
-            again: tuple[str, bool] | None = None
+            again: tuple[str, bool, bool] | None = None
             with self._lock:
                 if done:
                     self._seq += 1
@@ -440,17 +452,20 @@ class SyncManager:
                 if account_id in self._pending and not self._stop.is_set():
                     pending_scope = self._pending_scope.pop(account_id, "inbox")
                     pending_force = account_id in self._pending_force
+                    pending_reconcile = account_id in self._pending_reconcile
                     self._pending_force.discard(account_id)
+                    self._pending_reconcile.discard(account_id)
                     self._pending.discard(account_id)
-                    again = (pending_scope, pending_force)
+                    again = (pending_scope, pending_force, pending_reconcile)
                 else:
                     if account_id in self._pending:
                         self._pending_scope.pop(account_id, None)
                         self._pending_force.discard(account_id)
+                        self._pending_reconcile.discard(account_id)
                         self._pending.discard(account_id)
                     self._syncing.discard(account_id)
             if again is not None:
-                self._start_claimed_worker(account_id, again[0], again[1])
+                self._start_claimed_worker(account_id, again[0], again[1], again[2])
         return result
 
     def _save_folders(self, account_id: int, classed: list[dict[str, Any]], delimiter: str) -> None:
@@ -488,6 +503,7 @@ class SyncManager:
     def _sync_folder(
         self, imap: Any, account_id: int, folder: str, initial_limit: int,
         category_override: str | None, *, role: str = "inbox", scope: str = "background",
+        force_reconcile: bool = False,
     ) -> int:
         uidvalidity, uidnext = imap_client.select_folder_ex(imap, folder, readonly=False)
         row = self.db.query_one("SELECT * FROM folders WHERE account_id=? AND name=?", (account_id, folder))
@@ -500,6 +516,7 @@ class SyncManager:
             delete_folder_messages(self.db, self.data_dir, account_id, folder)
             last_uid = 0
             last_reconcile = 0
+            self.db.delete_meta(self._backfill_key(account_id, folder))
             self.db.execute(
                 "UPDATE folders SET uidvalidity=?, last_uid=0, synced_at=NULL, last_reconcile_at=NULL "
                 "WHERE account_id=? AND name=?",
@@ -518,7 +535,7 @@ class SyncManager:
 
         interval = max(1, int(getattr(self.config, "sync_reconcile_interval", 900) or 900))
         due = row is None or last_reconcile <= 0 or (now - last_reconcile) >= interval
-        do_reconcile = scope == "full" or due or last_uid <= 0
+        do_reconcile = scope == "full" or force_reconcile or due or last_uid <= 0
 
         remote_set: set[int] | None = None
         if do_reconcile:
@@ -549,9 +566,41 @@ class SyncManager:
                     to_fetch = new_uids
                 new_last = max(to_fetch) if to_fetch else 0
 
+        backfill: list[int] = []
+        backfill_cursor_next: int | None = None
+        backfill_key = self._backfill_key(account_id, folder)
+        if (
+            do_reconcile
+            and last_uid > 0
+            and len(to_fetch) < 500
+            and role not in ("junk", "trash")
+            and (role == "inbox" or scope == "full")
+        ):
+            # 首次同步只取最近 initial_limit 封；对账时按单调递减游标把更早的邮件分批补回来。
+            # 游标记录的是「尚未处理的旧邮件上界」，处理过（含拉取失败）的区间不会重复尝试。
+            raw_cursor = str(self.db.get_meta(backfill_key, "") or "").strip()
+            cursor = int(raw_cursor) if raw_cursor.isdigit() else last_uid
+            cursor = min(cursor, last_uid)
+            if cursor > 0:
+                local_uids = {
+                    int(r["uid"])
+                    for r in self.db.query(
+                        "SELECT uid FROM messages WHERE account_id=? AND folder=? AND uid IS NOT NULL",
+                        (account_id, folder),
+                    )
+                }
+                missing = [u for u in all_uids if 0 < u <= cursor and u not in local_uids]
+                missing.sort(reverse=True)
+                backfill = missing[:BACKFILL_BATCH]
+                backfill_cursor_next = (backfill[-1] - 1) if backfill else 0
+
         fetched = 0
-        if to_fetch:
-            items = imap_client.fetch_messages(imap, to_fetch)
+        backfill_fetched = 0
+        backfill_failed_uids: list[int] = []
+        backfill_set = set(backfill)
+        fetch_uids = list(to_fetch) + [u for u in backfill if u not in set(to_fetch)]
+        if fetch_uids:
+            items = imap_client.fetch_messages(imap, fetch_uids)
             account = self.db.query_one("SELECT * FROM accounts WHERE id=?", (account_id,))
             for item in items:
                 try:
@@ -562,13 +611,27 @@ class SyncManager:
                         category_override=category_override, folder_role=role,
                     )
                     fetched += 1
-                    if role == "inbox" and self.rules is not None and account is not None:
+                    if uid in backfill_set:
+                        backfill_fetched += 1
+                    elif role == "inbox" and self.rules is not None and account is not None:
                         try:
                             self.rules.apply_on_ingest(imap, account, msg_id, folder)
                         except Exception:  # noqa: BLE001
                             log.exception("rule apply failed for message %s", msg_id)
                 except Exception:  # noqa: BLE001
                     log.exception("ingest failed for uid %s", item.get("uid"))
+                    if int(item.get("uid") or 0) in backfill_set:
+                        backfill_failed_uids.append(int(item["uid"]))
+        if backfill_cursor_next is not None:
+            if backfill_failed_uids:
+                # 入库失败的 UID 下轮仍要重试（游标 >= 最小失败 UID 即可再次覆盖到它）；
+                # 已入库的通过 local_uids 过滤，不会重复拉取；服务端未返回正文的坏 UID 不在此列，不会重试。
+                backfill_cursor_next = max(backfill_cursor_next, min(backfill_failed_uids))
+            self.db.set_meta(backfill_key, str(backfill_cursor_next))
+            log.info(
+                "backfill account %s folder %s: fetched %s/%s older message(s), next cursor=%s",
+                account_id, folder, backfill_fetched, len(backfill), backfill_cursor_next,
+            )
 
         done_at = self.db.now()
         if do_reconcile:
@@ -586,6 +649,10 @@ class SyncManager:
                 (max(last_uid, new_last), uidvalidity, done_at, account_id, folder),
             )
         return fetched
+
+    @staticmethod
+    def _backfill_key(account_id: int, folder: str) -> str:
+        return f"backfill_cursor.{int(account_id)}.{folder}"
 
     def _reconcile_deletions(self, account_id: int, folder: str, remote_uids: set[int]) -> int:
         """服务器上已不存在（被其他客户端移动/删除）的本地邮件同步移除。"""

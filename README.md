@@ -61,7 +61,7 @@ python app.py
 | `XMAIL_PUBLIC_URL` | 空 | 对外基地址，用于生成 OAuth 回调地址（反向代理后必填） |
 | `XMAIL_SYNC_INTERVAL` | `300` | 后台同步间隔（秒，最小 30） |
 | `XMAIL_IDLE` | `1` | 用 IMAP IDLE 实时监听新邮件，到达后立即同步；服务器不支持时自动退回定时同步 |
-| `XMAIL_INITIAL_SYNC` | `80` | 首次同步每个文件夹拉取的最新邮件数（10–500） |
+| `XMAIL_INITIAL_SYNC` | `80` | 首次同步每个文件夹拉取的最新邮件数（10–500）；收件箱更早的邮件会在对账时按批自动补齐 |
 | `XMAIL_SYNC_ON_START` | `1` | 启动后是否立即同步一次 |
 | `XMAIL_SYNC_RECONCILE_INTERVAL` | `900` | 全文件夹完整对账间隔（秒，最小 60）；其余同步只查新增邮件 |
 | `XMAIL_SYNC_WORKERS` | `3` | 后台定时同步的并发账户数（1–8） |

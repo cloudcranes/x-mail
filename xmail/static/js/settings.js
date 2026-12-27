@@ -1799,7 +1799,7 @@
       if (perm === 'granted') {
         XM.setNotifyPref(true);
         const latest = S.overview && S.overview.latest_inbox;
-        if (latest) { try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (e) { /* ignore */ } }
+        if (latest) { try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); localStorage.setItem('xmail.notifyLastTs', String(latest.date_ts || 0)); } catch (e) { /* ignore */ } }
         toast('已开启新邮件通知', 'success', 2400);
         XM.schedulePoll();
       } else if (perm === 'denied') {
@@ -2061,7 +2061,7 @@
         XM.setNotifyPref(on);
         if (on) {
           const latest = S.overview && S.overview.latest_inbox;
-          if (latest) { try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); } catch (ex) { /* ignore */ } }
+          if (latest) { try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); localStorage.setItem('xmail.notifyLastTs', String(latest.date_ts || 0)); } catch (ex) { /* ignore */ } }
           XM.schedulePoll();
         }
         toast(on ? '已开启新邮件通知' : '已关闭新邮件通知', 'success', 1800);

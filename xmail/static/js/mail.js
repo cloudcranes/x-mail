@@ -290,6 +290,7 @@
     if (ptrBusy) return;
     ptrBusy = true;
     let settled = false;
+    let trackedKey = null;
     const settle = (ok, msg) => {
       if (settled) return;
       settled = true;
@@ -302,6 +303,7 @@
     ptrSetProgress(1);
     try {
       const acc = S.accountId != null ? accountById(S.accountId) : null;
+      if (S.accountId != null && !acc) { settle(false, '该邮箱不存在或已删除'); return; }
       if (acc && acc.is_demo) { settle(false, '演示账户不会连接网络；添加真实邮箱后即可同步'); return; }
       if (acc && (acc.enabled === 0 || acc.enabled === false)) { settle(false, '该邮箱已停用'); return; }
       const allAccounts = S.overview.accounts || [];
@@ -326,6 +328,8 @@
         ...((res && res.queued) || []),
       ].map(Number).filter(Boolean)));
       if (!targetIds.length) { settle(false, '没有可同步的已启用邮箱'); return; }
+      trackedKey = acc ? Number(acc.id) : 'all';
+      S.manualSyncIds.add(trackedKey);
       S.manualSync = true;
       updateSyncBtn();
       let finished = false;
@@ -341,8 +345,6 @@
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
       if (finished) {
-        S.manualSync = false;
-        updateSyncBtn();
         try { await refreshOverviewOnly(); } catch (e) { /* ignore */ }
         try { await refreshLoaded(); } catch (e) { /* ignore */ }
         settle(true, '');
@@ -353,6 +355,12 @@
     } catch (e) {
       if (!e || e.status !== 401) toast((e && e.message) || '刷新失败', 'error', 4000);
       settle(false, '');
+    } finally {
+      if (trackedKey !== null) {
+        S.manualSyncIds.delete(trackedKey);
+        S.manualSync = false;
+        updateSyncBtn();
+      }
     }
   }
 
@@ -701,11 +709,19 @@
     const btn = $id('sync-btn');
     if (!btn) return;
     const sync = S.overview.sync || {};
-    const syncing = S.manualSync || !!((sync.syncing && sync.syncing.length) || (sync.pending && sync.pending.length));
+    const hasAcc = S.accountId != null;
+    const acc = hasAcc ? accountById(S.accountId) : null;
+    const scopeKey = hasAcc ? Number(S.accountId) : 'all';
+    const syncIds = [...((sync.syncing) || []), ...((sync.pending) || [])].map(Number);
+    const accountSyncing = hasAcc ? syncIds.includes(Number(S.accountId)) : syncIds.length > 0;
+    const manualIds = S.manualSyncIds || new Set();
+    const syncing = manualIds.has(scopeKey) || accountSyncing;
+    const idleLabel = hasAcc ? '同步此邮箱' : '同步全部邮箱';
     btn.innerHTML = I('refresh', syncing ? 'spin' : '');
-    btn.title = syncing ? '正在同步…' : '同步全部邮箱';
-    btn.setAttribute('aria-label', syncing ? '正在同步' : '同步全部邮箱');
+    btn.title = syncing ? '正在同步…' : idleLabel;
+    btn.setAttribute('aria-label', syncing ? '正在同步' : idleLabel);
   }
+  XM.updateSyncBtn = updateSyncBtn;
 
   function renderListMeta() {
     const titleEl = $id('list-title');
@@ -1400,7 +1416,7 @@
     if (S.view === 'all') {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
         '<h3>还没有任何邮件</h3><p>同步邮箱后，所有账户的邮件会汇总显示在这里。</p>' +
-        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button></div></div>';
+        '<div class="empty-actions">' + syncEmptyButton() + '</div></div>';
     }
     if (S.view === 'unread') {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('done') + '</div>' +
@@ -1413,7 +1429,7 @@
     if (S.view === 'folder') {
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
         '<h3>「' + esc(folderLeaf(S.folder) || '文件夹') + '」里还没有邮件</h3><p>同步这个邮箱后，该文件夹里的邮件会出现在这里；也可以在收件箱里把邮件移动过来。</p>' +
-        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button><button type="button" class="btn btn-secondary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+        '<div class="empty-actions">' + syncEmptyButton() + '<button type="button" class="btn btn-secondary" data-list-action="back-inbox">回到收件箱</button></div></div>';
     }
     if (S.view === 'sent' || S.view === 'archive' || S.view === 'junk' || S.view === 'trash') {
       const info = {
@@ -1425,13 +1441,13 @@
       const art = (S.view === 'trash' || S.view === 'junk') ? 'done' : 'default';
       return '<div class="empty-state"><div class="empty-art">' + emptyArt(art) + '</div>' +
         '<h3>' + info[0] + '</h3><p>' + info[1] + '</p>' +
-        '<div class="empty-actions"><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button><button type="button" class="btn btn-secondary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+        '<div class="empty-actions">' + syncEmptyButton() + '<button type="button" class="btn btn-secondary" data-list-action="back-inbox">回到收件箱</button></div></div>';
     }
     if (S.category) {
       const c = CAT_MAP[S.category];
       return '<div class="empty-state"><div class="empty-art">' + emptyArt('done') + '</div>' +
         '<h3>「' + (c ? c.label : '') + '」分类已清空</h3><p>当前范围内没有这一类的邮件。可以切换其他分类，或者同步一下邮箱。</p>' +
-        '<div class="empty-actions"><button type="button" class="btn btn-secondary" data-list-action="clear-filters">查看全部邮件</button><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button></div></div>';
+        '<div class="empty-actions"><button type="button" class="btn btn-secondary" data-list-action="clear-filters">查看全部邮件</button>' + syncEmptyButton() + '</div></div>';
     }
     if (S.view === 'starred') {
       const accFiltered = S.accountId != null;
@@ -1454,9 +1470,14 @@
       '<div class="empty-actions">' +
       (hiddenPromo ? showPromoButton(hiddenPromo) : '') +
       (filtered ? '<button type="button" class="btn btn-secondary" data-list-action="clear-filters">查看所有邮箱</button>' : '') +
-      '<button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button>' +
+      syncEmptyButton() +
       '<button type="button" class="btn btn-secondary" data-list-action="compose">' + I('compose') + '写邮件</button>' +
       '</div></div>';
+  }
+
+  function syncEmptyButton() {
+    const label = S.accountId != null ? '同步此邮箱' : '同步邮箱';
+    return '<button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + label + '</button>';
   }
 
   function rowSelection(item, child) {
@@ -1735,29 +1756,64 @@
   async function manualSync() {
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) { XM.openWizard(); return; }
-    if (S.manualSync) { toast('正在同步中，请稍候…', 'info', 1800); return; }
-    S.manualSync = true;
+    const acc = S.accountId != null ? accountById(S.accountId) : null;
+    if (S.accountId != null && !acc) { toast('该邮箱不存在或已删除', 'error', 3000); return; }
+    if (acc && acc.is_demo) { toast('演示账户不会连接网络；添加真实邮箱后即可同步', 'info', 3000); return; }
+    if (acc && (acc.enabled === 0 || acc.enabled === false)) { toast('该邮箱已停用', 'info', 3000); return; }
+    const scopeKey = acc ? Number(acc.id) : 'all';
+    if ((S.manualSyncIds || new Set()).has(scopeKey)) { toast('正在同步中，请稍候…', 'info', 1800); return; }
+    S.manualSyncIds.add(scopeKey);
     updateSyncBtn();
+    let keepTracking = false;
     try {
-      const res = await api('/api/sync', { method: 'POST', body: { scope: 'inbox' } });
+      const res = acc
+        ? await api('/api/accounts/' + Number(acc.id) + '/sync', { method: 'POST', body: { scope: 'inbox' } })
+        : await api('/api/sync', { method: 'POST', body: { scope: 'inbox' } });
       const started = (res && res.started) || [];
       const running = (res && res.running) || [];
       const queued = (res && res.queued) || [];
       const targetIds = Array.from(new Set([...started, ...running, ...queued].map(Number).filter(Boolean)));
       if (!targetIds.length) {
-        S.manualSync = false;
-        updateSyncBtn();
-        const hasReal = accounts.some((a) => !a.is_demo && a.enabled);
-        toast(hasReal ? '当前没有可同步的已启用邮箱' : '演示账户不会连接网络；添加真实邮箱后即可同步', 'info', 3000);
+        if (acc) {
+          toast('该邮箱当前无法同步', 'info', 3000);
+        } else {
+          const hasReal = accounts.some((a) => !a.is_demo && a.enabled);
+          toast(hasReal ? '当前没有可同步的已启用邮箱' : '演示账户不会连接网络；添加真实邮箱后即可同步', 'info', 3000);
+        }
         return;
       }
+      keepTracking = true;
       if (running.length || queued.length) toast('已有同步任务，正在等待完成…', 'info', 2400);
+      else if (acc) toast('正在同步「' + (acc.display_name || acc.email) + '」…', 'info', 2200);
       else toast('正在同步 ' + targetIds.length + ' 个邮箱…', 'info', 2200);
+      try { await refreshOverviewOnly(); } catch (e) { /* ignore */ }
       XM.schedulePoll(800);
+      // 标记保留到该同步确实开始并结束（或超时兜底），期间连点只提示不重复排队
+      const watchIds = targetIds.slice();
+      const deadline = Date.now() + 30000;
+      void (async () => {
+        try {
+          while (Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 800));
+            let st = null;
+            try { st = await api('/api/sync/status', { timeout: 4000 }); } catch (e) { continue; }
+            const active = new Set([...((st && st.syncing) || []), ...((st && st.pending) || [])].map(Number));
+            if (!watchIds.some((id) => active.has(id))) break;
+          }
+        } finally {
+          S.manualSyncIds.delete(scopeKey);
+          updateSyncBtn();
+          try { await refreshOverviewOnly(); } catch (e) { /* ignore */ }
+          try { await refreshLoaded(); } catch (e) { /* ignore */ }
+        }
+      })();
     } catch (e) {
-      S.manualSync = false;
-      updateSyncBtn();
       if (e.status !== 401) toast(e.message || '同步失败', 'error', 4500);
+    } finally {
+      if (!keepTracking) {
+        S.manualSyncIds.delete(scopeKey);
+        updateSyncBtn();
+      }
     }
   }
   XM.manualSync = manualSync;
@@ -4559,6 +4615,11 @@
     if (info && info.ov && XM.syncLabelsFromOverview) XM.syncLabelsFromOverview(info.ov);
     let needReload = false;
     const oldLabelId = S.labelId != null ? Number(S.labelId) : null;
+    if (S.accountId != null && !accountById(S.accountId)) {
+      S.accountId = null;
+      if (S.view === 'folder') { S.view = 'inbox'; S.folder = ''; }
+      needReload = true;
+    }
     if (oldLabelId != null && !(S.labels || []).some((l) => Number(l.id) === oldLabelId)) {
       S.labelId = null;
       S.filters = (S.filters || []).filter((f) => !(f.field === 'label' && Number(f.value) === oldLabelId));

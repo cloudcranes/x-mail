@@ -624,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             scope = str(body.get("scope") or "inbox").strip().lower()
             if scope not in ("inbox", "full"):
                 raise ApiError("同步范围只能是 inbox 或 full", 400)
-            result = svc.sync.request_sync(None, scope=scope)
+            result = svc.sync.request_sync(None, scope=scope, force_reconcile=True)
             self._send_json(200, result)
             return
         if method == "GET" and path == "/api/sync/status":
@@ -648,7 +648,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError("同步范围只能是 inbox 或 full", 400)
             account_id = int(m.group(1))
             svc._account_row(account_id)
-            result = svc.sync.request_sync(account_id, scope=scope)
+            result = svc.sync.request_sync(account_id, scope=scope, force_reconcile=True)
             self._send_json(200, result)
             return
 
