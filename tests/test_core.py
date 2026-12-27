@@ -318,6 +318,69 @@ def test_theme_ids_align_across_theme_init_core_and_css():
         assert f'html[data-theme-variant="{vid}"]' in css
 
 
+def test_illustration_palette_uses_theme_tokens():
+    """空状态 / 阅读器插画走 --art-* 变量，每套主题都要给出完整配色，不再写死颜色。"""
+    static = pathlib.Path(__file__).resolve().parents[1] / "xmail" / "static"
+    css = (static / "styles.css").read_text(encoding="utf-8")
+    mail = (static / "js" / "mail.js").read_text(encoding="utf-8")
+    tokens = (
+        "--art-bg", "--art-bg-2", "--art-leaf", "--art-leaf-2",
+        "--art-envelope", "--art-envelope-soft", "--art-paper", "--art-paper-line",
+        "--art-line", "--art-accent", "--art-on-accent", "--art-flap",
+    )
+
+    def block(selector: str) -> str:
+        start = css.index(selector + " {")
+        return css[start:css.index("}", start)]
+
+    blocks = {
+        "light": block(":root"),
+        "sepia": block('html[data-theme-variant="sepia"]'),
+        "mist": block('html[data-theme-variant="mist"]'),
+        "dark": block('html[data-theme="dark"]'),
+        "midnight": block('html[data-theme-variant="midnight"]'),
+    }
+    palettes = {}
+    for name, text in blocks.items():
+        for token in tokens:
+            assert re.search(re.escape(token) + r"\s*:", text), f"{name} 缺少 {token}"
+        palettes[name] = {
+            token: re.search(re.escape(token) + r"\s*:\s*(#[0-9a-fA-F]{6})", text).group(1)
+            for token in tokens
+        }
+
+    art = mail.split("/* ---------- 插画 ---------- */", 1)[1].split("/* ---------- 会话偏好 ---------- */", 1)[0]
+    used = set(re.findall(r"var\((--art-[a-z0-9-]+)\)", art))
+    assert used, "插画应当使用 --art-* 变量"
+    assert used <= set(tokens), f"插画引用了未定义的变量：{sorted(used - set(tokens))}"
+    for value in re.findall(r'(?:fill|stroke)="([^"]+)"', art):
+        assert value == "none" or re.fullmatch(r"var\(--art-[a-z0-9-]+\)", value), f"插画颜色应走主题变量：{value}"
+
+    def luminance(hex_color: str) -> float:
+        def channel(pair: str) -> float:
+            v = int(pair, 16) / 255
+            return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+        return (
+            0.2126 * channel(hex_color[1:3])
+            + 0.7152 * channel(hex_color[3:5])
+            + 0.0722 * channel(hex_color[5:7])
+        )
+
+    # 深色主题的插画底色必须真的变暗，不能照抄浅色值
+    for name in ("light", "sepia", "mist"):
+        assert luminance(palettes[name]["--art-bg"]) > 0.5, f"{name} 的 --art-bg 不是浅色"
+    for name in ("dark", "midnight"):
+        assert luminance(palettes[name]["--art-bg"]) < 0.2, f"{name} 的 --art-bg 不是深色"
+        assert palettes[name]["--art-bg"] != palettes["light"]["--art-bg"]
+
+    # 不再对深色主题插画统一压暗（改由配色本身适配）
+    assert not re.search(
+        r'html\[data-theme="dark"\][^{}]*\.(?:empty-art|reader-empty-art)[^{}]*\{[^{}]*filter\s*:',
+        css,
+    )
+
+
 def test_strip_html_and_text_to_html():
     text = parser.strip_html("<style>x{}</style><p>Hello <b>world</b></p><script>bad()</script><p>line2</p>")
     assert "Hello world" in text and "line2" in text

@@ -51,48 +51,49 @@
   let stateVersion = 0;
 
   /* ---------- 插画 ---------- */
+  /* 颜色走 --art-* 变量（styles.css 按主题定义），避免写死的奶油色在深色主题下刺眼。 */
   function readerArt() {
     return '<svg viewBox="0 0 260 200" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-      '<circle cx="130" cy="100" r="82" fill="#f2eee3"/>' +
-      '<circle cx="130" cy="96" r="58" fill="#e6efe9"/>' +
-      '<path d="M78 44c10-12 26-12 30 2 12-4 24 6 20 18-14 4-40 2-50-20Z" fill="#d98b5f" opacity=".75"/>' +
-      '<path d="M178 152c-2-18 10-32 26-36 2 18-8 32-26 36Z" fill="#9ab8a8"/>' +
-      '<rect x="60" y="76" width="140" height="96" rx="14" fill="#1f5d4d"/>' +
-      '<path d="M60 88l70 45 70-45" stroke="#f4efe2" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>' +
-      '<rect x="94" y="40" width="88" height="60" rx="10" transform="rotate(-6 138 70)" fill="#fffdf8" stroke="#e3dccb" stroke-width="1.5"/>' +
-      '<path d="M108 56l52-5M110 67l44-4M112 78l30-3" stroke="#d9d2c1" stroke-width="3" stroke-linecap="round" transform="rotate(-6 138 70)"/>' +
-      '<circle cx="173" cy="47" r="9" fill="#c8553d"/>' +
-      '<path d="M170 47l2.2 2.2 4-4.4" stroke="#fff8f2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<circle cx="130" cy="100" r="82" fill="var(--art-bg)"/>' +
+      '<circle cx="130" cy="96" r="58" fill="var(--art-bg-2)"/>' +
+      '<path d="M78 44c10-12 26-12 30 2 12-4 24 6 20 18-14 4-40 2-50-20Z" fill="var(--art-leaf)" opacity=".75"/>' +
+      '<path d="M178 152c-2-18 10-32 26-36 2 18-8 32-26 36Z" fill="var(--art-leaf-2)"/>' +
+      '<rect x="60" y="76" width="140" height="96" rx="14" fill="var(--art-envelope)"/>' +
+      '<path d="M60 88l70 45 70-45" stroke="var(--art-flap)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<rect x="94" y="40" width="88" height="60" rx="10" transform="rotate(-6 138 70)" fill="var(--art-paper)" stroke="var(--art-paper-line)" stroke-width="1.5"/>' +
+      '<path d="M108 56l52-5M110 67l44-4M112 78l30-3" stroke="var(--art-line)" stroke-width="3" stroke-linecap="round" transform="rotate(-6 138 70)"/>' +
+      '<circle cx="173" cy="47" r="9" fill="var(--art-accent)"/>' +
+      '<path d="M170 47l2.2 2.2 4-4.4" stroke="var(--art-on-accent)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
       '</svg>';
   }
 
   function emptyArt(kind) {
     if (kind === 'onboard') {
       return '<svg viewBox="0 0 180 140" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-        '<circle cx="90" cy="70" r="56" fill="#f2eee3"/>' +
-        '<rect x="42" y="50" width="96" height="64" rx="11" fill="#1f5d4d"/>' +
-        '<path d="M42 58l48 30 48-30" stroke="#f4efe2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<circle cx="128" cy="46" r="16" fill="#c8553d"/>' +
-        '<path d="M128 39v14M121 46h14" stroke="#fff8f2" stroke-width="2.4" stroke-linecap="round"/>' +
-        '<path d="M32 110c8-8 20-8 24 0" stroke="#d98b5f" stroke-width="3" stroke-linecap="round"/>' +
+        '<circle cx="90" cy="70" r="56" fill="var(--art-bg)"/>' +
+        '<rect x="42" y="50" width="96" height="64" rx="11" fill="var(--art-envelope)"/>' +
+        '<path d="M42 58l48 30 48-30" stroke="var(--art-flap)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="128" cy="46" r="16" fill="var(--art-accent)"/>' +
+        '<path d="M128 39v14M121 46h14" stroke="var(--art-on-accent)" stroke-width="2.4" stroke-linecap="round"/>' +
+        '<path d="M32 110c8-8 20-8 24 0" stroke="var(--art-leaf)" stroke-width="3" stroke-linecap="round"/>' +
         '</svg>';
     }
     if (kind === 'done') {
       return '<svg viewBox="0 0 180 140" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-        '<circle cx="90" cy="70" r="56" fill="#e9f1ec"/>' +
-        '<path d="M58 76l48 30 52-34v38a12 12 0 0 1-12 12H70a12 12 0 0 1-12-12z" fill="#cfe1d6"/>' +
-        '<rect x="54" y="46" width="108" height="72" rx="12" fill="#fffdf8" stroke="#d9d2c1" stroke-width="1.5"/>' +
-        '<path d="M54 54l54 34 54-34" stroke="#1f5d4d" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<circle cx="136" cy="46" r="14" fill="#1f5d4d"/>' +
-        '<path d="M130 46l4.2 4.2 7.4-8" stroke="#fffdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="90" cy="70" r="56" fill="var(--art-bg-2)"/>' +
+        '<path d="M58 76l48 30 52-34v38a12 12 0 0 1-12 12H70a12 12 0 0 1-12-12z" fill="var(--art-envelope-soft)"/>' +
+        '<rect x="54" y="46" width="108" height="72" rx="12" fill="var(--art-paper)" stroke="var(--art-paper-line)" stroke-width="1.5"/>' +
+        '<path d="M54 54l54 34 54-34" stroke="var(--art-envelope)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="136" cy="46" r="14" fill="var(--art-envelope)"/>' +
+        '<path d="M130 46l4.2 4.2 7.4-8" stroke="var(--art-on-accent)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
         '</svg>';
     }
     return '<svg viewBox="0 0 180 140" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-      '<circle cx="90" cy="70" r="56" fill="#f2eee3"/>' +
-      '<rect x="46" y="44" width="88" height="62" rx="10" fill="#fffdf8" stroke="#d9d2c1" stroke-width="1.5"/>' +
-      '<path d="M60 60h48M60 72h58M60 84h34" stroke="#ddd5c5" stroke-width="3" stroke-linecap="round"/>' +
-      '<circle cx="118" cy="92" r="19" fill="#1f5d4d"/>' +
-      '<path d="M111 92l5 5 9-10" stroke="#fffdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<circle cx="90" cy="70" r="56" fill="var(--art-bg)"/>' +
+      '<rect x="46" y="44" width="88" height="62" rx="10" fill="var(--art-paper)" stroke="var(--art-paper-line)" stroke-width="1.5"/>' +
+      '<path d="M60 60h48M60 72h58M60 84h34" stroke="var(--art-line)" stroke-width="3" stroke-linecap="round"/>' +
+      '<circle cx="118" cy="92" r="19" fill="var(--art-envelope)"/>' +
+      '<path d="M111 92l5 5 9-10" stroke="var(--art-on-accent)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>' +
       '</svg>';
   }
 
