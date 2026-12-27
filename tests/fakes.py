@@ -33,11 +33,13 @@ class FakeIMAPState:
     def add_folder(self, name: str, special: str = "") -> None:
         self.folders[name] = {"uidvalidity": self.uidvalidity, "next_uid": 1, "messages": {}, "special": special}
 
-    def add_message(self, folder: str, raw: bytes, flags: set[str] | None = None) -> int:
+    def add_message(self, folder: str, raw: bytes, flags: set[str] | None = None, internaldate: int | None = None) -> int:
         f = self.folders[folder]
         uid = f["next_uid"]
         f["next_uid"] += 1
         f["messages"][uid] = {"raw": raw, "flags": set(flags or set())}
+        if internaldate is not None:
+            f["messages"][uid]["internaldate"] = int(internaldate)
         return uid
 
     def count(self, folder: str) -> int:
@@ -183,13 +185,20 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
                     continue
                 msg = msgs[uid]
                 flags = " ".join(sorted(msg["flags"]))
+                idate_part = ""
+                if "INTERNALDATE" in items:
+                    import imaplib
+                    ts_val = int(msg.get("internaldate") or 1700000000)
+                    raw_idate = imaplib.Time2Internaldate(ts_val)
+                    idate_str = raw_idate.decode("ascii") if isinstance(raw_idate, bytes) else str(raw_idate)
+                    idate_part = f"INTERNALDATE {idate_str} "
                 if want_body:
                     raw = msg["raw"]
-                    header = f"* {seq} FETCH (UID {uid} FLAGS ({flags}) BODY[] {{{len(raw)}}}\r\n".encode("utf-8")
+                    header = f"* {seq} FETCH ({idate_part}UID {uid} FLAGS ({flags}) BODY[] {{{len(raw)}}}\r\n".encode("utf-8")
                     self.wfile.write(header + raw + b")\r\n")
                     self.wfile.flush()
                 else:
-                    self._send(f"* {seq} FETCH (UID {uid} FLAGS ({flags}))")
+                    self._send(f"* {seq} FETCH ({idate_part}UID {uid} FLAGS ({flags}))")
             self._ok(tag, "FETCH completed")
             return
         if op == "STORE":

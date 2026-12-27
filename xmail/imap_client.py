@@ -435,18 +435,23 @@ def fetch_messages(imap: imaplib.IMAP4, uids: list[int], chunk: int = 8) -> list
     for i in range(0, len(uids), chunk):
         batch = uids[i:i + chunk]
         uid_set = ",".join(str(u) for u in batch)
-        typ, data = imap.uid("FETCH", uid_set, "(UID FLAGS BODY.PEEK[])")
+        typ, data = imap.uid("FETCH", uid_set, "(INTERNALDATE UID FLAGS BODY.PEEK[])")
         if typ != "OK":
             raise MailError(f"拉取邮件失败：{uid_set}")
+        internaldates: dict[int, str] = {}
         for item in data or []:
             if not isinstance(item, tuple) or len(item) < 2:
                 continue
             header = item[0] if isinstance(item[0], bytes) else str(item[0]).encode("utf-8", "replace")
             raw = item[1] if isinstance(item[1], bytes) else b""
             uid, flags = _parse_fetch_header(header)
-            if uid is None or not raw:
+            if uid is None:
                 continue
-            results.append({"uid": uid, "flags": flags, "raw": raw})
+            im = re.search(rb'\bINTERNALDATE\s+"([^"]+)"', header)
+            if im:
+                internaldates[uid] = im.group(1).decode("ascii", "replace")
+            if raw:
+                results.append({"uid": uid, "flags": flags, "raw": raw, "internaldate": internaldates.get(uid, "")})
     return results
 
 

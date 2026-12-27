@@ -784,7 +784,57 @@ def _analyze(msg: Any) -> dict[str, Any]:
     return {"plain": plain, "html": html_body, "attachments": attachments, "inline_images": inline_images}
 
 
-def parse_raw_message(raw: bytes) -> dict[str, Any]:
+def _received_date_ts(msg: Any) -> int:
+    """从 Received 头分号后的时间兜底（优先最顶层的投递记录）。"""
+    try:
+        received = msg.get_all("Received") or []
+    except Exception:  # noqa: BLE001
+        return 0
+    for h in received[:2]:
+        s = collapse(str(h))
+        if ";" not in s:
+            continue
+        part = s.rsplit(";", 1)[-1].strip()
+        try:
+            dt = email.utils.parsedate_to_datetime(part)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts = int(dt.timestamp())
+                if ts > 0:
+                    return ts
+        except Exception:  # noqa: BLE001
+            continue
+    return 0
+
+
+def parse_internaldate_ts(value: Any) -> int:
+    """解析 IMAP INTERNALDATE（datetime / struct_time 或 'dd-Mon-yyyy HH:MM:SS +ZZZZ' 字符串）为时间戳。"""
+    if value is None:
+        return 0
+    try:
+        if hasattr(value, "tm_year"):
+            return int(time.mktime(value))
+        if hasattr(value, "timestamp"):
+            dt_v = value
+            if getattr(dt_v, "tzinfo", None) is None:
+                dt_v = dt_v.replace(tzinfo=timezone.utc)
+            return int(dt_v.timestamp())
+        raw = value.decode("ascii", "replace") if isinstance(value, bytes) else str(value)
+        m = re.search(r'(\d{1,2}-[A-Za-z]{3}-\d{4}\s+\d{2}:\d{2}:\d{2}\s+[+-]\d{4})', raw)
+        if not m:
+            return 0
+        dt = email.utils.parsedate_to_datetime(m.group(1))
+        if dt is None:
+            return 0
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def parse_raw_message(raw: bytes, internaldate: Any = None) -> dict[str, Any]:
     try:
         msg = email.message_from_bytes(raw, policy=email.policy.default)
     except Exception:  # noqa: BLE001
@@ -825,7 +875,10 @@ def parse_raw_message(raw: bytes) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             date_ts = 0
     if date_ts <= 0:
-        date_ts = int(time.time())
+        # 139/QQ 的部分系统通知邮件 Date 头缺失或为空：优先用 IMAP INTERNALDATE（服务器收件时间），其次 Received 头。
+        date_ts = parse_internaldate_ts(internaldate) or _received_date_ts(msg) or int(time.time())
+        if not raw_date:
+            raw_date = email.utils.formatdate(date_ts, usegmt=True)
     headers = {
         "list-unsubscribe": _hdr(msg, "List-Unsubscribe")[:500],
         "list-id": _hdr(msg, "List-ID")[:300],

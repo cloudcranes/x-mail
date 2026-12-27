@@ -52,6 +52,8 @@ class SyncManager:
         self._seq = 0
         self._last_done_at = 0
         self._stop = threading.Event()
+        self._date_repair_stop = threading.Event()
+        self._date_repair_thread: threading.Thread | None = None
         self._thread: threading.Thread | None = None
         self._idle_thread: threading.Thread | None = None
         self._idle_lock = threading.Lock()
@@ -64,6 +66,12 @@ class SyncManager:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        if self._date_repair_thread is None or not self._date_repair_thread.is_alive():
+            self._date_repair_stop.clear()
+            self._date_repair_thread = threading.Thread(
+                target=self._date_repair_once, name="xmail-date-repair", daemon=True
+            )
+            self._date_repair_thread.start()
         self._thread = threading.Thread(target=self._loop, name="xmail-sync", daemon=True)
         self._thread.start()
         if self.config.idle_enabled and not (self._idle_thread and self._idle_thread.is_alive()):
@@ -72,9 +80,30 @@ class SyncManager:
 
     def stop(self) -> None:
         self._stop.set()
+        self._date_repair_stop.set()
         with self._idle_lock:
             for ev in self._idle_stops.values():
                 ev.set()
+
+    def _date_repair_once(self) -> None:
+        if self._date_repair_stop.wait(3):
+            return
+        from .date_repair import repair_missing_dates
+
+        for attempt in range(3):
+            if self._date_repair_stop.is_set():
+                return
+            try:
+                stats = repair_missing_dates(self.db, self.data_dir, sync_manager=self)
+            except Exception:  # noqa: BLE001
+                log.exception("background date repair failed")
+                stats = {"repaired_local": 0, "repaired_remote": 0, "remaining": 1, "retryable": 1}
+            if int(stats.get("repaired_local", 0)) + int(stats.get("repaired_remote", 0)) > 0:
+                self._publish("change", scope="messages", action="date-repair")
+            if not int(stats.get("retryable", 0)) or attempt >= 2:
+                return
+            if self._date_repair_stop.wait(60):
+                return
 
     def _loop(self) -> None:
         if self._stop.wait(1.5):
@@ -633,6 +662,7 @@ class SyncManager:
                         self.db, self.data_dir, account_id, folder, item["raw"],
                         uid=uid, uidvalidity=uidvalidity, flags=item["flags"],
                         category_override=category_override, folder_role=role,
+                        internaldate=item.get("internaldate"),
                     )
                     fetched += 1
                     to_fetch_done.add(uid)
@@ -685,6 +715,7 @@ class SyncManager:
                             self.db, self.data_dir, account_id, folder, item["raw"],
                             uid=uid, uidvalidity=uidvalidity, flags=item["flags"],
                             category_override=category_override, folder_role=role,
+                            internaldate=item.get("internaldate"),
                         )
                         fetched += 1
                         bf_done += 1

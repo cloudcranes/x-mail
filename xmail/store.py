@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -124,13 +125,14 @@ def raw_abs(data_dir: Path, rel_path: str) -> Path:
     return Path(data_dir) / rel_path
 
 
-def _write_raw(data_dir: Path, account_id: int, folder: str, raw: bytes, uid: int | None) -> str:
+def _write_raw(data_dir: Path, account_id: int, folder: str, raw: bytes, uid: int | None) -> tuple[Path, str]:
+    """先写同目录临时文件，返回 (临时绝对路径, 正式相对路径)，由调用方在落库成功后原子替换。"""
     d = Path(data_dir) / "mail" / str(account_id)
     d.mkdir(parents=True, exist_ok=True)
     name = f"{_folder_key(folder)}-{uid}.eml" if uid is not None else f"local-{uuid.uuid4().hex}.eml"
-    path = d / name
-    path.write_bytes(raw)
-    return f"mail/{account_id}/{name}"
+    tmp = d / f".{name}.{uuid.uuid4().hex}.tmp"
+    tmp.write_bytes(raw)
+    return tmp, f"mail/{account_id}/{name}"
 
 
 def _remove_raw(data_dir: Path, rel_path: str) -> None:
@@ -223,8 +225,9 @@ def ingest_message(
     seen_override: int | None = None,
     category_override: str | None = None,
     folder_role: str | None = None,
+    internaldate: Any = None,
 ) -> int:
-    parsed = parse_raw_message(raw)
+    parsed = parse_raw_message(raw, internaldate=internaldate)
     now = int(time.time())
     norm_flags = {f.lower() for f in flags} if flags is not None else None
     seen = (1 if "\\seen" in norm_flags else 0) if norm_flags is not None else (int(seen_override) if seen_override is not None else 0)
@@ -232,7 +235,7 @@ def ingest_message(
     category = category_override or parsed["category"]
     if not folder_role:
         folder_role = resolve_folder_role(db, account_id, folder)
-    new_path = _write_raw(data_dir, account_id, folder, raw, uid)
+    tmp_file, new_path = _write_raw(data_dir, account_id, folder, raw, uid)
     old_paths: list[str] = []
 
     try:
@@ -318,8 +321,12 @@ def ingest_message(
                     ref_rows,
                 )
             _upsert_message_meta(db, msg_id, parsed, now)
+            os.replace(tmp_file, raw_abs(data_dir, new_path))
     except Exception:
-        _remove_raw(data_dir, new_path)
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     for p in old_paths:
         if p and p != new_path:
