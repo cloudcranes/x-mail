@@ -142,6 +142,15 @@
     if (isThreadItem(item)) return !!item.thread_flagged;
     return !!item.flagged;
   }
+  function itemRole(item) {
+    return (item && item.folder_role) || 'inbox';
+  }
+  function itemSnoozed(item) {
+    const until = Number(item && item.snoozed_until) || 0;
+    if (!until) return false;
+    const now = Number((S.overview && S.overview.server_time) || 0) || Math.floor(Date.now() / 1000);
+    return until > now;
+  }
 
   /* ---------- 侧栏 ---------- */
   const mqMobile = window.matchMedia ? window.matchMedia('(max-width: 960px)') : null;
@@ -734,6 +743,7 @@
       } else {
         bits.push(grouped ? ('共 ' + S.total + ' 个会话 · ' + S.messageTotal + ' 封') : ('共 ' + S.total + ' 封'));
         if (S.view === 'unread') bits.push(grouped ? ('未读 ' + S.messageTotal + ' 封') : ('未读 ' + S.total));
+        else if (S.view === 'starred') bits.push(S.unreadTotal ? (S.unreadTotal + ' 封未读') : '全部已读');
         else if (INBOX_VIEWS.has(S.view)) {
           if (S.category) bits.push(S.unreadTotal ? (S.unreadTotal + ' 封未读') : '全部已读');
           else if (acc) bits.push(acc.unread ? (acc.unread + ' 封未读') : '全部已读');
@@ -786,7 +796,9 @@
       return;
     }
     tabsEl.hidden = false;
-    const total = CATS.reduce((a, c) => a + (c.key === 'promo' ? 0 : ((S.categoryCounts && S.categoryCounts[c.key]) || 0)), 0);
+    const catCounts = S.categoryCounts || {};
+    // 星标视图会汇总已发送文件夹中 category='sent' 的邮件，不能只加六个分类的计数。
+    const total = Object.keys(catCounts).reduce((a, c) => a + (c === 'promo' ? 0 : (Number(catCounts[c]) || 0)), 0);
     let html = '<button type="button" aria-pressed="' + (!S.category ? 'true' : 'false') + '" class="cat-tab' + (!S.category ? ' active' : '') + '" data-cat="">全部<span class="n">' + total + '</span></button>';
     CATS.forEach((c) => {
       const n = (S.categoryCounts && S.categoryCounts[c.key]) || 0;
@@ -1421,6 +1433,18 @@
         '<h3>「' + (c ? c.label : '') + '」分类已清空</h3><p>当前范围内没有这一类的邮件。可以切换其他分类，或者同步一下邮箱。</p>' +
         '<div class="empty-actions"><button type="button" class="btn btn-secondary" data-list-action="clear-filters">查看全部邮件</button><button type="button" class="btn btn-primary" data-list-action="sync">' + I('refresh') + '同步邮箱</button></div></div>';
     }
+    if (S.view === 'starred') {
+      const accFiltered = S.accountId != null;
+      return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
+        '<h3>' + (hiddenPromo ? '星标主视图暂无邮件' : (accFiltered ? '这个邮箱还没有星标的邮件' : '还没有星标的邮件')) + '</h3><p>' +
+        (hiddenPromo
+          ? '主视图里没有星标邮件；「推广」分类中另有 ' + hiddenPromo + ' 封星标邮件。'
+          : (accFiltered
+            ? '在邮件列表或阅读器里点击星标，这个邮箱中收件箱、归档和其他文件夹的星标邮件都会汇总到这里。'
+            : '在邮件列表或阅读器里点击星标，收件箱、归档和其他文件夹中的星标邮件都会汇总到这里。')) +
+        '</p><div class="empty-actions">' + (hiddenPromo ? showPromoButton(hiddenPromo) : '') +
+        '<button type="button" class="btn btn-primary" data-list-action="back-inbox">回到收件箱</button></div></div>';
+    }
     const filtered = S.accountId != null;
     return '<div class="empty-state"><div class="empty-art">' + emptyArt('default') + '</div>' +
       '<h3>' + (filtered ? (hiddenPromo ? '这个邮箱没有其他邮件' : '这个邮箱还没有邮件') : (hiddenPromo ? '收件箱里没有其他邮件' : '收件箱空空的')) + '</h3>' +
@@ -2028,7 +2052,11 @@
       if (!loc) return;
       const item = loc.item;
       const thread = loc.child ? threadOfChild(id) : (isThreadItem(item) ? item : null);
-      const affectsOverview = INBOX_VIEWS.has(S.view) && item.category !== 'promo';
+      const role = itemRole(item);
+      const nonPromo = item.category !== 'promo';
+      const snoozed = itemSnoozed(item);
+      const affectsUnread = role === 'inbox' && nonPromo && !snoozed;
+      const affectsStarred = role !== 'junk' && role !== 'trash' && nonPromo && !snoozed;
       let changed = false;
       if (action === 'read' || action === 'unread') {
         const next = action === 'read';
@@ -2037,7 +2065,7 @@
           changed = true;
           const d = next ? -1 : 1;
           eff.scopeUnread += d;
-          if (affectsOverview) {
+          if (affectsUnread) {
             eff.unread += d;
             eff.acc[item.account_id] = (eff.acc[item.account_id] || 0) + d;
           }
@@ -2050,7 +2078,7 @@
         if (!!item.flagged !== next) {
           item.flagged = next;
           changed = true;
-          if (affectsOverview) eff.starred += next ? 1 : -1;
+          if (affectsStarred) eff.starred += next ? 1 : -1;
           if (thread) {
             if (next) {
               thread.thread_flagged = true;
@@ -2101,20 +2129,26 @@
     const n = (ids || []).length;
     if (!thread || !n) return eff;
     const counts = S.overview.counts || (S.overview.counts = {});
-    const affectsOverview = INBOX_VIEWS.has(S.view) && thread.category !== 'promo';
+    // 只把收件箱（非推广、非稍后提醒）中的未读计入侧栏未读；星标视图会汇总归档等文件夹。
+    let overviewUnread = 0;
+    (ids || []).forEach((raw) => {
+      const loc = findRow(Number(raw));
+      const it = loc ? loc.item : thread;
+      if (itemRole(it) !== 'inbox' || it.category === 'promo' || itemSnoozed(it)) return;
+      overviewUnread++;
+      const aid = Number(it.account_id);
+      if (Number.isFinite(aid)) eff.acc[aid] = (eff.acc[aid] || 0) - 1;
+    });
     thread.seen = true;
     thread.thread_unread = Math.max(0, (Number(thread.thread_unread) || 0) - n);
     eff.scopeUnread -= n;
     eff.changed = n;
-    if (affectsOverview) {
-      eff.unread -= n;
-      eff.acc[thread.account_id] = (eff.acc[thread.account_id] || 0) - n;
-    }
+    eff.unread -= overviewUnread;
     S.unreadTotal = Math.max(0, (S.unreadTotal || 0) - n);
-    counts.unread = Math.max(0, (counts.unread || 0) - n);
+    counts.unread = Math.max(0, (counts.unread || 0) - overviewUnread);
     Object.keys(eff.acc).forEach((aid) => {
       const a = accountById(Number(aid));
-      if (a) a.unread = Math.max(0, (a.unread || 0) - n);
+      if (a) a.unread = Math.max(0, (a.unread || 0) + eff.acc[aid]);
     });
     const setIds = new Set((ids || []).map(Number));
     const kids = (Array.isArray(S.threadChildren[thread.thread_key]) ? S.threadChildren[thread.thread_key] : [])
@@ -2804,16 +2838,24 @@
     if (!eff.changed && dMatch && !loc) {
       const counts = S.overview.counts || (S.overview.counts = {});
       const d = S.detail;
-      const inInbox = (d.folder_role || 'inbox') === 'inbox';
-      const affectsOverview = inInbox && d.category !== 'promo';
-      const affectsScope = INBOX_VIEWS.has(S.view)
-        ? (inInbox && (S.category ? d.category === S.category : d.category !== 'promo'))
-        : true;
+      const role = d.folder_role || 'inbox';
+      const inInbox = role === 'inbox';
+      const nonPromo = d.category !== 'promo';
+      const snoozed = itemSnoozed(d);
+      const affectsUnread = inInbox && nonPromo && !snoozed;
+      const affectsStarred = role !== 'junk' && role !== 'trash' && nonPromo && !snoozed;
+      const inScopeAccount = S.accountId == null || Number(d.account_id) === Number(S.accountId);
+      const affectsScope = S.view === 'starred'
+        ? (!!d.flagged && role !== 'junk' && role !== 'trash' && !snoozed && inScopeAccount &&
+            (S.category ? d.category === S.category : nonPromo))
+        : (INBOX_VIEWS.has(S.view)
+            ? (inInbox && !snoozed && inScopeAccount && (S.category ? d.category === S.category : nonPromo))
+            : true);
       if (kind === 'star') {
-        if (affectsOverview) counts.starred = Math.max(0, (counts.starred || 0) + (action === 'star' ? 1 : -1));
+        if (affectsStarred) counts.starred = Math.max(0, (counts.starred || 0) + (action === 'star' ? 1 : -1));
       } else {
         const delta = action === 'read' ? -1 : 1;
-        if (affectsOverview) {
+        if (affectsUnread) {
           counts.unread = Math.max(0, (counts.unread || 0) + delta);
           const acc = accountById(d.account_id);
           if (acc) acc.unread = Math.max(0, (acc.unread || 0) + delta);
@@ -2903,7 +2945,7 @@
       ids.forEach((id) => { S.selectedIds.delete(id); S.excludedIds.delete(id); });
     }
     if (structural) {
-      if (S.threaded) await refreshLoaded();
+      if (S.threaded || S.view === 'starred') await refreshLoaded();
       else removeLocalRows(ids);
     } else {
       pruneLeavingRows(ids);
@@ -2933,12 +2975,20 @@
       if (Number(d.account_id) !== Number(scope.account_id)) return false;
       if ((d.folder || '') !== (scope.folder || '')) return false;
     } else {
-      const role = { inbox: 'inbox', unread: 'inbox', starred: 'inbox', attachments: 'inbox', sent: 'sent', archive: 'archive', junk: 'junk', trash: 'trash' }[view] || 'inbox';
-      if ((d.folder_role || 'inbox') !== role) return false;
+      const dRole = d.folder_role || 'inbox';
+      if (view === 'starred') {
+        if (dRole === 'junk' || dRole === 'trash') return false;
+        if (!d.flagged) return false;
+        if (d.snoozed_until && Number(d.snoozed_until) > (Number((S.overview && S.overview.server_time) || 0) || Math.floor(Date.now() / 1000))) return false;
+      } else {
+        const role = { inbox: 'inbox', unread: 'inbox', attachments: 'inbox', sent: 'sent', archive: 'archive', junk: 'junk', trash: 'trash' }[view] || 'inbox';
+        if (dRole !== role) return false;
+        if ((view === 'inbox' || view === 'unread' || view === 'attachments') &&
+            d.snoozed_until && Number(d.snoozed_until) > (Number((S.overview && S.overview.server_time) || 0) || Math.floor(Date.now() / 1000))) return false;
+        if (view === 'unread' && d.seen) return false;
+        if (view === 'attachments' && !d.has_attachments) return false;
+      }
       if (scope.account_id != null && Number(d.account_id) !== Number(scope.account_id)) return false;
-      if (view === 'unread' && d.seen) return false;
-      if (view === 'starred' && !d.flagged) return false;
-      if (view === 'attachments' && !d.has_attachments) return false;
     }
     if (scope.category && d.category !== scope.category) return false;
     if (!scope.category && INBOX_VIEWS.has(view) && d.category === 'promo') return false;

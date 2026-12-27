@@ -163,14 +163,13 @@ class MailService:
         cat_rows = self.db.query(
             "SELECT category, COUNT(*) AS c, "
             "COALESCE(SUM(CASE WHEN seen=0 THEN 1 ELSE 0 END), 0) AS unread, "
-            "COALESCE(SUM(CASE WHEN flagged=1 THEN 1 ELSE 0 END), 0) AS starred, "
             "COALESCE(SUM(CASE WHEN has_attachments=1 THEN 1 ELSE 0 END), 0) AS attachments "
             "FROM messages WHERE folder_role='inbox' "
             "AND (snoozed_until IS NULL OR snoozed_until <= ?) GROUP BY category",
             (now,),
         )
         categories = {c: 0 for c in CATEGORIES}
-        inbox_total = inbox_unread = inbox_starred = inbox_attachments = 0
+        inbox_total = inbox_unread = inbox_attachments = 0
         for r in cat_rows:
             cat = str(r["category"])
             count = int(r["c"])
@@ -179,8 +178,12 @@ class MailService:
                 continue
             inbox_total += count
             inbox_unread += int(r["unread"])
-            inbox_starred += int(r["starred"])
             inbox_attachments += int(r["attachments"])
+        starred_total = int(self.db.scalar(
+            "SELECT COUNT(*) FROM messages WHERE flagged=1 AND folder_role NOT IN ('junk','trash') "
+            "AND category<>'promo' AND (snoozed_until IS NULL OR snoozed_until <= ?)",
+            (now,), default=0,
+        ))
         role_rows = self.db.query("SELECT folder_role, COUNT(*) AS c FROM messages GROUP BY folder_role")
         role_totals = {str(r["folder_role"]): int(r["c"]) for r in role_rows}
         folder_rows = self.db.query(
@@ -221,7 +224,7 @@ class MailService:
             "counts": {
                 "inbox": inbox_total,
                 "unread": inbox_unread,
-                "starred": inbox_starred,
+                "starred": starred_total,
                 "attachments": inbox_attachments,
                 "sent": role_totals.get("sent", 0),
                 "archive": role_totals.get("archive", 0),
@@ -1359,13 +1362,14 @@ class MailService:
         return clauses, params
 
     VIEW_ROLES = {
-        "inbox": "inbox", "unread": "inbox", "starred": "inbox", "attachments": "inbox",
+        "inbox": "inbox", "unread": "inbox", "attachments": "inbox",
         "sent": "sent", "archive": "archive", "junk": "junk", "trash": "trash",
         "snoozed": "inbox", "all": "all",
     }
+    PROMO_HIDDEN_VIEWS = {"inbox", "unread", "starred", "attachments"}
 
     def _promo_hidden(self, view: str, category: str) -> bool:
-        return not category and self.VIEW_ROLES.get(view) == "inbox" and view != "snoozed"
+        return not category and view in self.PROMO_HIDDEN_VIEWS
 
     def _resolve_view_params(self, params: dict[str, Any]) -> tuple[dict[str, Any], Any]:
         raw = params.get("view_id")
@@ -1416,7 +1420,7 @@ class MailService:
     def _message_filter_full(self, params: dict[str, Any]) -> dict[str, Any]:
         params, view_row = self._resolve_view_params(params)
         view = str(params.get("view") or "inbox")
-        if view not in (*self.VIEW_ROLES, "folder"):
+        if view not in (*self.VIEW_ROLES, "folder", "starred"):
             raise ApiError("无效的视图")
         category = str(params.get("category") or "").strip()
         if category and category not in CATEGORIES:
@@ -1443,6 +1447,15 @@ class MailService:
             args.append(folder)
         elif view == "all":
             where.append("m.folder_role<>'trash'")
+            if account_id is not None:
+                where.append("m.account_id=?")
+                args.append(account_id)
+        elif view == "starred":
+            # 星标是跨文件夹主视图：收件箱、归档、已发送与自定义文件夹都汇总，
+            # 但排除垃圾邮件、废纸篓与稍后提醒中的邮件（与侧栏计数口径一致）。
+            where.append("m.folder_role NOT IN ('junk','trash')")
+            where.append("(m.snoozed_until IS NULL OR m.snoozed_until <= ?)")
+            args.append(now)
             if account_id is not None:
                 where.append("m.account_id=?")
                 args.append(account_id)
@@ -1518,7 +1531,7 @@ class MailService:
         return state["where"], state["args"], state["view"], state["category"], state["folder"]
 
     _LIST_COLUMNS = (
-        "m.id, m.account_id, m.folder, m.subject, m.sender_name, m.sender_email, m.date_ts, m.snippet, "
+        "m.id, m.account_id, m.folder, m.folder_role, m.subject, m.sender_name, m.sender_email, m.date_ts, m.snippet, "
         "m.has_attachments, m.code_value, m.category, m.seen, m.flagged, m.size, m.uid IS NOT NULL AS remote, "
         "m.snoozed_until, m.notify_suppressed"
     )
@@ -1530,6 +1543,7 @@ class MailService:
             "id": int(r["id"]),
             "account_id": int(r["account_id"]),
             "folder": r["folder"],
+            "folder_role": r["folder_role"] or "inbox",
             "subject": r["subject"],
             "sender_name": r["sender_name"],
             "sender_email": r["sender_email"],

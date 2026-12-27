@@ -430,7 +430,8 @@ def test_promo_hidden_from_main_views_and_scope_actions(web):
     starred = s.get(web.base + "/api/messages", params={"view": "starred"}).json()
     assert starred["total"] == 0 and starred["items"] == [] and starred["unread_total"] == 0
     starred_promo = s.get(web.base + "/api/messages", params={"view": "starred", "category": "promo"}).json()
-    assert [i["id"] for i in starred_promo["items"]] == [m_promo_unread] and starred_promo["unread_total"] == 1
+    assert [i["id"] for i in starred_promo["items"]] == [m_promo_unread, m_archive_promo]
+    assert starred_promo["unread_total"] == 1
     attachments = s.get(web.base + "/api/messages", params={"view": "attachments"}).json()
     assert attachments["total"] == 0 and attachments["items"] == []
     attachments_promo = s.get(web.base + "/api/messages", params={"view": "attachments", "category": "promo"}).json()
@@ -556,6 +557,82 @@ def test_promo_hidden_from_main_views_and_scope_actions(web):
     }
     assert row_state(m_promo_unread)[0] is True
     assert s.get(web.base + "/api/messages", params={"category": "promo"}).json()["unread_total"] == 0
+
+
+def test_starred_view_aggregates_archive_and_other_folders(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    aid = acc["id"]
+
+    m_inbox = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "收件箱星标", "正文", date_ts=1700000100,
+    ), uid=None, flags={"\\Flagged"}, category_override="important")
+    m_archive_plain = ingest_message(svc.db, svc.data_dir, aid, "Archive", make_raw(
+        "归档未星标", "正文", date_ts=1700000150,
+    ), uid=None, flags={"\\Seen"}, category_override="important", folder_role="archive")
+    m_archive = ingest_message(svc.db, svc.data_dir, aid, "Archive", make_raw(
+        "归档星标", "正文", date_ts=1700000200,
+    ), uid=None, flags={"\\Flagged"}, category_override="important", folder_role="archive")
+    m_sent = ingest_message(svc.db, svc.data_dir, aid, "Sent", make_raw(
+        "已发送星标", "正文", date_ts=1700000300,
+    ), uid=None, flags={"\\Flagged"}, category_override="sent", folder_role="sent")
+    m_custom = ingest_message(svc.db, svc.data_dir, aid, "项目", make_raw(
+        "自定义文件夹星标", "正文", date_ts=1700000400,
+    ), uid=None, flags={"\\Flagged"}, category_override="important", folder_role="custom")
+    m_archive_promo = ingest_message(svc.db, svc.data_dir, aid, "Archive", make_raw(
+        "归档推广星标", "正文", date_ts=1700000500,
+    ), uid=None, flags={"\\Flagged"}, category_override="promo", folder_role="archive")
+    m_junk = ingest_message(svc.db, svc.data_dir, aid, "Junk", make_raw(
+        "垃圾邮件星标", "正文", date_ts=1700000600,
+    ), uid=None, flags={"\\Flagged"}, category_override="important", folder_role="junk")
+    m_trash = ingest_message(svc.db, svc.data_dir, aid, "Trash", make_raw(
+        "废纸篓星标", "正文", date_ts=1700000700,
+    ), uid=None, flags={"\\Flagged"}, category_override="important", folder_role="trash")
+    m_snoozed = ingest_message(svc.db, svc.data_dir, aid, "INBOX", make_raw(
+        "稍后提醒星标", "正文", date_ts=1700000800,
+    ), uid=None, flags={"\\Flagged"}, category_override="important")
+    svc.db.execute(
+        "UPDATE messages SET snoozed_until=? WHERE id=?",
+        (int(time.time()) + 3600, m_snoozed),
+    )
+
+    starred = s.get(web.base + "/api/messages", params={"view": "starred"}).json()
+    assert starred["total"] == 4 and starred["unread_total"] == 4
+    assert [i["id"] for i in starred["items"]] == [m_custom, m_sent, m_archive, m_inbox]
+    assert [i["folder_role"] for i in starred["items"]] == ["custom", "sent", "archive", "inbox"]
+    assert starred["category_counts"]["sent"] == 1
+    assert s.get(web.base + "/api/overview").json()["counts"]["starred"] == 4
+
+    # 推广仍不在星标主视图，但进入推广分类后同样跨文件夹汇总
+    starred_promo = s.get(web.base + "/api/messages", params={
+        "view": "starred", "category": "promo",
+    }).json()
+    assert starred_promo["total"] == 1 and starred_promo["unread_total"] == 1
+    assert [i["id"] for i in starred_promo["items"]] == [m_archive_promo]
+
+    threaded = s.get(web.base + "/api/messages", params={"threads": "1", "view": "starred"}).json()
+    assert threaded["total"] == 4 and threaded["message_total"] == 4
+
+    # 在归档里加星标后立即出现在星标视图与侧栏计数中
+    r = s.post(web.base + "/api/messages/action", json={"ids": [m_archive_plain], "action": "star"})
+    assert r.json() == {"ok": True, "updated": 1}
+    starred = s.get(web.base + "/api/messages", params={"view": "starred"}).json()
+    assert [i["id"] for i in starred["items"]] == [
+        m_custom, m_sent, m_archive, m_archive_plain, m_inbox,
+    ]
+    assert s.get(web.base + "/api/overview").json()["counts"]["starred"] == 5
+
+    # 星标范围批量取消星标覆盖归档，但不触碰垃圾邮件、废纸篓、推广与稍后提醒
+    r = s.post(web.base + "/api/messages/action", json={"action": "unstar", "scope": {"view": "starred"}})
+    assert r.json() == {"ok": True, "updated": 5, "remaining": 0}
+    flagged = lambda mid: bool(svc.db.query_one("SELECT flagged FROM messages WHERE id=?", (mid,))["flagged"])
+    for mid in (m_inbox, m_archive, m_sent, m_custom, m_archive_plain):
+        assert flagged(mid) is False
+    for mid in (m_junk, m_trash, m_archive_promo, m_snoozed):
+        assert flagged(mid) is True
+    assert s.get(web.base + "/api/messages", params={"view": "starred"}).json()["total"] == 0
+    assert s.get(web.base + "/api/overview").json()["counts"]["starred"] == 0
 
 
 def test_uploads_send_and_demo_block(web):
