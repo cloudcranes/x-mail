@@ -1,6 +1,7 @@
 """后台同步引擎：IMAP 增量拉取、标记同步。"""
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
@@ -20,6 +21,7 @@ log = logging.getLogger("xmail.sync")
 SCOPES = ("inbox", "background", "full")
 _SCOPE_RANK = {"inbox": 1, "background": 2, "full": 3}
 BACKFILL_BATCH = 200
+BACKFILL_MAX_RETRIES = 3
 
 
 def normalize_scope(scope: str | None) -> str:
@@ -517,6 +519,7 @@ class SyncManager:
             last_uid = 0
             last_reconcile = 0
             self.db.delete_meta(self._backfill_key(account_id, folder))
+            self.db.delete_meta(self._backfill_retry_key(account_id, folder))
             self.db.execute(
                 "UPDATE folders SET uidvalidity=?, last_uid=0, synced_at=NULL, last_reconcile_at=NULL "
                 "WHERE account_id=? AND name=?",
@@ -567,8 +570,10 @@ class SyncManager:
                 new_last = max(to_fetch) if to_fetch else 0
 
         backfill: list[int] = []
+        backfill_retry: dict[int, int] = {}
         backfill_cursor_next: int | None = None
         backfill_key = self._backfill_key(account_id, folder)
+        retry_key = self._backfill_retry_key(account_id, folder)
         if (
             do_reconcile
             and last_uid > 0
@@ -577,11 +582,27 @@ class SyncManager:
             and (role == "inbox" or scope == "full")
         ):
             # 首次同步只取最近 initial_limit 封；对账时按单调递减游标把更早的邮件分批补回来。
-            # 游标记录的是「尚未处理的旧邮件上界」，处理过（含拉取失败）的区间不会重复尝试。
+            # 游标只前进不回退；当轮未入库的旧邮件记入 retry 表，后续对账限次重试。
             raw_cursor = str(self.db.get_meta(backfill_key, "") or "").strip()
             cursor = int(raw_cursor) if raw_cursor.isdigit() else last_uid
             cursor = min(cursor, last_uid)
-            if cursor > 0:
+            try:
+                loaded_retry = json.loads(str(self.db.get_meta(retry_key, "{}") or "{}"))
+                if not isinstance(loaded_retry, dict):
+                    loaded_retry = {}
+            except Exception:  # noqa: BLE001
+                loaded_retry = {}
+            retry_candidates: list[int] = []
+            for k, v in loaded_retry.items():
+                if str(k).isdigit() and int(k) > 0:
+                    try:
+                        attempts = int(v)
+                    except Exception:  # noqa: BLE001
+                        attempts = 0
+                    if attempts < BACKFILL_MAX_RETRIES:
+                        retry_candidates.append(int(k))
+            local_uids: set[int] = set()
+            if cursor > 0 or retry_candidates:
                 local_uids = {
                     int(r["uid"])
                     for r in self.db.query(
@@ -589,18 +610,21 @@ class SyncManager:
                         (account_id, folder),
                     )
                 }
+            remote_all = set(all_uids)
+            for u in retry_candidates:
+                if u in remote_all and u not in local_uids and u not in backfill_retry:
+                    backfill_retry[u] = int(loaded_retry.get(str(u), 0))
+            if cursor > 0:
                 missing = [u for u in all_uids if 0 < u <= cursor and u not in local_uids]
                 missing.sort(reverse=True)
                 backfill = missing[:BACKFILL_BATCH]
                 backfill_cursor_next = (backfill[-1] - 1) if backfill else 0
 
         fetched = 0
-        backfill_fetched = 0
-        backfill_failed_uids: list[int] = []
-        backfill_set = set(backfill)
-        fetch_uids = list(to_fetch) + [u for u in backfill if u not in set(to_fetch)]
-        if fetch_uids:
-            items = imap_client.fetch_messages(imap, fetch_uids)
+        to_fetch_failed: list[int] = []
+        to_fetch_done: set[int] = set()
+        if to_fetch:
+            items = imap_client.fetch_messages(imap, to_fetch)
             account = self.db.query_one("SELECT * FROM accounts WHERE id=?", (account_id,))
             for item in items:
                 try:
@@ -611,48 +635,125 @@ class SyncManager:
                         category_override=category_override, folder_role=role,
                     )
                     fetched += 1
-                    if uid in backfill_set:
-                        backfill_fetched += 1
-                    elif role == "inbox" and self.rules is not None and account is not None:
+                    to_fetch_done.add(uid)
+                    if role == "inbox" and self.rules is not None and account is not None:
                         try:
                             self.rules.apply_on_ingest(imap, account, msg_id, folder)
                         except Exception:  # noqa: BLE001
                             log.exception("rule apply failed for message %s", msg_id)
                 except Exception:  # noqa: BLE001
                     log.exception("ingest failed for uid %s", item.get("uid"))
-                    if int(item.get("uid") or 0) in backfill_set:
-                        backfill_failed_uids.append(int(item["uid"]))
-        if backfill_cursor_next is not None:
-            if backfill_failed_uids:
-                # 入库失败的 UID 下轮仍要重试（游标 >= 最小失败 UID 即可再次覆盖到它）；
-                # 已入库的通过 local_uids 过滤，不会重复拉取；服务端未返回正文的坏 UID 不在此列，不会重试。
-                backfill_cursor_next = max(backfill_cursor_next, min(backfill_failed_uids))
-            self.db.set_meta(backfill_key, str(backfill_cursor_next))
-            log.info(
-                "backfill account %s folder %s: fetched %s/%s older message(s), next cursor=%s",
-                account_id, folder, backfill_fetched, len(backfill), backfill_cursor_next,
-            )
+            if len(to_fetch) < 500:
+                to_fetch_failed = [u for u in to_fetch if u not in to_fetch_done]
+
+        # 本轮失败的新邮件（服务端偶发漏返回或入库失败）与回填旧邮件共用「单封补拉 + 跨轮限次重试」。
+        prev_attempts: dict[int, int] = {}
+        for u in backfill:
+            prev_attempts[u] = 0
+        for u, n in backfill_retry.items():
+            prev_attempts.setdefault(u, n)
+        for u in to_fetch_failed:
+            prev_attempts.setdefault(u, 0)
+
+        next_retry_map: dict[str, int] = {}
+        bf_done = 0
+        bf_gave_up: list[int] = []
+        if prev_attempts:
+            bf_targets = sorted(prev_attempts.keys(), reverse=True)
+            bf_done_uids: set[int] = set()
+
+            def _try_backfill(uids: list[int], chunk: int) -> None:
+                nonlocal bf_done, fetched
+                if not uids:
+                    return
+                try:
+                    items = imap_client.fetch_messages(imap, uids, chunk=chunk)
+                except MailError:
+                    items = []
+                    if len(uids) > 1:
+                        for single in uids:
+                            try:
+                                items.extend(imap_client.fetch_messages(imap, [single], chunk=1))
+                            except MailError:
+                                continue
+                for item in items:
+                    try:
+                        uid = int(item["uid"])
+                        if uid in bf_done_uids:
+                            continue
+                        ingest_message(
+                            self.db, self.data_dir, account_id, folder, item["raw"],
+                            uid=uid, uidvalidity=uidvalidity, flags=item["flags"],
+                            category_override=category_override, folder_role=role,
+                        )
+                        fetched += 1
+                        bf_done += 1
+                        bf_done_uids.add(uid)
+                    except Exception:  # noqa: BLE001
+                        log.exception("ingest failed for backfill uid %s", item.get("uid"))
+
+            # 第一轮批量拉；对漏掉的（如 139 偶发漏返回、或服务端坏邮件）单封再补一次。
+            _try_backfill(bf_targets, chunk=8)
+            missing_after_batch = [u for u in bf_targets if u not in bf_done_uids]
+            if len(bf_targets) > 1 and missing_after_batch:
+                _try_backfill(missing_after_batch, chunk=1)
+            for u in missing_after_batch:
+                if u in bf_done_uids:
+                    continue
+                used = prev_attempts[u]
+                if used + 1 < BACKFILL_MAX_RETRIES:
+                    next_retry_map[str(u)] = used + 1
+                else:
+                    bf_gave_up.append(u)
 
         done_at = self.db.now()
-        if do_reconcile:
-            self.db.execute(
-                "UPDATE folders SET last_uid=?, uidvalidity=?, synced_at=?, last_reconcile_at=? "
-                "WHERE account_id=? AND name=?",
-                (max(last_uid, new_last), uidvalidity, done_at, done_at, account_id, folder),
+        cursor_next = backfill_cursor_next if backfill_cursor_next is not None else 0
+        # 游标、重试表与 last_uid 在同一事务提交，避免中途崩溃导致已跳过区间的失败 UID 丢失。
+        with self.db.tx() as conn:
+            if backfill_cursor_next is not None:
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (backfill_key, str(backfill_cursor_next)),
+                )
+            if prev_attempts:
+                if next_retry_map:
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (retry_key, json.dumps(next_retry_map, separators=(",", ":"))),
+                    )
+                else:
+                    conn.execute("DELETE FROM meta WHERE key=?", (retry_key,))
+            if do_reconcile:
+                conn.execute(
+                    "UPDATE folders SET last_uid=?, uidvalidity=?, synced_at=?, last_reconcile_at=? "
+                    "WHERE account_id=? AND name=?",
+                    (max(last_uid, new_last), uidvalidity, done_at, done_at, account_id, folder),
+                )
+            else:
+                conn.execute(
+                    "UPDATE folders SET last_uid=?, uidvalidity=?, synced_at=? WHERE account_id=? AND name=?",
+                    (max(last_uid, new_last), uidvalidity, done_at, account_id, folder),
+                )
+        if prev_attempts or backfill_cursor_next is not None:
+            log.info(
+                "backfill account %s folder %s: fetched %s/%s older message(s), retry pending=%s, gave up=%s, next cursor=%s",
+                account_id, folder, bf_done, len(prev_attempts), len(next_retry_map), len(bf_gave_up), cursor_next,
             )
+        if do_reconcile:
             if remote_set is not None:
                 self._reconcile_deletions(account_id, folder, remote_set)
             self._sync_flags(imap, account_id, folder)
-        else:
-            self.db.execute(
-                "UPDATE folders SET last_uid=?, uidvalidity=?, synced_at=? WHERE account_id=? AND name=?",
-                (max(last_uid, new_last), uidvalidity, done_at, account_id, folder),
-            )
         return fetched
 
     @staticmethod
     def _backfill_key(account_id: int, folder: str) -> str:
         return f"backfill_cursor.{int(account_id)}.{folder}"
+
+    @staticmethod
+    def _backfill_retry_key(account_id: int, folder: str) -> str:
+        return f"backfill_retry.{int(account_id)}.{folder}"
 
     def _reconcile_deletions(self, account_id: int, folder: str, remote_uids: set[int]) -> int:
         """服务器上已不存在（被其他客户端移动/删除）的本地邮件同步移除。"""

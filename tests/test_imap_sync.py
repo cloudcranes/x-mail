@@ -601,7 +601,7 @@ def test_backfill_respects_batch_limit(service, fake_imap, monkeypatch):
     assert [r["uid"] for r in rows] == [1, 2, 3, 4, 5]
 
 
-def test_backfill_skips_unfetchable_uid_without_repeating(service, fake_imap, monkeypatch):
+def test_backfill_gives_up_after_bounded_retries_on_unfetchable_uid(service, fake_imap, monkeypatch):
     svc, state = service, fake_imap.state
     for i in range(5):
         state.add_message("INBOX", make_raw(f"容错{i}", "x", date_ts=1700000000 + i))
@@ -613,20 +613,54 @@ def test_backfill_skips_unfetchable_uid_without_repeating(service, fake_imap, mo
     orig = imap_client.fetch_messages
     attempted: list[int] = []
 
-    def flaky(imap, uids, chunk=8):
+    def unfetchable(imap, uids, chunk=8):
         attempted.extend(uids)
         return [it for it in orig(imap, uids, chunk) if int(it["uid"]) != 2]
 
-    monkeypatch.setattr(imap_client, "fetch_messages", flaky)
+    monkeypatch.setattr(imap_client, "fetch_messages", unfetchable)
+    # 第 1 轮：批量拉 + 单封补拉均拿不到 uid=2，记入 retry 表但不影响 uid=1 入库
     assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
     rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
     assert [r["uid"] for r in rows] == [1, 3, 4, 5]
-    assert attempted == [2, 1]
+    assert attempted == [2, 1, 2]
+    assert svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "") != ""
 
-    # 服务器返回 OK 但该 UID 无正文时不能每轮反复重拉
+    # 继续重试到上限（BACKFILL_MAX_RETRIES=3）后放弃，之后每轮对账不再碰坏 UID
+    attempted.clear()
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 0}
+    assert attempted == [2]
+    attempted.clear()
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 0}
+    assert attempted == [2]
+    assert svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "") == ""
     attempted.clear()
     assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 0}
     assert attempted == []
+
+
+def test_backfill_recovers_flaky_server_fetch(service, fake_imap, monkeypatch):
+    # 模拟 139 偶发在批量响应里漏掉正常邮件：第一次批量漏掉 uid=2，单封补拉即可恢复
+    svc, state = service, fake_imap.state
+    for i in range(5):
+        state.add_message("INBOX", make_raw(f"偶发{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 3
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 3}
+
+    orig = imap_client.fetch_messages
+
+    def flaky_batch(imap, uids, chunk=8):
+        items = orig(imap, uids, chunk)
+        if len(uids) > 1:
+            return [it for it in items if int(it["uid"]) != 2]
+        return items
+
+    monkeypatch.setattr(imap_client, "fetch_messages", flaky_batch)
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
+    assert [r["uid"] for r in rows] == [1, 2, 3, 4, 5]
+    assert svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "") == ""
 
 
 def test_backfill_retries_transient_ingest_failure(service, fake_imap, monkeypatch):
@@ -640,24 +674,26 @@ def test_backfill_retries_transient_ingest_failure(service, fake_imap, monkeypat
 
     import xmail.sync as sync_mod
     orig_ingest = sync_mod.ingest_message
-    fail_once = {"done": False}
+    fails_left = {"n": 2}
 
     def flaky_ingest(*args, **kwargs):
-        if not fail_once["done"] and kwargs.get("uid") == 1:
-            fail_once["done"] = True
+        if kwargs.get("uid") == 1 and fails_left["n"] > 0:
+            fails_left["n"] -= 1
             raise RuntimeError("simulated transient disk error")
         return orig_ingest(*args, **kwargs)
 
     monkeypatch.setattr(sync_mod, "ingest_message", flaky_ingest)
+    # 批量失败 + 当轮单封补拉失败（共失败 2 次），记入跨轮重试
     assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
     rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
     assert [r["uid"] for r in rows] == [2, 3, 4]
 
-    # 游标退回到失败 UID=1，下一轮能补回它；已入库的 uid=2 不会重复拉
+    # 下一轮重试表里只剩 uid=1，不重复拉已入库的 uid=2
     monkeypatch.setattr(sync_mod, "ingest_message", orig_ingest)
     assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
     rows = svc.db.query("SELECT uid FROM messages WHERE folder='INBOX' ORDER BY uid")
     assert [r["uid"] for r in rows] == [1, 2, 3, 4]
+    assert svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "") == ""
 
 
 def test_backfill_skips_rules_on_historical_messages(service, fake_imap):
