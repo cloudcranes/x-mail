@@ -319,6 +319,21 @@
     subEl.textContent = bits.join(' · ');
   }
 
+  function setAttachmentViewing(key, opts) {
+    const root = $id('attachment-center');
+    if (!root) return;
+    let target = null;
+    root.querySelectorAll('.acx-item').forEach((row) => {
+      const on = !!key && row.dataset.acxKey === key;
+      row.classList.toggle('viewing', on);
+      if (on) target = row;
+    });
+    if (target && opts && opts.scroll && target.scrollIntoView) {
+      try { target.scrollIntoView({ block: 'nearest' }); } catch (e) { /* ignore */ }
+    }
+  }
+  XM.setAttachmentViewing = setAttachmentViewing;
+
   function renderAttachmentCenter() {
     const root = $id('attachment-center');
     if (!root) return;
@@ -328,7 +343,6 @@
     const moreEl = root.querySelector('.acx-more');
     const errEl = root.querySelector('.acx-error');
     if (!listEl || !emptyEl || !moreEl || !errEl) return;
-
     if (a.error) {
       errEl.hidden = false;
       errEl.innerHTML = '<div class="acx-error-box">' + I('alert-circle', 'ic-sm') +
@@ -362,6 +376,7 @@
     emptyEl.hidden = true;
     listEl.hidden = false;
     listEl.innerHTML = a.items.map(itemHtml).join('');
+    setAttachmentViewing(S.attachViewer && S.attachViewer.key);
     if (a.nextCursor) {
       moreEl.hidden = false;
       moreEl.innerHTML = '<button type="button" class="acx-more-btn" data-acx-load-more' + (a.appending ? ' disabled' : '') + '>' +
@@ -573,6 +588,7 @@
       a.appending = false;
       renderAttachmentCenter();
       renderAttachmentCenterHeader();
+      if (XM.updateAttachmentViewerNav) XM.updateAttachmentViewerNav();
       return true;
     } catch (e) {
       if (seq !== a.seq) return false;
@@ -630,6 +646,7 @@
       renderAttachmentCenter();
       renderAttachmentCenterHeader();
       syncToolbar();
+      if (XM.updateAttachmentViewerNav) XM.updateAttachmentViewerNav();
       if (XM.syncUrlState) XM.syncUrlState();
       const el = scrollEl();
       if (el) {
@@ -689,7 +706,7 @@
       const previewBtn = e.target.closest('[data-acx-preview]');
       if (previewBtn) {
         const item = itemByKey(previewBtn.dataset.acxPreview || '');
-        if (item && XM.openAttachmentPreviewFor) XM.openAttachmentPreviewFor(Number(item.message_id), item);
+        if (item && XM.openAttachmentPreviewFor) XM.openAttachmentPreviewFor(Number(item.message_id), item, { source: 'files' });
         return;
       }
       const openBtn = e.target.closest('[data-acx-open-message]');

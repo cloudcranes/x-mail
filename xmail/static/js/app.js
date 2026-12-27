@@ -45,6 +45,11 @@
   }
 
   function moveSelection(delta) {
+    if (S.attachViewer && S.attachViewer.key && XM.stepAttachmentPreview) {
+      XM.stepAttachmentPreview(delta);
+      return;
+    }
+    if (S.view === 'files') return;
     if (XM.stepMessage) { XM.stepMessage(delta); return; }
     if (!S.items.length) return;
     const cur = selectedIndex();
@@ -107,6 +112,11 @@
         return;
       }
       if (S.sidebarOpen) { e.preventDefault(); XM.closeSidebar(); return; }
+      if (S.attachViewer && S.attachViewer.key && XM.closeAttachmentPreview) {
+        e.preventDefault();
+        XM.closeAttachmentPreview();
+        return;
+      }
       if (document.body.classList.contains('reading')) { e.preventDefault(); XM.closeReader(); return; }
       return;
     }

@@ -148,8 +148,7 @@
     localPrefsAt: 0,
     localBlocksAt: 0,
     readerPushed: false,
-    attPreviewUrl: '',
-    attPreviewSeq: 0,
+    attachViewer: null,
     detailAbort: null,
     sseConnected: false,
     pendingListRefresh: false,
@@ -595,11 +594,13 @@
     clearTimeout(S.eventRefreshTimer);
     S.eventRefreshTimer = null;
     S.pollQueued = false;
-    S.attPreviewSeq = (S.attPreviewSeq || 0) + 1;
-    if (S.attPreviewUrl && window.URL && URL.revokeObjectURL) {
-      try { URL.revokeObjectURL(S.attPreviewUrl); } catch (e) { /* ignore */ }
+    if (S.attachViewer) {
+      if (S.attachViewer.abort) { try { S.attachViewer.abort.abort(); } catch (e) { /* ignore */ } }
+      if (S.attachViewer.url && window.URL && URL.revokeObjectURL) {
+        try { URL.revokeObjectURL(S.attachViewer.url); } catch (e) { /* ignore */ }
+      }
+      S.attachViewer = null;
     }
-    S.attPreviewUrl = '';
     if (S.listAbort) {
       try { S.listAbort.abort(); } catch (e) { /* ignore */ }
       S.listAbort = null;

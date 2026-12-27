@@ -7,7 +7,7 @@
     S, I, esc, $id, api, toast, copyText, confirmDialog, CATS, CAT_MAP, VIEWS,
     fmtTime, fmtFull, fmtRelative, fmtSize, initialOf, avatarStyle, accountById,
     shortAccount, formatAddr, senderAddr, ensurePrefix, refreshOverviewOnly,
-    markLocalChange, openModal, closeModal,
+    markLocalChange, closeModal,
   } = XM;
 
   const THREADS_KEY = 'xmail.threads.v1';
@@ -1159,6 +1159,7 @@
       if (XM.loadAttachmentCenter) return XM.loadAttachmentCenter(opts);
       return false;
     }
+    if (S.attachViewer && S.attachViewer.key) closeAttachmentPreview({ skipHistory: true });
     applyListPaneMode();
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
@@ -1900,6 +1901,16 @@
   async function openMessageFromAttachment(messageId, accountId) {
     const id = Number(messageId);
     if (!id) return;
+    if (S.attachViewer && S.attachViewer.key) {
+      const fromFiles = S.attachViewer.from === 'files';
+      closeAttachmentPreview({ skipHistory: true, keepReading: true, skipRender: true });
+      if (fromFiles && mobileReading()) {
+        try {
+          history.replaceState({ xmailReader: 1 }, '');
+          S.readerPushed = true;
+        } catch (e) { /* ignore */ }
+      }
+    }
     if (XM.resetFilterState) XM.resetFilterState();
     resetSelection();
     clearSearchSilent();
@@ -2205,6 +2216,15 @@
 
   /* ---------- 阅读窗 ---------- */
   function renderReaderEmpty() {
+    if (S.view === 'files') {
+      return '<div class="reader-empty"><div class="reader-empty-art">' + readerArt() + '</div>' +
+        '<h2>选中附件即可预览</h2>' +
+        '<p>在左侧附件中心选择图片、PDF 或文本附件，预览会直接显示在这里；可以用 J / K 切换上下一个。</p>' +
+        '<div class="shortcut-grid">' +
+        '<span class="shortcut-hint"><kbd class="key">J</kbd><kbd class="key">K</kbd> 切换附件</span>' +
+        '<span class="shortcut-hint"><kbd class="key">Esc</kbd> 关闭预览</span>' +
+        '</div></div>';
+    }
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
       return '<div class="reader-empty"><div class="reader-empty-art">' + readerArt() + '</div>' +
@@ -2242,10 +2262,14 @@
     return 'file';
   }
 
+  const PREVIEW_IMAGE_CT = /^image\/(png|jpe?g|gif|webp|bmp|x-ms-bmp|svg\+xml|avif)$/;
+  const PREVIEW_IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/;
+
   function attPreviewKind(att) {
-    const ct = String(att.content_type || '').toLowerCase();
+    const ct = String(att.content_type || '').toLowerCase().split(';')[0].trim();
     const fn = String(att.filename || '').toLowerCase();
-    if (ct.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(fn)) return 'image';
+    if (PREVIEW_IMAGE_CT.test(ct)) return 'image';
+    if (!ct.startsWith('image/') && PREVIEW_IMAGE_EXT.test(fn)) return 'image';
     if (ct === 'application/pdf' || ct.includes('pdf') || fn.endsWith('.pdf')) return 'pdf';
     if (ct.startsWith('text/') || /\.(txt|md|csv|log|json)$/.test(fn)) return 'text';
     return '';
@@ -2422,6 +2446,10 @@
   function renderReader() {
     const pane = $id('reader-pane');
     if (!pane) return;
+    if (S.attachViewer && S.attachViewer.key) {
+      renderAttachmentViewer();
+      return;
+    }
     if (S.readerLoading) {
       pane.innerHTML = '<div class="reader-view"><div class="reader-toolbar"><div class="tb-left"><span class="skel" style="width:76px;height:22px;border-radius:999px"></span><span class="skel" style="width:110px;height:12px"></span></div><div class="tb-right"><span class="skel" style="width:68px;height:32px;border-radius:9px"></span><span class="skel" style="width:100px;height:32px;border-radius:9px"></span></div></div>' +
         '<div class="reader-loading"><div class="skel skel-line skel-title"></div><div class="skel skel-line w40"></div><div class="skel skel-line w70"></div><div class="skel skel-line w90"></div><div class="skel skel-line w90"></div><div class="skel skel-line w70"></div></div></div>';
@@ -2610,6 +2638,10 @@
         return;
       } catch (e) { /* fall through and close */ }
     }
+    if (S.attachViewer && S.attachViewer.key) {
+      clearAttachmentViewerState();
+      if (XM.setAttachmentViewing) XM.setAttachmentViewing('');
+    }
     const releaseHistory = !!(opts.skipHistory && S.readerPushed);
     if (S.detailAbort) {
       try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
@@ -2636,6 +2668,9 @@
   async function loadDetail(id, opts) {
     opts = opts || {};
     const silent = !!opts.silent && !!(S.detail && Number(S.detail.id) === Number(id)) && Number(S.selectedId) === Number(id);
+    if (!silent && S.attachViewer && S.attachViewer.key) {
+      closeAttachmentPreview({ skipHistory: true, keepReading: true, skipRender: true });
+    }
     const seq = ++S.detailSeq;
     if (S.detailAbort) {
       try { S.detailAbort.abort(); } catch (e) { /* ignore */ }
@@ -2688,6 +2723,7 @@
   function selectMessage(id) {
     id = Number(id);
     if (Number(S.selectedId) === id && (S.readerLoading || (S.detail && Number(S.detail.id) === id))) {
+      if (S.attachViewer && S.attachViewer.key) closeAttachmentPreview({ skipHistory: true, keepReading: true });
       if (window.innerWidth <= 760) {
         document.body.classList.add('reading');
         pushReaderHistory();
@@ -3089,81 +3125,319 @@
     return await doAction(ids, 'delete');
   }
 
-  function revokePreviewUrl() {
-    if (S.attPreviewUrl && window.URL && URL.revokeObjectURL) {
-      try { URL.revokeObjectURL(S.attPreviewUrl); } catch (e) { /* ignore */ }
-    }
-    S.attPreviewUrl = '';
+  /* ---------- 附件预览（阅读窗格内） ---------- */
+  function attachmentPreviewKey(messageId, att) {
+    return Number(messageId) + ':' + Number(att && att.idx);
   }
 
-  function closeAttachmentPreview() {
-    S.attPreviewSeq = (S.attPreviewSeq || 0) + 1;
-    revokePreviewUrl();
-    closeModal();
+  function revokeAttViewerUrl(v) {
+    if (v && v.url && window.URL && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(v.url); } catch (e) { /* ignore */ }
+    }
+    if (v) v.url = '';
+  }
+
+  function clearAttachmentViewerState() {
+    const v = S.attachViewer;
+    if (!v) return;
+    if (v.abort) {
+      try { v.abort.abort(); } catch (e) { /* ignore */ }
+      v.abort = null;
+    }
+    revokeAttViewerUrl(v);
+    S.attachViewer = null;
+  }
+
+  function pushPreviewHistory() {
+    if (!mobileReading()) return false;
+    try {
+      history.pushState({ xmailPreview: 1 }, '');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function viewerSequence() {
+    const v = S.attachViewer;
+    if (!v || !v.key) return [];
+    if (v.from === 'files') {
+      const items = (S.attachCenter && S.attachCenter.items) || [];
+      return items
+        .filter((it) => attPreviewKind(it))
+        .map((it) => ({
+          key: attachmentPreviewKey(it.message_id, it),
+          messageId: Number(it.message_id),
+          att: it,
+        }));
+    }
+    const d = S.detail;
+    if (!d) return [];
+    return (d.attachments || [])
+      .filter((a) => !a.inline && attPreviewKind(a))
+      .map((a) => ({
+        key: attachmentPreviewKey(d.id, a),
+        messageId: Number(d.id),
+        att: a,
+      }));
+  }
+
+  function viewerNavState() {
+    const v = S.attachViewer;
+    if (!v || !v.key) return { prev: false, next: false, index: -1, total: 0 };
+    const seq = viewerSequence();
+    const index = seq.findIndex((x) => x.key === v.key);
+    const more = v.from === 'files' && !!(S.attachCenter && S.attachCenter.nextCursor);
+    if (index === -1) {
+      return { prev: seq.length > 0, next: seq.length > 0 || more, index: -1, total: seq.length };
+    }
+    return {
+      prev: index > 0,
+      next: index < seq.length - 1 || more,
+      index,
+      total: seq.length,
+    };
+  }
+
+  function renderAttachmentViewer() {
+    const pane = $id('reader-pane');
+    const v = S.attachViewer;
+    if (!pane || !v) return;
+    const att = v.item || {};
+    const filename = att.filename || '附件';
+    const href = '/api/messages/' + Number(v.messageId) + '/attachments/' + Number(v.idx);
+    const nav = viewerNavState();
+    const fromDetail = S.detail && Number(S.detail.id) === Number(v.messageId) ? S.detail : null;
+    const subject = att.subject || (fromDetail && fromDetail.subject) || '';
+    const sender = att.sender_name || att.sender_email || (fromDetail && (fromDetail.sender_name || fromDetail.sender_email)) || '';
+    const dateTs = Number(att.date_ts || (fromDetail && fromDetail.date_ts) || 0);
+    const metaBits = [];
+    if (att.size != null) metaBits.push(fmtSize(att.size));
+    if (att.content_type) metaBits.push(att.content_type);
+    if (sender) metaBits.push(sender);
+    if (dateTs) metaBits.push(fmtFull(dateTs));
+
+    const zoomHtml = v.kind === 'image'
+      ? '<div class="att-viewer-zoom" role="group" aria-label="图片缩放">' +
+          [['contain', '适应窗口'], ['width', '适应宽度'], ['actual', '原始大小']].map(([z, label]) =>
+            '<button type="button" class="att-zoom-btn' + (v.zoom === z ? ' active' : '') + '" data-att-zoom="' + z + '" aria-pressed="' + (v.zoom === z ? 'true' : 'false') + '">' + label + '</button>'
+          ).join('') +
+        '</div>'
+      : '';
+
+    let bodyHtml = '';
+    if (v.loading) {
+      bodyHtml = '<div class="att-viewer-state">' + I('loader', 'spin') + '<span>正在加载预览…</span></div>';
+    } else if (v.error) {
+      bodyHtml = '<div class="att-viewer-state error">' + I('alert-circle') + '<span>' + esc(v.error) + '</span>' +
+        '<a class="btn btn-secondary btn-sm" href="' + href + '" download>' + I('download', 'ic-sm') + '下载文件</a></div>';
+    } else if (v.kind === 'image' && v.url) {
+      bodyHtml = '<div class="att-viewer-scroll zoom-' + esc(v.zoom) + '">' +
+        '<img class="att-viewer-img" alt="' + esc(filename) + '" src="' + v.url + '">' +
+        '</div>';
+    } else if (v.kind === 'pdf' && v.url) {
+      bodyHtml = '<iframe class="att-viewer-pdf" title="' + esc(filename) + '" src="' + v.url + '"></iframe>';
+    } else if (v.kind === 'text') {
+      bodyHtml = '<pre class="att-viewer-text">' + esc(v.text || '') + '</pre>';
+    } else {
+      bodyHtml = '<div class="att-viewer-state"><span>此格式暂不支持在线预览，请下载后查看。</span></div>';
+    }
+
+    let html = '<div class="reader-view att-viewer" data-att-viewer="1">';
+    html += '<div class="reader-toolbar att-viewer-toolbar">' +
+      '<div class="tb-left">' +
+      '<button type="button" class="icon-btn mobile-back" data-att-viewer-action="close" aria-label="返回" title="返回">' + I('arrow-left') + '</button>' +
+      '<span class="att-viewer-badge">' + I('eye', 'ic-sm') + '<span>附件预览</span></span>' +
+      (subject ? '<span class="att-viewer-subject" title="' + esc(subject) + '">' + esc(subject) + '</span>' : '') +
+      '</div>' +
+      '<div class="tb-right">' +
+      '<button type="button" class="icon-btn" data-att-viewer-action="prev" aria-label="上一个附件" title="上一个附件 (K)"' + (nav.prev ? '' : ' disabled') + '>' + I('chevron-up') + '</button>' +
+      '<button type="button" class="icon-btn" data-att-viewer-action="next" aria-label="下一个附件" title="下一个附件 (J)"' + (nav.next ? '' : ' disabled') + '>' + I('chevron-down') + '</button>' +
+      '<span class="tb-sep"></span>' +
+      '<a class="tb-btn att-viewer-download" href="' + href + '" download title="下载">' + I('download', 'ic-sm') + '<span>下载</span></a>' +
+      (v.from === 'files'
+        ? '<button type="button" class="tb-btn att-viewer-origin" data-att-viewer-action="open-message" title="查看原邮件">' + I('mail-open', 'ic-sm') + '<span>原邮件</span></button>'
+        : '<button type="button" class="tb-btn att-viewer-origin" data-att-viewer-action="back-message" title="返回邮件">' + I('mail', 'ic-sm') + '<span>返回邮件</span></button>') +
+      '<button type="button" class="icon-btn" data-att-viewer-action="close" aria-label="关闭预览" title="关闭预览 (Esc)">' + I('x') + '</button>' +
+      '</div>' +
+      '</div>';
+    html += '<div class="att-viewer-head">' +
+      '<div class="att-viewer-title-row">' +
+      '<h2 class="att-viewer-name" title="' + esc(filename) + '">' + esc(filename) + '</h2>' +
+      zoomHtml +
+      '</div>' +
+      '<div class="att-viewer-meta">' + esc(metaBits.join(' · ')) + '</div>' +
+      '</div>';
+    html += '<div class="reader-body att-viewer-body">' + bodyHtml + '</div>';
+    html += '</div>';
+    pane.innerHTML = html;
+  }
+
+  function setViewerZoom(zoom) {
+    const v = S.attachViewer;
+    if (!v || v.kind !== 'image') return;
+    if (zoom !== 'contain' && zoom !== 'width' && zoom !== 'actual') return;
+    v.zoom = zoom;
+    v.zoomTouched = true;
+    const wrap = document.querySelector('#reader-pane .att-viewer-scroll');
+    if (wrap) {
+      wrap.classList.remove('zoom-contain', 'zoom-width', 'zoom-actual');
+      wrap.classList.add('zoom-' + zoom);
+      try { wrap.scrollTop = 0; wrap.scrollLeft = 0; } catch (e) { /* ignore */ }
+    }
+    document.querySelectorAll('#reader-pane [data-att-zoom]').forEach((btn) => {
+      const on = btn.dataset.attZoom === zoom;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
+  function updateAttachmentViewerNav() {
+    const v = S.attachViewer;
+    if (!v || !v.key) return;
+    const pane = $id('reader-pane');
+    if (!pane) return;
+    const nav = viewerNavState();
+    const prev = pane.querySelector('[data-att-viewer-action="prev"]');
+    if (prev) prev.disabled = !nav.prev;
+    const next = pane.querySelector('[data-att-viewer-action="next"]');
+    if (next) next.disabled = !nav.next;
+  }
+  XM.updateAttachmentViewerNav = updateAttachmentViewerNav;
+
+  function closeAttachmentPreview(opts) {
+    opts = opts || {};
+    const v = S.attachViewer;
+    if (!v || !v.key) {
+      if (S.modalType === 'preview') closeModal();
+      return;
+    }
+    if (!opts.fromHistory && !opts.skipHistory && v.pushedHistory) {
+      v.pushedHistory = false;
+      try {
+        history.back();
+        return;
+      } catch (e) { /* fall through */ }
+    }
+    const wasFromFiles = v.from === 'files';
+    clearAttachmentViewerState();
+    if (XM.setAttachmentViewing) XM.setAttachmentViewing('');
+    if (wasFromFiles && !opts.keepReading) document.body.classList.remove('reading');
+    if (!opts.skipRender) renderReader();
   }
   XM.closeAttachmentPreview = closeAttachmentPreview;
 
-  async function openAttachmentPreviewFor(messageId, att) {
+  async function openAttachmentPreviewFor(messageId, att, opts) {
+    opts = opts || {};
     if (!att) return;
-    const kind = attPreviewKind(att) || 'file';
-    const href = '/api/messages/' + messageId + '/attachments/' + att.idx;
-    const html = '<div class="modal-backdrop" data-preview-backdrop>' +
-      '<div class="modal preview-modal" role="dialog" aria-modal="true" aria-label="附件预览">' +
-      '<div class="modal-head"><div class="preview-head-text"><h3 class="preview-title">' + esc(att.filename || '附件') + '</h3>' +
-      '<p class="sub">' + esc(fmtSize(att.size)) + ' · ' + esc(att.content_type || '') + '</p></div>' +
-      '<div class="preview-head-actions">' +
-      '<a class="btn btn-secondary btn-sm" href="' + href + '" download>' + I('download', 'ic-sm') + '下载</a>' +
-      '<button type="button" class="modal-close" data-preview-close aria-label="关闭">' + I('x') + '</button>' +
-      '</div></div>' +
-      '<div class="preview-body" id="att-preview-body"><div class="preview-loading">' + I('loader', 'ic-sm spin') + '<span>正在加载预览…</span></div></div>' +
-      '</div></div>';
-    const seq = ++S.attPreviewSeq;
-    closeModal();
-    openModal(html, 'preview');
+    const kind = attPreviewKind(att);
+    if (!kind) {
+      toast('此格式暂不支持在线预览，请下载后查看', 'info', 3000);
+      return;
+    }
+    const prev = S.attachViewer;
+    const from = opts.source || (prev && prev.from) || (S.view === 'files' ? 'files' : 'reader');
+    const keepHistory = !!opts.keepHistory && !!prev;
+    const pushedHistory = keepHistory ? prev.pushedHistory : pushPreviewHistory();
+    if (prev) {
+      if (prev.abort) { try { prev.abort.abort(); } catch (e) { /* ignore */ } }
+      revokeAttViewerUrl(prev);
+    }
+    if (S.modalType) { try { closeModal(); } catch (e) { /* ignore */ } }
+    const seq = (prev ? prev.seq : 0) + 1;
+    const ctrl = new AbortController();
+    const viewer = {
+      key: attachmentPreviewKey(messageId, att),
+      messageId: Number(messageId),
+      idx: Number(att.idx),
+      item: att,
+      kind,
+      from,
+      loading: true,
+      error: '',
+      url: '',
+      text: '',
+      seq,
+      zoom: 'contain',
+      zoomTouched: false,
+      naturalW: 0,
+      naturalH: 0,
+      pushedHistory,
+      abort: ctrl,
+    };
+    S.attachViewer = viewer;
+    if (mobileReading()) document.body.classList.add('reading');
+    renderReader();
+    if (XM.setAttachmentViewing) XM.setAttachmentViewing(viewer.key, { scroll: true });
+    const href = '/api/messages/' + viewer.messageId + '/attachments/' + viewer.idx;
     try {
-      const resp = await fetch(href, { credentials: 'same-origin' });
+      const resp = await fetch(href, { credentials: 'same-origin', signal: ctrl.signal });
       if (!resp.ok) throw new Error('加载附件失败（' + resp.status + '）');
       const blob = await resp.blob();
-      if (seq !== S.attPreviewSeq || S.modalType !== 'preview') return;
-      const body = $id('att-preview-body');
-      if (!body) return;
+      if (!S.attachViewer || S.attachViewer.seq !== seq) return;
       if (kind === 'text') {
         if (blob.size > 5 * 1024 * 1024) throw new Error('文本附件较大，请下载后查看');
         const full = await blob.text();
-        if (seq !== S.attPreviewSeq || S.modalType !== 'preview') return;
-        const textBody = $id('att-preview-body');
-        if (!textBody) return;
-        const pre = document.createElement('pre');
-        pre.textContent = full.length > 300000 ? full.slice(0, 300000) + '\n…（仅预览前部内容，完整内容请下载）' : full;
-        textBody.innerHTML = '';
-        textBody.appendChild(pre);
+        if (!S.attachViewer || S.attachViewer.seq !== seq) return;
+        const v = S.attachViewer;
+        v.text = full.length > 300000 ? full.slice(0, 300000) + '\n…（仅预览前部内容，完整内容请下载）' : full;
+        v.loading = false;
+        v.error = '';
+        v.abort = null;
+        renderReader();
       } else if (kind === 'image') {
         if (blob.size > 25 * 1024 * 1024) throw new Error('图片较大，请下载后查看');
-        revokePreviewUrl();
-        S.attPreviewUrl = URL.createObjectURL(blob);
-        const img = document.createElement('img');
-        img.alt = att.filename || '图片';
-        img.src = S.attPreviewUrl;
-        body.innerHTML = '';
-        body.appendChild(img);
+        const url = URL.createObjectURL(blob);
+        const probe = new Image();
+        probe.onload = () => {
+          if (!S.attachViewer || S.attachViewer.seq !== seq) {
+            try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+            return;
+          }
+          const v = S.attachViewer;
+          v.url = url;
+          v.naturalW = probe.naturalWidth;
+          v.naturalH = probe.naturalHeight;
+          if (!v.zoomTouched) v.zoom = probe.naturalHeight > probe.naturalWidth * 1.5 ? 'width' : 'contain';
+          v.loading = false;
+          v.error = '';
+          v.abort = null;
+          renderReader();
+        };
+        probe.onerror = () => {
+          try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+          if (!S.attachViewer || S.attachViewer.seq !== seq) return;
+          const v = S.attachViewer;
+          v.loading = false;
+          v.error = '图片无法显示，请下载后查看';
+          v.abort = null;
+          renderReader();
+        };
+        probe.src = url;
       } else if (kind === 'pdf') {
         if (blob.size > 30 * 1024 * 1024) throw new Error('PDF 较大，请下载后查看');
-        revokePreviewUrl();
         // 部分邮件附件以 application/octet-stream 存储，需显式指定 PDF MIME 才会被浏览器内嵌查看器渲染
         const pdfBlob = new Blob([blob], { type: 'application/pdf' });
-        S.attPreviewUrl = URL.createObjectURL(pdfBlob);
-        const frame = document.createElement('iframe');
-        frame.title = att.filename || 'PDF 预览';
-        frame.src = S.attPreviewUrl;
-        body.innerHTML = '';
-        body.appendChild(frame);
-      } else {
-        body.innerHTML = '<div class="preview-loading"><span>此类型暂不支持在线预览，请下载后查看。</span></div>';
+        const url = URL.createObjectURL(pdfBlob);
+        if (!S.attachViewer || S.attachViewer.seq !== seq) {
+          try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+          return;
+        }
+        const v = S.attachViewer;
+        v.url = url;
+        v.loading = false;
+        v.error = '';
+        v.abort = null;
+        renderReader();
       }
     } catch (e) {
-      if (seq !== S.attPreviewSeq || S.modalType !== 'preview') return;
-      const body = $id('att-preview-body');
-      if (body) body.innerHTML = '<div class="preview-loading"><span>' + esc(e.message || '预览失败') + '</span></div>';
+      if (!S.attachViewer || S.attachViewer.seq !== seq) return;
+      if (e && (e.name === 'AbortError' || e.canceled)) return;
+      const v = S.attachViewer;
+      v.loading = false;
+      v.abort = null;
+      v.error = (e && e.message) || '预览失败';
+      renderReader();
     }
   }
   XM.openAttachmentPreviewFor = openAttachmentPreviewFor;
@@ -3173,9 +3447,48 @@
     if (!d || Number(d.id) !== Number(id)) return;
     const att = (d.attachments || []).find((a) => Number(a.idx) === Number(idx));
     if (!att) return;
-    return openAttachmentPreviewFor(d.id, att);
+    return openAttachmentPreviewFor(d.id, att, { source: 'reader' });
   }
   XM.openAttachmentPreview = openAttachmentPreview;
+
+  async function stepAttachmentPreview(delta) {
+    const v = S.attachViewer;
+    if (!v || !v.key) return false;
+    let seq = viewerSequence();
+    let idx = seq.findIndex((x) => x.key === v.key);
+    if (idx === -1) {
+      if (!seq.length) return false;
+      idx = delta > 0 ? -1 : seq.length;
+    }
+    let next = idx + delta;
+    if (next < 0 || next >= seq.length) {
+      if (delta > 0 && v.from === 'files' && S.attachCenter && S.attachCenter.nextCursor && XM.loadMoreAttachments) {
+        const ok = await XM.loadMoreAttachments();
+        if (ok) {
+          seq = viewerSequence();
+          idx = seq.findIndex((x) => x.key === v.key);
+          next = (idx === -1 ? -1 : idx) + delta;
+        }
+      }
+      if (next < 0 || next >= seq.length) return false;
+    }
+    const target = seq[next];
+    if (!target) return false;
+    await openAttachmentPreviewFor(target.messageId, target.att, { source: v.from, keepHistory: true });
+    return true;
+  }
+  XM.stepAttachmentPreview = stepAttachmentPreview;
+
+  function handleAttachmentViewerAction(action) {
+    const v = S.attachViewer;
+    if (!v) return;
+    if (action === 'prev') { stepAttachmentPreview(-1); return; }
+    if (action === 'next') { stepAttachmentPreview(1); return; }
+    if (action === 'close' || action === 'back-message') { closeAttachmentPreview(); return; }
+    if (action === 'open-message') {
+      openMessageFromAttachment(v.messageId, v.item && v.item.account_id);
+    }
+  }
 
   function closeReaderMenu() {
     const pane = $id('reader-pane');
@@ -3986,6 +4299,18 @@
     const reader = $id('reader-pane');
     if (reader) {
       reader.addEventListener('click', (e) => {
+        const viewerBtn = e.target.closest('[data-att-viewer-action]');
+        if (viewerBtn) {
+          e.preventDefault();
+          handleAttachmentViewerAction(viewerBtn.dataset.attViewerAction);
+          return;
+        }
+        const zoomBtn = e.target.closest('[data-att-zoom]');
+        if (zoomBtn) {
+          e.preventDefault();
+          setViewerZoom(zoomBtn.dataset.attZoom);
+          return;
+        }
         const prev = e.target.closest('[data-att-preview]');
         if (prev) {
           e.preventDefault();
@@ -4008,6 +4333,10 @@
     }
 
     window.addEventListener('popstate', () => {
+      if (S.attachViewer && S.attachViewer.key) {
+        closeAttachmentPreview({ fromHistory: true });
+        return;
+      }
       if (document.body.classList.contains('reading')) {
         S.readerPushed = false;
         closeReader({ fromHistory: true });

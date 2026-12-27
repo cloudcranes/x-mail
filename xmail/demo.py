@@ -92,6 +92,8 @@ def _demo_png(width: int = 64, height: int = 64) -> bytes:
 
 
 _PNG_DEMO = _demo_png()
+_PNG_TALL = _demo_png(720, 1600)
+_TIF_DEMO = b"II*\x00" + b"\x00" * 32
 
 
 def _pdf(lines: list[str]) -> bytes:
@@ -336,6 +338,8 @@ def seed_demo(service: MailService) -> bool:
             ("Q4提案_要点.md", "text/markdown",
              "# Q4 品牌视觉提案 · 要点\n\n- 主色与字体方向：客户已认可\n- 补充两套户外场景延展\n- 周五前提交初稿\n".encode("utf-8")),
             ("Q4_主视觉_草图.png", "image/png", _PNG_DEMO),
+            ("Q4_页面长截图.png", "image/png", _PNG_TALL),
+            ("Q4_扫描件_合同.tif", "image/tiff", _TIF_DEMO),
         ],
     ), set(), "important")
 
