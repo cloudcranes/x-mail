@@ -597,9 +597,15 @@ def render_email_document(fragment: str, allow_remote: bool = False, theme: str 
         "style-src 'unsafe-inline'; font-src data:; media-src 'none'; "
         "form-action 'none'; base-uri 'none'"
     )
-    dark = theme == "dark" and not html_uses_colors(fragment)
+    styled = html_uses_colors(fragment)
+    dark = theme == "dark" and not styled
     css = EMAIL_DOC_CSS + (EMAIL_DOC_DARK_CSS if dark else "")
-    theme_attr = ' data-xmail-theme="dark"' if dark else ""
+    if dark:
+        theme_attr = ' data-xmail-theme="dark"'
+    elif styled:
+        theme_attr = ' data-xmail-colored="1"'
+    else:
+        theme_attr = ""
     return (
         f"<!doctype html><html{theme_attr}><head><meta charset=\"utf-8\">"
         f'<meta http-equiv="Content-Security-Policy" content="{csp}">'

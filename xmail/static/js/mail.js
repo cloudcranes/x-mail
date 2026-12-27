@@ -362,7 +362,7 @@
       S.view, S.folder, S.category, S.accountId, S.labelId, S.viewId, ov.demo ? 1 : 0,
       S.customFoldersOpen ? 1 : 0, S.accountsExpanded ? 1 : 0,
       (S.auth && S.auth.required) ? 1 : 0,
-      XM.effectiveTheme(), XM.getThemePref(),
+      XM.effectiveTheme(),
     ]);
   }
 
@@ -579,7 +579,7 @@
     if (action === 'close-sidebar') { closeSidebar(); return; }
     if (action === 'compose') { closeSidebar(); XM.openCompose('new'); return; }
     if (action === 'theme') {
-      XM.applyTheme(XM.effectiveTheme() === 'dark' ? 'light' : 'dark');
+      if (XM.toggleTheme) XM.toggleTheme();
       return;
     }
     if (action === 'help') { closeSidebar(); if (XM.openHelp) XM.openHelp(); return; }
@@ -2486,9 +2486,9 @@
     const frame = pane.querySelector('iframe.email-frame');
     if (frame) {
       if (trView.showing) {
-        frame.srcdoc = (d.images_loaded && trView.tr.htmlImages) ? trView.tr.htmlImages : (trView.tr.html || '');
+        frame.srcdoc = frameDocForTheme((d.images_loaded && trView.tr.htmlImages) ? trView.tr.htmlImages : (trView.tr.html || ''));
       } else {
-        frame.srcdoc = d.html_images || d.html || '';
+        frame.srcdoc = frameDocForTheme(d.html_images || d.html || '');
       }
     }
     if (focusAction) {
@@ -3142,7 +3142,43 @@
 
   let themeRefetchSeq = 0;
   let themeAbort = null;
-  async function onThemeChanged() {
+  const EMAIL_VARIANT_CSS = {
+    sepia: 'html,body{background:#fdf6e6!important;color:#2b2418!important}a{color:#7a4b20!important}blockquote{border-left-color:#d9c7a4!important;color:#61553c!important}img[data-xmail-blocked]{outline-color:#d9c7a4!important;background:#f6ecd2!important}',
+    mist: 'html,body{background:#fbfdfd!important;color:#142126!important}a{color:#1c5a6e!important}blockquote{border-left-color:#d6e0e3!important;color:#50606a!important}img[data-xmail-blocked]{outline-color:#d6e0e3!important;background:#eef4f6!important}',
+    midnight: 'html,body{background:#0b0c0e!important;color:#eceef2!important}a{color:#74c7ab!important}blockquote{border-left-color:#2a2d33!important;color:#a0a5ad!important}img[data-xmail-blocked]{outline-color:#3a3d44!important;background:#141519!important}pre{background:#141519!important;color:#eceef2!important}',
+  };
+  function frameDocForTheme(html) {
+    if (!html) return html;
+    const variant = (XM.getActiveTheme && XM.getActiveTheme()) || 'light';
+    const css = EMAIL_VARIANT_CSS[variant];
+    if (!css) return html;
+    // 自带颜色的邮件保留作者配色（服务端标记 data-xmail-colored）；深色变体另需服务端已切深色文档
+    if (html.indexOf('data-xmail-colored="1"') !== -1) return html;
+    if (variant === 'midnight' && html.indexOf('data-xmail-theme="dark"') === -1) return html;
+    const style = '<style data-xmail-variant="' + variant + '">' + css + '</style>';
+    return html.indexOf('</head>') >= 0 ? html.replace('</head>', style + '</head>') : style + html;
+  }
+  function applyFrameTheme() {
+    const d = S.detail;
+    const frame = document.querySelector('#reader-pane iframe.email-frame');
+    if (!frame) return;
+    if (!d) return;
+    const tr = S.translation && Number(S.translation.messageId) === Number(d.id) ? S.translation : null;
+    const trShowing = !!(tr && tr.showTranslated && (tr.html || tr.htmlImages));
+    frame.srcdoc = frameDocForTheme(trShowing
+      ? ((d.images_loaded && tr.htmlImages) ? tr.htmlImages : (tr.html || ''))
+      : (d.html_images || d.html || ''));
+  }
+
+  async function onThemeChanged(eff, themeId, prevEff) {
+    const nextEff = eff || XM.effectiveTheme();
+    if (S.settingsOpen && XM.onSettingsThemeChanged) {
+      try { XM.onSettingsThemeChanged(nextEff); } catch (e) { /* ignore */ }
+    }
+    if (prevEff !== undefined && prevEff === nextEff) {
+      applyFrameTheme();
+      return;
+    }
     renderSidebar();
     if (S.detail && Number(S.selectedId) === Number(S.detail.id)) {
       const id = Number(S.detail.id);
@@ -3159,7 +3195,7 @@
         const tr = S.translation && Number(S.translation.messageId) === id ? S.translation : null;
         const trShowing = !!(tr && tr.showTranslated && (tr.html || tr.htmlImages));
         const frame = document.querySelector('#reader-pane iframe.email-frame');
-        if (frame && !trShowing) frame.srcdoc = detail.html_images || detail.html || '';
+        if (frame && !trShowing) frame.srcdoc = frameDocForTheme(detail.html_images || detail.html || '');
         const printLink = document.querySelector('#reader-pane .reader-menu a[href*="/print"]');
         if (printLink) printLink.href = printUrl(detail, theme);
         if (tr && (tr.html || tr.htmlImages) && !tr.loading) refreshTranslationTheme(id, theme);
@@ -3169,9 +3205,6 @@
     } else if (themeAbort) {
       try { themeAbort.abort(); } catch (e) { /* ignore */ }
       themeAbort = null;
-    }
-    if (S.settingsOpen && XM.onSettingsThemeChanged) {
-      try { XM.onSettingsThemeChanged(XM.effectiveTheme()); } catch (e) { /* ignore */ }
     }
   }
   XM.onThemeChanged = onThemeChanged;
@@ -3197,9 +3230,9 @@
       const d = S.detail;
       const frame = document.querySelector('#reader-pane iframe.email-frame');
       if (frame && d && Number(d.id) === Number(id) && S.translation.showTranslated) {
-        frame.srcdoc = (d.images_loaded && S.translation.htmlImages)
+        frame.srcdoc = frameDocForTheme((d.images_loaded && S.translation.htmlImages)
           ? S.translation.htmlImages
-          : (S.translation.html || '');
+          : (S.translation.html || ''));
       }
     } catch (e) { /* ignore */ }
   }

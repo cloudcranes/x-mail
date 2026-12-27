@@ -756,33 +756,88 @@
 
   /* ---------- 主题 / 通知 / 角标 / 离线 ---------- */
   const THEME_KEY = 'xmail.theme';
-  const THEME_COLORS = { light: '#ece8dd', dark: '#121815' };
+  // 与 theme-init.js 及 styles.css 的 data-theme-variant 块保持同步（见 tests/test_core.py）。
+  const THEME_LIST = [
+    { id: 'auto', label: '跟随系统', desc: '随操作系统自动切换浅色或深色', category: 'auto', swatch: ['#ece8dd', '#0c1210'], accent: '#1f5d4d', color: '#ece8dd' },
+    { id: 'light', label: '米白', desc: '暖纸底色与森林绿', category: 'light', swatch: ['#ece8dd', '#fffdf8'], accent: '#1f5d4d', color: '#ece8dd' },
+    { id: 'sepia', label: '羊皮纸', desc: '暖棕底色与琥珀棕', category: 'light', swatch: ['#e7d7b9', '#fdf6e6'], accent: '#7a4b20', color: '#e7d7b9' },
+    { id: 'mist', label: '晨雾', desc: '冷灰蓝底色与青蓝', category: 'light', swatch: ['#e4ebec', '#fbfdfd'], accent: '#1c5a6e', color: '#e4ebec' },
+    { id: 'dark', label: '深林', desc: '深绿暗色', category: 'dark', swatch: ['#0c1210', '#141c18'], accent: '#5cb598', color: '#0c1210' },
+    { id: 'midnight', label: '纯黑', desc: 'OLED 纯黑底色', category: 'dark', swatch: ['#000000', '#0b0c0e'], accent: '#5cb598', color: '#000000' },
+  ];
+  const THEME_MAP = {};
+  THEME_LIST.forEach((t) => { THEME_MAP[t.id] = t; });
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const LAST_KEY = 'xmail.theme.last';
+  const lastVariant = (() => {
+    const base = { light: 'light', dark: 'dark' };
+    try {
+      const raw = JSON.parse(localStorage.getItem(LAST_KEY) || 'null');
+      if (raw && typeof raw === 'object') {
+        ['light', 'dark'].forEach((cat) => {
+          const v = raw[cat];
+          const m = hasOwn.call(THEME_MAP, v) ? THEME_MAP[v] : null;
+          if (m && m.category === cat) base[cat] = v;
+        });
+      }
+    } catch (e) { /* ignore */ }
+    return base;
+  })();
 
-  function themePref() {
-    try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (e) { return 'auto'; }
+  function normalizeThemePref(value) {
+    return hasOwn.call(THEME_MAP, value) ? value : 'auto';
   }
-  function effectiveTheme() {
-    const pref = themePref();
-    if (pref === 'dark' || pref === 'light') return pref;
+  function systemTheme() {
     return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
   }
-  function applyTheme(pref) {
-    if (pref) {
-      try { localStorage.setItem(THEME_KEY, pref); } catch (e) { /* ignore */ }
+  function themePref() {
+    try { return normalizeThemePref(localStorage.getItem(THEME_KEY)); } catch (e) { return 'auto'; }
+  }
+  function activeTheme() {
+    const pref = themePref();
+    return pref === 'auto' ? systemTheme() : pref;
+  }
+  function effectiveTheme() {
+    const meta = THEME_MAP[activeTheme()];
+    return (meta && meta.category === 'dark') ? 'dark' : 'light';
+  }
+  function rememberVariant(id) {
+    const meta = hasOwn.call(THEME_MAP, id) ? THEME_MAP[id] : null;
+    if (meta && (meta.category === 'light' || meta.category === 'dark')) {
+      lastVariant[meta.category] = id;
+      try { localStorage.setItem(LAST_KEY, JSON.stringify(lastVariant)); } catch (e) { /* ignore */ }
     }
-    const eff = effectiveTheme();
-    document.documentElement.setAttribute('data-theme', eff);
-    document.documentElement.style.colorScheme = eff;
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', THEME_COLORS[eff] || THEME_COLORS.light);
+  }
+  function toggleTheme() {
+    return applyTheme(effectiveTheme() === 'dark' ? lastVariant.light : lastVariant.dark);
+  }
+  function applyTheme(pref) {
+    if (pref !== undefined && pref !== null && pref !== '') {
+      const next = normalizeThemePref(pref);
+      try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* ignore */ }
+    }
+    const root = document.documentElement;
+    const prevEff = root.getAttribute('data-theme') || '';
+    const id = activeTheme();
+    const meta = hasOwn.call(THEME_MAP, id) ? THEME_MAP[id] : THEME_MAP.light;
+    rememberVariant(id);
+    const eff = meta.category === 'dark' ? 'dark' : 'light';
+    root.setAttribute('data-theme', eff);
+    root.setAttribute('data-theme-variant', id);
+    root.style.colorScheme = eff;
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    if (themeColor) themeColor.setAttribute('content', meta.color || '#ece8dd');
     if (XM.onThemeChanged) {
-      try { XM.onThemeChanged(eff); } catch (e) { /* ignore */ }
+      try { XM.onThemeChanged(eff, id, prevEff); } catch (e) { /* ignore */ }
     }
     return eff;
   }
   XM.getThemePref = themePref;
+  XM.getActiveTheme = activeTheme;
+  XM.getThemeList = () => THEME_LIST.map((t) => Object.assign({}, t));
   XM.effectiveTheme = effectiveTheme;
   XM.applyTheme = applyTheme;
+  XM.toggleTheme = toggleTheme;
   if (window.matchMedia) {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onMq = () => { if (themePref() === 'auto') applyTheme(); };

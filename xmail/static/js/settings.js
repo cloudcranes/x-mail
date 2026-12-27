@@ -1714,11 +1714,26 @@
 
   function renderAppearancePane() {
     const pref = XM.getThemePref();
-    const segs = [['auto', '跟随系统', 'monitor'], ['light', '浅色', 'sun'], ['dark', '深色', 'moon']];
-    let segHtml = '';
-    segs.forEach((item) => {
-      const on = pref === item[0];
-      segHtml += '<button type="button" class="seg-btn' + (on ? ' active' : '') + '" data-settings-action="theme" data-pref="' + item[0] + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + I(item[2], 'ic-sm') + '<span>' + item[1] + '</span></button>';
+    const themes = (XM.getThemeList && XM.getThemeList()) || [
+      { id: 'auto', label: '跟随系统', desc: '随操作系统自动切换', swatch: ['#ece8dd', '#0c1210'], accent: '#1f5d4d' },
+      { id: 'light', label: '米白', desc: '暖纸底色与森林绿', swatch: ['#ece8dd', '#fffdf8'], accent: '#1f5d4d' },
+      { id: 'dark', label: '深林', desc: '深绿暗色', swatch: ['#0c1210', '#141c18'], accent: '#5cb598' },
+    ];
+    let themeHtml = '';
+    themes.forEach((t) => {
+      const sw = t.swatch || ['#ece8dd', '#fffdf8'];
+      const on = pref === t.id;
+      let preview;
+      if (t.id === 'auto') {
+        preview = '<span class="theme-preview" style="background:linear-gradient(135deg,' + sw[0] + ' 0 50%,' + sw[1] + ' 50% 100%)">' +
+          '<span class="tp-card" style="background:#fffdf8"></span><span class="tp-accent" style="background:' + (t.accent || '#1f5d4d') + '"></span></span>';
+      } else {
+        preview = '<span class="theme-preview" style="background:' + sw[0] + '">' +
+          '<span class="tp-card" style="background:' + sw[1] + '"></span><span class="tp-accent" style="background:' + (t.accent || '#1f5d4d') + '"></span></span>';
+      }
+      themeHtml += '<button type="button" class="theme-option' + (on ? ' active' : '') + '" data-settings-action="theme" data-pref="' + esc(t.id) + '" aria-pressed="' + (on ? 'true' : 'false') + '" aria-label="' + esc(t.label + (t.desc ? '：' + t.desc : '')) + '" title="' + esc(t.desc || t.label) + '">' +
+        preview + '<span class="theme-option-name">' + esc(t.label) + '</span>' +
+        '<span class="theme-option-check" aria-hidden="true">' + I('check', 'ic-sm') + '</span></button>';
     });
     const sig = XM.getSignature ? XM.getSignature() : '';
     const supported = typeof Notification !== 'undefined';
@@ -1740,8 +1755,8 @@
     return '<div class="settings-pane">' +
       '<h4>外观与偏好</h4>' +
       '<p class="lead">主题、签名、通知与会话聚合保存在当前浏览器；远程图片隐私、全文搜索索引与翻译设置保存在服务器，所有设备共享。</p>' +
-      '<section class="pref-card"><div class="pref-row"><div><div class="pref-title">主题</div><div class="pref-desc">跟随系统会自动匹配操作系统的深浅色设置。</div></div>' +
-      '<div class="seg" role="group" aria-label="主题">' + segHtml + '</div></div></section>' +
+      '<section class="pref-card"><div class="pref-row"><div><div class="pref-title">主题</div><div class="pref-desc">选择界面配色；跟随系统会按操作系统的深浅色自动切换。主题保存在当前浏览器。</div></div></div>' +
+      '<div class="theme-grid" role="group" aria-label="主题">' + themeHtml + '</div></section>' +
       '<section class="pref-card"><div class="pref-row"><div><div class="pref-title">邮件签名</div><div class="pref-desc">纯文本，最多 2000 字。写新邮件、回复或转发时自动插入到引用上方。</div></div></div>' +
       '<textarea class="input pref-textarea" id="pref-signature" rows="4" maxlength="2000" placeholder="例如：林见 · 产品设计&#10;studio-north.com" aria-label="邮件签名">' + esc(sig) + '</textarea>' +
       '<div class="pref-actions"><span class="field-hint" id="pref-sig-hint">' + sig.length + ' / 2000 · 输入后自动保存</span><button type="button" class="btn btn-primary btn-sm" data-settings-action="save-signature">保存签名</button></div></section>' +
@@ -1768,7 +1783,7 @@
   function updateThemeSeg() {
     if (!S.settingsOpen) return;
     const pref = XM.getThemePref();
-    document.querySelectorAll('#modal-root .seg-btn').forEach((b) => {
+    document.querySelectorAll('#modal-root [data-settings-action="theme"]').forEach((b) => {
       const on = b.dataset.pref === pref;
       b.classList.toggle('active', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');

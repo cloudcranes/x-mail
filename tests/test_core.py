@@ -5,6 +5,8 @@ import base64
 import imaplib
 import json
 import os
+import pathlib
+import re
 import stat
 import time
 
@@ -282,8 +284,38 @@ def test_dark_email_document_only_for_unstyled_bodies():
     for frag in styled:
         doc = parser.render_email_document(frag, theme="dark")
         assert "data-xmail-theme" not in doc and "color-scheme:dark" not in doc
+        assert 'data-xmail-colored="1"' in doc
         assert "background:#ffffff" in doc
     assert "data-xmail-theme" not in parser.render_email_document("<p>hi</p>", theme="light")
+    assert "data-xmail-colored" not in parser.render_email_document("<p>hi</p>", theme="light")
+    assert 'data-xmail-colored="1"' in parser.render_email_document(
+        '<p style="color:#333">hi</p>', theme="light")
+    assert 'data-xmail-colored="1"' in parser.render_email_document(
+        '<p style="color:#333">hi</p>', theme="dark")
+
+
+def test_theme_ids_align_across_theme_init_core_and_css():
+    """首屏 theme-init、主题注册表与 CSS 变体块必须维护同一份主题列表。"""
+    static = pathlib.Path(__file__).resolve().parents[1] / "xmail" / "static"
+    boot = (static / "theme-init.js").read_text(encoding="utf-8")
+    core = (static / "js" / "core.js").read_text(encoding="utf-8")
+    css = (static / "styles.css").read_text(encoding="utf-8")
+    cat_part = boot.split("var categories =", 1)[1].split(";", 1)[0]
+    color_part = boot.split("var colors =", 1)[1].split(";", 1)[0]
+    boot_cats = dict(re.findall(r"(\w+): '(light|dark)'", cat_part))
+    boot_colors = dict(re.findall(r"(\w+): '(#[0-9a-fA-F]{6})'", color_part))
+    list_part = core.split("const THEME_LIST = [", 1)[1].split("];", 1)[0]
+    core_ids = re.findall(r"id: '([a-z]+)'", list_part)
+    assert core_ids and len(set(core_ids)) == len(core_ids)
+    assert set(boot_cats) == set(core_ids) - {"auto"}
+    assert set(boot_colors) == set(core_ids) - {"auto"}
+    for vid in core_ids:
+        if vid in ("auto", "light"):  # light 继承 :root，不单独建变体块
+            continue
+        if vid == "dark":
+            assert 'html[data-theme="dark"]' in css
+            continue
+        assert f'html[data-theme-variant="{vid}"]' in css
 
 
 def test_strip_html_and_text_to_html():
