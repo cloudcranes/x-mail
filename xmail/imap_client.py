@@ -73,6 +73,9 @@ def describe_error(exc: BaseException, stage: str = "") -> str:
 
 def _ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
+    # 139 邮箱 IMAP 依赖 TLS 1.2 静态 RSA 套件（如 AES256-GCM-SHA384）；
+    # Python 3.12 默认上下文未包含该套件，改用 OpenSSL 默认列表（安全级别仍为 2）。
+    ctx.set_ciphers("DEFAULT")
     return ctx
 
 

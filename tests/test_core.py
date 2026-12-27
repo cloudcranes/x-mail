@@ -905,3 +905,10 @@ def test_provider_presets_include_139_mail():
     assert p["smtp_host"] == "smtp.139.com"
     assert p["smtp_port"] == 465 and p["smtp_security"] == "ssl"
     assert "password" in p["auth_modes"]
+
+
+def test_imap_ssl_context_supports_139_static_rsa_cipher():
+    from xmail.imap_client import _ssl_context
+
+    names = {c["name"] for c in _ssl_context().get_ciphers()}
+    assert "AES256-GCM-SHA384" in names
