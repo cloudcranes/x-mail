@@ -1,6 +1,7 @@
 """SQLite 数据层。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 # 当前程序能理解的最高结构版本。旧版本的 user_version 仅作提示，升级判断以 schema_migrations 为准。
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 SNAPSHOT_KEEP = 3
 
 SCHEMA = """
@@ -380,6 +381,56 @@ def _migration_v12(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE translation_usage_v11")
 
 
+def _migration_v13(conn: sqlite3.Connection) -> None:
+    """跨邮件附件索引：从 messages.attachments_json 回填，后续由入库同步。"""
+    from .parser import attachment_kind
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_attachments ("
+        "message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, "
+        "idx INTEGER NOT NULL, filename TEXT NOT NULL DEFAULT '', "
+        "content_type TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, "
+        "inline INTEGER NOT NULL DEFAULT 0, content_id TEXT NOT NULL DEFAULT '', "
+        "kind TEXT NOT NULL DEFAULT 'other', PRIMARY KEY(message_id, idx))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_attachments_kind "
+        "ON message_attachments(inline, kind)"
+    )
+    rows = conn.execute(
+        "SELECT id, attachments_json FROM messages "
+        "WHERE attachments_json IS NOT NULL AND attachments_json NOT IN ('', '[]')"
+    ).fetchall()
+    for row in rows:
+        try:
+            atts = json.loads(row[1])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(atts, list):
+            continue
+        message_id = int(row[0])
+        for pos, att in enumerate(atts):
+            if not isinstance(att, dict):
+                continue
+            try:
+                idx = int(att.get("idx", pos))
+                size = int(att.get("size") or 0)
+            except (TypeError, ValueError):
+                continue
+            filename = str(att.get("filename") or "")
+            content_type = str(att.get("content_type") or "")
+            conn.execute(
+                "INSERT OR IGNORE INTO message_attachments("
+                "message_id, idx, filename, content_type, size, inline, content_id, kind"
+                ") VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    message_id, idx, filename[:255], content_type[:200], max(0, size),
+                    1 if att.get("inline") else 0, str(att.get("content_id") or "")[:255],
+                    attachment_kind(filename, content_type),
+                ),
+            )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (4, "foundation_settings_meta", _migration_v4),
     (5, "governance_labels_rules", _migration_v5),
@@ -390,6 +441,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (10, "translation_html", _migration_v10),
     (11, "translation_usage", _migration_v11),
     (12, "translation_usage_provider", _migration_v12),
+    (13, "attachment_index", _migration_v13),
 ]
 
 

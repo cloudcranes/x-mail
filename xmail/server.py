@@ -204,10 +204,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     @staticmethod
-    def _content_disposition(filename: str, fallback: str = "download") -> str:
+    def _content_disposition(filename: str, fallback: str = "download", disposition: str = "attachment") -> str:
         safe = filename.replace("\r", "").replace("\n", "").replace('"', "").replace("\\", "")
         ascii_name = safe.encode("ascii", "ignore").decode("ascii").strip() or fallback
-        return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(safe, safe='')}"
+        return f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(safe, safe='')}"
 
     def _sse(self) -> None:
         events = self.app.service.events
@@ -653,6 +653,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # ---- 邮件 ----
+        if method == "GET" and path == "/api/attachments":
+            params = {k: v[0] for k, v in qs.items() if v}
+            self._send_json(200, svc.list_attachments(params))
+            return
+        if method == "POST" and path == "/api/attachments/zip":
+            body = self._read_json()
+            name, data = svc.get_attachments_zip_many(body.get("items"))
+            self._send_bytes(200, data, "application/zip", {
+                "Content-Disposition": self._content_disposition(name, "attachments.zip"),
+                "Cache-Control": "private, no-store",
+            })
+            return
         if method == "GET" and path == "/api/messages":
             params = {k: v[0] for k, v in qs.items() if v}
             self._send_json(200, svc.list_messages(params))
@@ -695,12 +707,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(r"/api/messages/(\d+)/attachments/(\d+)", path)
         if m and method == "GET":
-            filename, ctype, data = svc.get_attachment(int(m.group(1)), int(m.group(2)))
-            safe = filename.replace("\r", "").replace("\n", "").replace('"', "").replace("\\", "")
-            ascii_name = safe.encode("ascii", "ignore").decode("ascii").strip() or "attachment"
-            disp = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(safe, safe='')}"
+            message_id, idx = int(m.group(1)), int(m.group(2))
+            inline = (qs.get("inline") or [""])[0].lower() in ("1", "true", "yes")
+            if inline:
+                filename, ctype, data = svc.get_attachment_inline(message_id, idx)
+                self._send_bytes(200, data, ctype, {
+                    "Content-Disposition": self._content_disposition(filename, "attachment", disposition="inline"),
+                    "Cache-Control": "private, max-age=600",
+                    "Vary": "Cookie",
+                    "Cross-Origin-Resource-Policy": "same-origin",
+                }, csp="default-src 'none'; sandbox")
+                return
+            filename, ctype, data = svc.get_attachment(message_id, idx)
             self._send_bytes(200, data, ctype, {
-                "Content-Disposition": disp,
+                "Content-Disposition": self._content_disposition(filename, "attachment"),
                 "Cache-Control": "private, no-store",
             })
             return

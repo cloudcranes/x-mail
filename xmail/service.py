@@ -35,8 +35,9 @@ from .imap_client import MailError, describe_error
 from .meta import message_meta
 from .oauth import PROVIDERS as OAUTH_PROVIDERS, GraphError, OAuthError, OAuthManager, graph_send_mail
 from .parser import (
-    extract_attachment, extract_attachments, force_img_no_referrer, harden_blocked_fragment,
-    remote_resource_count, render_email_document, sanitize_email_html, strip_html, text_to_html,
+    ATTACHMENT_KINDS, THUMBNAIL_MAX_BYTES, can_thumbnail, extract_attachment,
+    extract_attachments, force_img_no_referrer, harden_blocked_fragment, remote_resource_count,
+    render_email_document, sanitize_email_html, sniff_inline_image, strip_html, text_to_html,
 )
 from .providers import ACCOUNT_COLORS, PROVIDERS, detect_provider, provider_public
 from .rules import RuleEngine, RuleNotFound
@@ -210,6 +211,11 @@ class MailService:
             "seen": bool(latest["seen"]),
             "notify_suppressed": bool(latest["notify_suppressed"]),
         }
+        attachment_total = int(self.db.scalar(
+            "SELECT COUNT(*) FROM message_attachments ma JOIN messages m ON m.id=ma.message_id "
+            "WHERE ma.inline=0 AND m.folder_role NOT IN ('junk','trash')",
+            default=0,
+        ))
         return {
             "accounts": accounts,
             "counts": {
@@ -222,6 +228,7 @@ class MailService:
                 "junk": role_totals.get("junk", 0),
                 "trash": role_totals.get("trash", 0),
             },
+            "attachment_total": attachment_total,
             "folders": [
                 {
                     "account_id": int(r["account_id"]),
@@ -2545,6 +2552,139 @@ class MailService:
             self.events.publish("notify", {"scope": "snooze", "message_id": mid, "ids": [mid]})
         return {"ok": True}
 
+    def list_attachments(self, params: dict[str, Any]) -> dict[str, Any]:
+        q = str(params.get("q") or "").strip().replace("\x00", "")[:200]
+        kind = str(params.get("kind") or "").strip().lower()
+        if kind and kind not in ATTACHMENT_KINDS:
+            raise ApiError("无效的附件类型", 400)
+        account_id: int | None = None
+        raw_account = params.get("account_id")
+        if raw_account not in (None, "", "all", 0, "0"):
+            try:
+                account_id = int(raw_account)
+            except (TypeError, ValueError):
+                raise ApiError("账户参数无效", 400) from None
+
+        def _ts_param(name: str) -> int | None:
+            raw = params.get(name)
+            if raw in (None, ""):
+                return None
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                raise ApiError("日期参数无效", 400) from None
+            if value < 0:
+                raise ApiError("日期参数无效", 400)
+            return value
+
+        date_from = _ts_param("date_from")
+        date_to = _ts_param("date_to")
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise ApiError("日期范围无效", 400)
+        try:
+            limit = max(1, min(100, int(params.get("limit") or 40)))
+        except (TypeError, ValueError):
+            limit = 40
+        try:
+            requested_snapshot = int(params.get("as_of_id") or 0)
+        except (TypeError, ValueError):
+            raise ApiError("无效的快照标识", 400) from None
+        if requested_snapshot < 0:
+            raise ApiError("无效的快照标识", 400)
+        as_of_id = requested_snapshot or int(
+            self.db.scalar("SELECT COALESCE(MAX(id),0) FROM messages", default=0)
+        )
+        cursor_parts: tuple[int, int, int] | None = None
+        cursor = str(params.get("cursor") or "").strip()
+        if cursor:
+            bits = cursor.split(":")
+            if len(bits) != 3:
+                raise ApiError("无效的分页游标", 400)
+            try:
+                cursor_parts = (int(bits[0]), int(bits[1]), int(bits[2]))
+            except (TypeError, ValueError):
+                raise ApiError("无效的分页游标", 400) from None
+            if min(cursor_parts) < 0:
+                raise ApiError("无效的分页游标", 400)
+
+        where = ["ma.inline=0", "m.folder_role NOT IN ('junk','trash')", "m.id<=?"]
+        args: list[Any] = [as_of_id]
+        if account_id is not None:
+            where.append("m.account_id=?")
+            args.append(account_id)
+        if kind:
+            where.append("ma.kind=?")
+            args.append(kind)
+        if date_from is not None:
+            where.append("m.date_ts>=?")
+            args.append(date_from)
+        if date_to is not None:
+            where.append("m.date_ts<=?")
+            args.append(date_to)
+        if q:
+            escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where.append("ma.filename LIKE ? ESCAPE '\\'")
+            args.append(f"%{escaped}%")
+
+        base_sql = (
+            "FROM message_attachments ma JOIN messages m ON m.id=ma.message_id WHERE "
+            + " AND ".join(where)
+        )
+        total_row = self.db.query_one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(ma.size),0) AS s " + base_sql, args
+        )
+        total = int(total_row["n"] or 0) if total_row is not None else 0
+        total_size = int(total_row["s"] or 0) if total_row is not None else 0
+
+        page_where = list(where)
+        page_args = list(args)
+        if cursor_parts is not None:
+            c_date, c_mid, c_idx = cursor_parts
+            page_where.append(
+                "(m.date_ts<? OR (m.date_ts=? AND (m.id<? OR (m.id=? AND ma.idx>?))))"
+            )
+            page_args.extend([c_date, c_date, c_mid, c_mid, c_idx])
+        page_sql = (
+            "SELECT ma.message_id, ma.idx, ma.filename, ma.content_type, ma.size, ma.kind, "
+            "m.subject, m.sender_name, m.sender_email, m.date_ts, m.account_id "
+            "FROM message_attachments ma JOIN messages m ON m.id=ma.message_id WHERE "
+            + " AND ".join(page_where)
+            + " ORDER BY m.date_ts DESC, m.id DESC, ma.idx ASC LIMIT ?"
+        )
+        rows = self.db.query(page_sql, [*page_args, limit + 1])
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        items = [
+            {
+                "message_id": int(r["message_id"]),
+                "idx": int(r["idx"]),
+                "filename": str(r["filename"] or ""),
+                "content_type": str(r["content_type"] or ""),
+                "size": int(r["size"] or 0),
+                "kind": str(r["kind"] or "other"),
+                "thumbnail": can_thumbnail(
+                    r["filename"] or "", r["content_type"] or "", int(r["size"] or 0)
+                ),
+                "subject": str(r["subject"] or ""),
+                "sender_name": str(r["sender_name"] or ""),
+                "sender_email": str(r["sender_email"] or ""),
+                "date_ts": int(r["date_ts"] or 0),
+                "account_id": int(r["account_id"]),
+            }
+            for r in rows
+        ]
+        next_cursor = ""
+        if has_more and items:
+            last = items[-1]
+            next_cursor = f"{last['date_ts']}:{last['message_id']}:{last['idx']}"
+        return {
+            "items": items,
+            "total": total,
+            "total_size": total_size,
+            "as_of_id": as_of_id,
+            "next_cursor": next_cursor,
+        }
+
     def get_attachment(self, message_id: int, idx: int) -> tuple[str, str, bytes]:
         row = self.db.query_one("SELECT raw_path FROM messages WHERE id=?", (int(message_id),))
         if row is None:
@@ -2575,14 +2715,8 @@ class MailService:
         clean = re.sub(r"\s+", " ", clean).strip(" .")[:limit].strip()
         return clean or fallback
 
-    def get_attachments_zip(self, message_id: int) -> tuple[str, bytes]:
-        row = self._message_row(message_id)
-        raw = self._raw_bytes(row)
-        files = [(a["filename"], a["data"]) for a in extract_attachments(raw) if not a["inline"]]
-        if not files:
-            raise ApiError("该邮件没有可下载的附件", 404)
-        if sum(len(d) for _, d in files) > 100 * 1024 * 1024:
-            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
+    @staticmethod
+    def _build_attachment_zip(files: list[tuple[str, bytes]]) -> bytes:
         buf = io.BytesIO()
         used: dict[str, int] = {}
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -2593,8 +2727,69 @@ class MailService:
                 count = used.get(base.lower(), 0)
                 used[base.lower()] = count + 1
                 zf.writestr(base if count == 0 else f"{stem} ({count + 1}){ext}", data)
+        return buf.getvalue()
+
+    def get_attachments_zip(self, message_id: int) -> tuple[str, bytes]:
+        row = self._message_row(message_id)
+        raw = self._raw_bytes(row)
+        files = [(a["filename"], a["data"]) for a in extract_attachments(raw) if not a["inline"]]
+        if not files:
+            raise ApiError("该邮件没有可下载的附件", 404)
+        if sum(len(d) for _, d in files) > 100 * 1024 * 1024:
+            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
         stem = self._safe_download_stem(row["subject"] or "", "附件", 60)
-        return f"{stem}.zip", buf.getvalue()
+        return f"{stem}.zip", self._build_attachment_zip(files)
+
+    def get_attachments_zip_many(self, items: Any) -> tuple[str, bytes]:
+        if not isinstance(items, list) or not items:
+            raise ApiError("请选择要下载的附件", 400)
+        if len(items) > 200:
+            raise ApiError("一次最多下载 200 个附件", 400)
+        grouped: dict[int, list[int]] = {}
+        seen: set[tuple[int, int]] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise ApiError("附件参数无效", 400)
+            try:
+                message_id = int(item.get("message_id"))
+                idx = int(item.get("idx"))
+            except (TypeError, ValueError):
+                raise ApiError("附件参数无效", 400) from None
+            if message_id <= 0 or idx < 0:
+                raise ApiError("附件参数无效", 400)
+            key = (message_id, idx)
+            if key in seen:
+                continue
+            seen.add(key)
+            grouped.setdefault(message_id, []).append(idx)
+        files: list[tuple[str, bytes]] = []
+        for message_id, indexes in grouped.items():
+            try:
+                row = self._message_row(message_id)
+                raw = self._raw_bytes(row)
+            except ApiError:
+                continue
+            atts = extract_attachments(raw)
+            by_idx = {pos: att for pos, att in enumerate(atts) if not att.get("inline")}
+            for idx in indexes:
+                att = by_idx.get(idx)
+                if att is not None:
+                    files.append((att["filename"], att["data"]))
+        if not files:
+            raise ApiError("所选附件不存在", 404)
+        if sum(len(d) for _, d in files) > 100 * 1024 * 1024:
+            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
+        name = f"附件-{time.strftime('%Y%m%d-%H%M')}.zip"
+        return name, self._build_attachment_zip(files)
+
+    def get_attachment_inline(self, message_id: int, idx: int) -> tuple[str, str, bytes]:
+        filename, _ctype, data = self.get_attachment(message_id, idx)
+        if len(data) > THUMBNAIL_MAX_BYTES:
+            raise ApiError("图片过大，无法内联预览", 413)
+        sniffed = sniff_inline_image(data)
+        if not sniffed:
+            raise ApiError("该附件不支持内联预览", 415)
+        return filename, sniffed, data
 
     def get_raw_message(self, message_id: int) -> tuple[str, bytes]:
         row = self._message_row(message_id)

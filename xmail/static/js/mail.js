@@ -160,6 +160,7 @@
   let ptrUiState = 'idle';
 
   function canCollapseListHeader() {
+    if (S.view === 'files') return false;
     if (window.innerWidth > 760) return false;
     if (document.body.classList.contains('reading')) return false;
     if (S.sidebarOpen) return false;
@@ -202,6 +203,7 @@
     const btn = $id('scroll-top-btn');
     const listEl = $id('message-list');
     if (!btn || !listEl) return;
+    if (S.view === 'files') { btn.hidden = true; return; }
     const show = window.innerWidth <= 760 && listEl.scrollTop > 620 && !document.body.classList.contains('reading');
     if (btn.hidden === !show) return;
     btn.hidden = !show;
@@ -346,7 +348,7 @@
   }
 
   function triggerPullRefresh() {
-    if (ptrBusy) return false;
+    if (S.view === 'files' || ptrBusy) return false;
     void doPullRefresh();
     return true;
   }
@@ -355,7 +357,7 @@
     const ov = S.overview || {};
     return JSON.stringify([
       (ov.accounts || []).map((a) => [a.id, a.display_name, a.email, a.color, a.unread, a.syncing, a.last_error, a.last_sync_at, a.enabled]),
-      ov.counts || {}, (ov.sync && ov.sync.syncing) || [], (ov.sync && ov.sync.pending) || [],
+      ov.counts || {}, ov.attachment_total || 0, (ov.sync && ov.sync.syncing) || [], (ov.sync && ov.sync.pending) || [],
       ov.folders || [],
       ov.snoozed || null,
       (S.labels || []).map((l) => [l.id, l.name, l.color, l.count, l.unread]),
@@ -402,9 +404,11 @@
     html += '<button type="button" class="compose-btn" data-side-action="compose">' + I('compose') + '<span>写邮件</span></button>';
 
     html += '<nav class="side-nav" aria-label="邮件视图">';
-    ['inbox', 'unread', 'starred', 'attachments', 'snoozed'].forEach((key) => {
+    ['inbox', 'unread', 'starred', 'attachments', 'files', 'snoozed'].forEach((key) => {
       const v = VIEWS[key];
-      const n = key === 'snoozed' ? Number((ov.snoozed && ov.snoozed.count) || 0) : (counts[key] || 0);
+      const n = key === 'snoozed'
+        ? Number((ov.snoozed && ov.snoozed.count) || 0)
+        : (key === 'files' ? Number(ov.attachment_total || 0) : (counts[key] || 0));
       const active = S.view === key && !S.viewId;
       const snoozeTitle = key === 'snoozed' && ov.snoozed && ov.snoozed.unread ? ' title="' + esc(ov.snoozed.unread + ' 封未读') + '"' : '';
       html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + snoozeTitle + '>' +
@@ -957,8 +961,26 @@
     }
   }
 
+  function applyListPaneMode() {
+    const files = S.view === 'files';
+    const pane = document.querySelector('.list-pane');
+    if (pane) {
+      pane.classList.toggle('files-mode', files);
+      pane.setAttribute('aria-label', files ? '附件中心' : '邮件列表');
+    }
+    const center = $id('attachment-center');
+    if (center) center.hidden = !files;
+  }
+  XM.applyListPaneMode = applyListPaneMode;
+
   function renderListHeader() {
     if (!$id('list-title')) return;
+    applyListPaneMode();
+    if (S.view === 'files') {
+      if (XM.renderAttachmentCenterHeader) XM.renderAttachmentCenterHeader();
+      updateSyncBtn();
+      return;
+    }
     renderListMeta();
     renderCategoryTabs();
     renderActiveFilters();
@@ -1057,6 +1079,7 @@
   }
 
   function renderListSkeleton() {
+    if (S.view === 'files') return;
     const listEl = $id('message-list');
     if (!listEl) return;
     listEl.removeAttribute('role');
@@ -1130,6 +1153,13 @@
   async function loadMessages(opts) {
     opts = opts || {};
     renderSidebar();
+    if (S.view === 'files') {
+      applyListPaneMode();
+      if (S.detail) closeReader({ skipHistory: true });
+      if (XM.loadAttachmentCenter) return XM.loadAttachmentCenter(opts);
+      return false;
+    }
+    applyListPaneMode();
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
       S.items = [];
@@ -1277,6 +1307,7 @@
   XM.loadMessages = loadMessages;
 
   async function loadMore() {
+    if (S.view === 'files') return;
     if (S.appending || S.listLoading || S.items.length >= S.total) return;
     await loadMessages({ append: true });
   }
@@ -1288,6 +1319,7 @@
   XM.refreshLoaded = refreshLoaded;
 
   function renderListError(msg) {
+    if (S.view === 'files') return;
     const listEl = $id('message-list');
     if (!listEl) return;
     listEl.removeAttribute('role');
@@ -1543,6 +1575,7 @@
   }
 
   function renderList() {
+    if (S.view === 'files') return;
     const listEl = $id('message-list');
     if (!listEl) return;
     const accounts = S.overview.accounts || [];
@@ -1863,6 +1896,23 @@
     scrollRowIntoView(id);
   }
   XM.openMessageById = openMessageById;
+
+  async function openMessageFromAttachment(messageId, accountId) {
+    const id = Number(messageId);
+    if (!id) return;
+    if (XM.resetFilterState) XM.resetFilterState();
+    resetSelection();
+    clearSearchSilent();
+    S.view = 'all';
+    S.folder = '';
+    S.category = '';
+    S.labelId = null;
+    S.viewId = null;
+    S.accountId = accountId == null || !Number.isFinite(Number(accountId)) ? null : Number(accountId);
+    await loadMessages();
+    await openMessageById(id);
+  }
+  XM.openMessageFromAttachment = openMessageFromAttachment;
 
   function applyThreadsPref(on) {
     setThreadsEnabled(!!on);
@@ -2200,6 +2250,8 @@
     if (ct.startsWith('text/') || /\.(txt|md|csv|log|json)$/.test(fn)) return 'text';
     return '';
   }
+  XM.attIcon = attIcon;
+  XM.attPreviewKind = attPreviewKind;
 
   function readerMoveTargets(d) {
     const names = [];
@@ -3051,13 +3103,10 @@
   }
   XM.closeAttachmentPreview = closeAttachmentPreview;
 
-  async function openAttachmentPreview(id, idx) {
-    const d = S.detail;
-    if (!d || Number(d.id) !== Number(id)) return;
-    const att = (d.attachments || []).find((a) => Number(a.idx) === Number(idx));
+  async function openAttachmentPreviewFor(messageId, att) {
     if (!att) return;
     const kind = attPreviewKind(att) || 'file';
-    const href = '/api/messages/' + d.id + '/attachments/' + att.idx;
+    const href = '/api/messages/' + messageId + '/attachments/' + att.idx;
     const html = '<div class="modal-backdrop" data-preview-backdrop>' +
       '<div class="modal preview-modal" role="dialog" aria-modal="true" aria-label="附件预览">' +
       '<div class="modal-head"><div class="preview-head-text"><h3 class="preview-title">' + esc(att.filename || '附件') + '</h3>' +
@@ -3117,6 +3166,16 @@
       if (body) body.innerHTML = '<div class="preview-loading"><span>' + esc(e.message || '预览失败') + '</span></div>';
     }
   }
+  XM.openAttachmentPreviewFor = openAttachmentPreviewFor;
+
+  async function openAttachmentPreview(id, idx) {
+    const d = S.detail;
+    if (!d || Number(d.id) !== Number(id)) return;
+    const att = (d.attachments || []).find((a) => Number(a.idx) === Number(idx));
+    if (!att) return;
+    return openAttachmentPreviewFor(d.id, att);
+  }
+  XM.openAttachmentPreview = openAttachmentPreview;
 
   function closeReaderMenu() {
     const pane = $id('reader-pane');
@@ -3715,6 +3774,7 @@
       });
       let scrollLoadTimer = 0;
       listEl.addEventListener('scroll', () => {
+        if (S.view === 'files') return;
         if (scrollLoadTimer) clearTimeout(scrollLoadTimer);
         scrollLoadTimer = 0;
         if (S.listLoading || S.appending || S.items.length >= S.total) return;
@@ -3732,6 +3792,7 @@
       resetListScrollTracking(listEl);
       const updateListScrollChrome = () => {
         headerScrollRaf = 0;
+        if (S.view === 'files') return;
         const top = listEl.scrollTop;
         const delta = top - lastListScrollTop;
         if (top <= 28) {
@@ -3960,6 +4021,7 @@
         if (!e.target.closest || (!e.target.closest('.tb-more-wrap') && !e.target.closest('.reader-menu'))) closeReaderMenu();
       });
     }
+    if (XM.bindAttachmentCenter) XM.bindAttachmentCenter();
   }
   XM.bindApp = bindApp;
 
@@ -4028,10 +4090,23 @@
       S.category = '';
     }
     const q = p.get('q');
-    if (q) {
+    if (q && S.view !== 'files') {
       S.q = q.slice(0, 200);
       const inp = $id('search-input');
       if (inp) inp.value = S.q;
+    }
+    if (S.view === 'files') {
+      S.q = '';
+      const inp = $id('search-input');
+      if (inp) inp.value = '';
+      const ac = S.attachCenter;
+      ac.q = (p.get('aq') || '').slice(0, 200);
+      const ak = (p.get('akind') || '').toLowerCase();
+      ac.kind = (XM.ATTACHMENT_KIND_KEYS && XM.ATTACHMENT_KIND_KEYS.has(ak)) ? ak : '';
+      const afrom = p.get('afrom') || '';
+      const ato = p.get('ato') || '';
+      ac.dateFrom = /^\d{4}-\d{2}-\d{2}$/.test(afrom) ? afrom : '';
+      ac.dateTo = /^\d{4}-\d{2}-\d{2}$/.test(ato) ? ato : '';
     }
     const labelParam = p.get('label');
     if (labelParam && /^\d+$/.test(labelParam)) {
@@ -4063,7 +4138,15 @@
       if (S.accountId != null) p.set('account', String(S.accountId));
       if (S.view === 'folder' && S.folder) p.set('folder', S.folder);
       if (S.category) p.set('category', S.category);
-      if (S.q) p.set('q', S.q);
+      if (S.view === 'files') {
+        const ac = S.attachCenter || {};
+        if (ac.q) p.set('aq', ac.q);
+        if (ac.kind) p.set('akind', ac.kind);
+        if (ac.dateFrom) p.set('afrom', ac.dateFrom);
+        if (ac.dateTo) p.set('ato', ac.dateTo);
+      } else if (S.q) {
+        p.set('q', S.q);
+      }
       if (S.viewId) p.set('vid', String(S.viewId));
       else if (S.labelId) p.set('label', String(S.labelId));
       if (S.selectedId != null && !mobileReading()) p.set('m', String(S.selectedId));

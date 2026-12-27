@@ -19,6 +19,35 @@ from .classifier import classify
 
 TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
+ATTACHMENT_KINDS = ("image", "document", "archive", "media", "other")
+THUMBNAIL_MAX_BYTES = 10 * 1024 * 1024
+_IMAGE_EXTS = {
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "ico", "tif", "tiff",
+    "heic", "heif", "avif",
+}
+_DOCUMENT_EXTS = {
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "tsv",
+    "md", "markdown", "rtf", "odt", "ods", "odp", "json", "xml", "log",
+}
+_ARCHIVE_EXTS = {"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst"}
+_MEDIA_EXTS = {
+    "mp3", "wav", "flac", "aac", "ogg", "m4a", "opus", "wma",
+    "mp4", "mov", "avi", "mkv", "webm", "m4v", "3gp",
+}
+_DOCUMENT_MIMES = {
+    "application/pdf", "application/msword", "application/rtf",
+    "application/json", "application/xml", "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet", "application/vnd.oasis.opendocument.presentation",
+}
+_ARCHIVE_MIMES = {
+    "application/zip", "application/x-zip-compressed", "application/x-rar-compressed",
+    "application/vnd.rar", "application/x-7z-compressed", "application/x-tar",
+    "application/gzip", "application/x-gzip", "application/x-bzip2", "application/x-xz",
+    "application/x-compressed",
+}
+_SAFE_THUMB_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_SAFE_THUMB_EXTS = {"png", "jpg", "jpeg", "gif", "webp"}
+
 ALLOWED_TAGS = {
     "a", "abbr", "address", "article", "aside", "b", "bdi", "bdo", "big", "blockquote", "br",
     "caption", "center", "cite", "code", "col", "colgroup", "dd", "del", "details", "dfn", "div",
@@ -849,6 +878,71 @@ def parse_raw_message(raw: bytes) -> dict[str, Any]:
         "category": category,
         "size": len(raw),
     }
+
+
+def _attachment_ext(filename: str) -> str:
+    name = (filename or "").strip().lower()
+    if "." not in name:
+        return ""
+    return name.rsplit(".", 1)[-1]
+
+
+def attachment_kind(filename: str, content_type: str) -> str:
+    """按 MIME 与扩展名把附件归到附件中心的筛选类型。"""
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    if ctype.startswith("image/"):
+        return "image"
+    if ctype.startswith(("audio/", "video/")) or ctype in ("application/ogg",):
+        return "media"
+    if (
+        ctype in _DOCUMENT_MIMES
+        or ctype.startswith("text/")
+        or ctype.startswith("application/vnd.openxmlformats-officedocument.")
+        or ctype.startswith("application/vnd.ms-")
+    ):
+        return "document"
+    if ctype in _ARCHIVE_MIMES:
+        return "archive"
+    ext = _attachment_ext(filename)
+    if ext in _IMAGE_EXTS:
+        return "image"
+    if ext in _DOCUMENT_EXTS:
+        return "document"
+    if ext in _ARCHIVE_EXTS:
+        return "archive"
+    if ext in _MEDIA_EXTS:
+        return "media"
+    return "other"
+
+
+def sniff_inline_image(data: bytes) -> str:
+    """只按 magic bytes 识别可安全内联的光栅图片格式。"""
+    if not data:
+        return ""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def can_thumbnail(filename: str, content_type: str, size: int) -> bool:
+    """列表阶段判断是否值得尝试内联缩略图（服务端仍会做 magic 校验）。"""
+    try:
+        n = int(size or 0)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0 or n > THUMBNAIL_MAX_BYTES:
+        return False
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    ext = _attachment_ext(filename)
+    if ctype == "image/svg+xml" or ext == "svg":
+        return False
+    return ctype in _SAFE_THUMB_TYPES or ext in _SAFE_THUMB_EXTS
 
 
 def extract_attachments(raw: bytes) -> list[dict[str, Any]]:

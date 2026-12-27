@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import threading
 import time
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -962,3 +964,83 @@ def test_dark_theme_detail_keeps_styled_html(web):
     assert 'data-xmail-theme="dark"' in d2["html"] and "color-scheme:dark" in d2["html"]
     d3 = s.get(web.base + f"/api/messages/{bare}", params={"images": "0", "theme": "light"}).json()
     assert "data-xmail-theme" not in d3["html"]
+
+
+def test_attachment_center_api_filters_zip_and_inline(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc, email="one@example.com", display_name="账户一")
+    acc2 = add_account(svc, email="two@example.com", display_name="账户二")
+    png = b"\x89PNG\r\n\x1a\n" + b"api-png"
+    m1 = ingest_message(
+        svc.db, svc.data_dir, acc["id"], "INBOX",
+        make_raw(
+            "带图邮件", "正文", date_ts=1700000100,
+            html='<p><img src="cid:c1"></p>',
+            inline_images=[("c1", "image/png", png)],
+            attachments=[("图片.png", "image/png", png), ("说明.txt", "text/plain", b"hello")],
+        ),
+        uid=1,
+    )
+    m2 = ingest_message(
+        svc.db, svc.data_dir, acc2["id"], "INBOX",
+        make_raw("第二账户", "正文", date_ts=1700000200, attachments=[("图片.png", "image/png", png)]),
+        uid=1,
+    )
+    ingest_message(
+        svc.db, svc.data_dir, acc["id"], "Junk",
+        make_raw("垃圾邮件", "正文", date_ts=1700000300, attachments=[("垃圾.txt", "text/plain", b"junk")]),
+        uid=2, folder_role="junk",
+    )
+
+    r = s.get(web.base + "/api/attachments")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["total"] == 3 and len(data["items"]) == 3
+    assert [it["message_id"] for it in data["items"][:2]] == [m2, m1]
+    assert all(it["filename"] != "垃圾.txt" for it in data["items"])
+    img = next(it for it in data["items"] if it["filename"] == "图片.png" and it["message_id"] == m1)
+    assert img["kind"] == "image" and img["thumbnail"] is True
+    assert s.get(web.base + "/api/overview").json()["attachment_total"] == 3
+
+    assert s.get(web.base + "/api/attachments", params={"kind": "image"}).json()["total"] == 2
+    assert s.get(web.base + "/api/attachments", params={"q": "说明"}).json()["total"] == 1
+    assert s.get(web.base + "/api/attachments", params={"account_id": acc["id"]}).json()["total"] == 2
+    assert s.get(web.base + "/api/attachments", params={"date_from": 1700000200}).json()["total"] == 1
+    assert s.get(web.base + "/api/attachments", params={"kind": "bogus"}).status_code == 400
+    assert s.get(web.base + "/api/attachments", params={"date_from": "x"}).status_code == 400
+
+    p1 = s.get(web.base + "/api/attachments", params={"limit": 1}).json()
+    assert len(p1["items"]) == 1 and p1["next_cursor"]
+    p2 = s.get(web.base + "/api/attachments", params={"limit": 10, "cursor": p1["next_cursor"], "as_of_id": p1["as_of_id"]}).json()
+    assert len(p1["items"] + p2["items"]) == 3
+
+    r = s.post(web.base + "/api/attachments/zip", json={
+        "items": [{"message_id": it["message_id"], "idx": it["idx"]} for it in data["items"]],
+    })
+    assert r.status_code == 200
+    assert r.headers["Content-Type"].startswith("application/zip")
+    assert "filename*=UTF-8''" in r.headers["Content-Disposition"]
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        names = set(zf.namelist())
+        assert {"图片.png", "图片 (2).png", "说明.txt"} <= names
+    assert s.post(web.base + "/api/attachments/zip", json={"items": []}).status_code == 400
+
+    r = s.get(web.base + f"/api/messages/{m1}/attachments/{img['idx']}", params={"inline": "1"})
+    assert r.status_code == 200 and r.content == png
+    assert r.headers["Content-Type"] == "image/png"
+    assert r.headers["Content-Disposition"].startswith("inline;")
+    assert r.headers["Cache-Control"] == "private, max-age=600"
+    assert r.headers["Vary"] == "Cookie"
+    assert r.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+    assert r.headers["Content-Security-Policy"] == "default-src 'none'; sandbox"
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+
+    txt = next(it for it in data["items"] if it["filename"] == "说明.txt")
+    r = s.get(web.base + f"/api/messages/{m1}/attachments/{txt['idx']}", params={"inline": "1"})
+    assert r.status_code == 415
+    r = s.get(web.base + f"/api/messages/{m1}/attachments/{txt['idx']}")
+    assert r.status_code == 200 and r.content == b"hello"
+    assert r.headers["Content-Disposition"].startswith("attachment;")
+    assert r.headers["Cache-Control"] == "private, no-store"
+    assert "Content-Security-Policy" not in r.headers

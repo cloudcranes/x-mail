@@ -1,7 +1,9 @@
 """演示数据：无需真实邮箱即可体验完整界面。"""
 from __future__ import annotations
 
+import struct
 import time
+import zlib
 from email.message import EmailMessage
 from email.policy import SMTP
 from email.utils import formataddr, formatdate, make_msgid
@@ -61,6 +63,35 @@ def _msg(
         maintype, subtype = ctype.split("/", 1)
         msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
     return msg.as_bytes(policy=SMTP)
+
+
+def _demo_png(width: int = 64, height: int = 64) -> bytes:
+    """生成一张小型合法 PNG，供演示缩略图与图片筛选。"""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = []
+    for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+            if 18 <= x + y <= 50:
+                r, g, b = 31, 93, 77
+            elif (x // 8 + y // 8) % 2 == 0:
+                r, g, b = 247, 243, 234
+            else:
+                r, g, b = 236, 232, 221
+            row += bytes((r, g, b, 255))
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+_PNG_DEMO = _demo_png()
 
 
 def _pdf(lines: list[str]) -> bytes:
@@ -304,6 +335,7 @@ def seed_demo(service: MailService) -> bool:
             ])),
             ("Q4提案_要点.md", "text/markdown",
              "# Q4 品牌视觉提案 · 要点\n\n- 主色与字体方向：客户已认可\n- 补充两套户外场景延展\n- 周五前提交初稿\n".encode("utf-8")),
+            ("Q4_主视觉_草图.png", "image/png", _PNG_DEMO),
         ],
     ), set(), "important")
 

@@ -18,11 +18,21 @@
   const CAT_MAP = {};
   CATS.forEach((c) => { CAT_MAP[c.key] = c; });
 
+  const ATTACHMENT_KINDS = [
+    { key: 'image', label: '图片' },
+    { key: 'document', label: '文档' },
+    { key: 'archive', label: '压缩包' },
+    { key: 'media', label: '音视频' },
+    { key: 'other', label: '其他' },
+  ];
+  const ATTACHMENT_KIND_KEYS = new Set(ATTACHMENT_KINDS.map((k) => k.key));
+
   const VIEWS = {
     inbox: { label: '统一收件箱', icon: 'inbox' },
     unread: { label: '未读', icon: 'mail' },
     starred: { label: '星标', icon: 'star' },
     attachments: { label: '有附件', icon: 'paperclip' },
+    files: { label: '附件中心', icon: 'file' },
     sent: { label: '已发送', icon: 'send' },
     archive: { label: '归档', icon: 'archive' },
     junk: { label: '垃圾邮件', icon: 'alert-triangle' },
@@ -146,6 +156,24 @@
     overviewRefreshInFlight: null,
     initialMessageId: null,
     syncBannerDismissed: '',
+    attachCenter: {
+      q: '',
+      kind: '',
+      dateFrom: '',
+      dateTo: '',
+      items: [],
+      total: 0,
+      totalSize: 0,
+      asOfId: 0,
+      nextCursor: '',
+      loading: false,
+      appending: false,
+      error: '',
+      selected: new Set(),
+      seq: 0,
+      abort: null,
+      zipBusy: false,
+    },
   });
 
   XM.I = I;
@@ -153,6 +181,8 @@
   XM.CATS = CATS;
   XM.CAT_MAP = CAT_MAP;
   XM.VIEWS = VIEWS;
+  XM.ATTACHMENT_KINDS = ATTACHMENT_KINDS;
+  XM.ATTACHMENT_KIND_KEYS = ATTACHMENT_KIND_KEYS;
 
   /* ---------- 小工具 ---------- */
   const $id = (id) => document.getElementById(id);
@@ -266,6 +296,7 @@
     try {
       return JSON.stringify([
         ov.counts, ov.categories,
+        ov.attachment_total || 0,
         (ov.accounts || []).map((a) => [a.id, a.unread, a.total, a.last_sync_at, a.last_error, a.enabled, a.syncing]),
         (ov.sync && ov.sync.syncing) || [],
         (ov.sync && ov.sync.pending) || [],
@@ -285,6 +316,7 @@
     ov = ov || {};
     return JSON.stringify([
       ov.counts, ov.categories,
+      ov.attachment_total || 0,
       (ov.accounts || []).map((a) => [a.id, a.unread, a.total]),
       ov.folders || [],
       ov.latest_inbox ? ov.latest_inbox.id : null,

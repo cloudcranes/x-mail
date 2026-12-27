@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database
-from .parser import parse_raw_message, thread_key_for
+from .parser import attachment_kind, parse_raw_message, thread_key_for
 from .refs import KIND_MESSAGE_ID, KIND_REFERENCE, own_message_ref, reference_tokens, rows_for_message
 
 
@@ -183,6 +183,33 @@ def resolve_folder_role(db: Database, account_id: int, folder: str) -> str:
     return "custom"
 
 
+def _sync_attachment_rows(db: Database, message_id: int, attachments: list[dict[str, Any]]) -> None:
+    db.execute("DELETE FROM message_attachments WHERE message_id=?", (int(message_id),))
+    rows = []
+    for pos, att in enumerate(attachments or []):
+        if not isinstance(att, dict):
+            continue
+        try:
+            idx = int(att.get("idx", pos))
+            size = int(att.get("size") or 0)
+        except (TypeError, ValueError):
+            continue
+        filename = str(att.get("filename") or "")
+        content_type = str(att.get("content_type") or "")
+        rows.append((
+            int(message_id), idx, filename[:255], content_type[:200], max(0, size),
+            1 if att.get("inline") else 0, str(att.get("content_id") or "")[:255],
+            attachment_kind(filename, content_type),
+        ))
+    if rows:
+        db.executemany(
+            "INSERT OR IGNORE INTO message_attachments("
+            "message_id, idx, filename, content_type, size, inline, content_id, kind"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+
 def ingest_message(
     db: Database,
     data_dir: Path,
@@ -279,6 +306,7 @@ def ingest_message(
                     f"INSERT INTO messages({', '.join(cols)}) VALUES({placeholders})", params
                 )
                 msg_id = int(cur.lastrowid)
+            _sync_attachment_rows(db, msg_id, parsed["attachments"])
             db.execute("DELETE FROM message_refs WHERE msg_id=?", (msg_id,))
             ref_rows = rows_for_message(
                 account_id, msg_id, parsed.get("message_id", ""),
