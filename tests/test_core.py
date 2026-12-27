@@ -889,3 +889,19 @@ def test_migration_framework_snapshots_interrupt_and_rollback(tmp_path, monkeypa
     if os.name == "posix":
         assert stat.S_IMODE(backups[-1].stat().st_mode) == 0o600
         assert stat.S_IMODE((path.parent / "backups").stat().st_mode) == 0o700
+
+
+def test_provider_presets_include_139_mail():
+    from xmail.providers import detect_provider, provider_public
+
+    assert detect_provider("13800138000@139.com") == "139"
+    assert detect_provider("13800138000@10086.cn") == "139"
+    assert detect_provider("user@example.com") == "custom"
+    p = provider_public("139")
+    assert p["key"] == "139" and p["label"] == "139 邮箱"
+    assert p["domains"] == ["139.com", "10086.cn"]
+    assert p["imap_host"].startswith("imap.") and p["imap_host"].endswith("139.com")
+    assert p["imap_port"] == 993 and p["imap_security"] == "ssl"
+    assert p["smtp_host"] == "smtp.139.com"
+    assert p["smtp_port"] == 465 and p["smtp_security"] == "ssl"
+    assert "password" in p["auth_modes"]

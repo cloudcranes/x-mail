@@ -172,11 +172,16 @@ def test_overview_providers_and_accounts_crud(web):
 
     providers = s.get(web.base + "/api/providers").json()["providers"]
     by_key = {p["key"]: p for p in providers}
-    assert len(providers) == 12 and {"qq", "163", "gmail", "outlook", "icloud", "custom"} <= set(by_key)
+    assert len(providers) == 13 and {"qq", "163", "139", "gmail", "outlook", "icloud", "custom"} <= set(by_key)
     assert PW_FIELD in by_key["qq"]["auth_modes"]
     assert by_key["outlook"]["auth_modes"] == ["oauth2"] and by_key["outlook"]["oauth_provider"] == "microsoft"
     assert "oauth2" in by_key["gmail"]["auth_modes"]
     assert by_key["gmail"]["oauth_configured"] is False and by_key["outlook"]["oauth_configured"] is False
+    p139 = by_key["139"]
+    assert p139["label"] == "139 邮箱" and p139["domains"] == ["139.com", "10086.cn"]
+    assert p139["imap_port"] == 993 and p139["imap_security"] == "ssl"
+    assert p139["smtp_host"] == "smtp.139.com" and p139["smtp_port"] == 465 and p139["smtp_security"] == "ssl"
+    assert PW_FIELD in p139["auth_modes"]
 
     def create(payload):
         return s.post(web.base + "/api/accounts", json=payload)

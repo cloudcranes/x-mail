@@ -1892,7 +1892,7 @@
       '<div><h4>X-Mail</h4><p>聚合邮箱 · 版本 1.0.0</p></div></div>' +
       '<p class="lead">把所有邮箱收进一个安静、清晰的收件箱。自动分类、验证码直达，邮件保存在你自己的服务器上。</p>' +
       '<div class="about-list">' +
-      '<div class="about-item">' + I('inbox', 'ic-sm') + '<div><b>多账户统一收件箱</b> · 支持 QQ、163、126、Yeah、企业邮箱、Gmail、Outlook、iCloud、Yahoo、阿里邮箱、新浪邮箱以及任意自定义 IMAP/SMTP 服务器。</div></div>' +
+      '<div class="about-item">' + I('inbox', 'ic-sm') + '<div><b>多账户统一收件箱</b> · 支持 QQ、163、126、Yeah、139、企业邮箱、Gmail、Outlook、iCloud、Yahoo、阿里邮箱、新浪邮箱以及任意自定义 IMAP/SMTP 服务器。</div></div>' +
       '<div class="about-item">' + I('sparkles', 'ic-sm') + '<div><b>智能整理</b> · 自动识别重要、验证码、账单、通知、推广与社交邮件，并提取验证码一键复制；同一主题的往来按会话聚合。</div></div>' +
       '<div class="about-item">' + I('languages', 'ic-sm') + '<div><b>邮件翻译</b> · 支持百度翻译与 OpenAI 兼容的自选翻译平台，阅读器可按需把邮件主题与正文译为所选语言，并一键在原文与译文之间切换；译文缓存于本机数据库，仅点击翻译时才发送内容。</div></div>' +
       '<div class="about-item">' + I('shield', 'ic-sm') + '<div><b>安全渲染</b> · 邮件正文经过白名单清洗后放在沙箱 iframe 中显示；远程图片可选始终加载、询问或全部阻止，并支持按发件地址精确白名单。</div></div>' +
