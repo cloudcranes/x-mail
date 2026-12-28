@@ -657,6 +657,10 @@ class Handler(BaseHTTPRequestHandler):
             params = {k: v[0] for k, v in qs.items() if v}
             self._send_json(200, svc.list_attachments(params))
             return
+        if method == "GET" and path == "/api/attachments/tree":
+            params = {k: v[0] for k, v in qs.items() if v}
+            self._send_json(200, svc.attachment_tree(params))
+            return
         if method == "POST" and path == "/api/attachments/zip":
             body = self._read_json()
             name, data = svc.get_attachments_zip_many(body.get("items"))

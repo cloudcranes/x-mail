@@ -432,3 +432,44 @@ def test_zip_many_skips_missing_idx_and_inline_only(service):
     with pytest.raises(ApiError) as exc:
         service.get_attachments_zip_many([{"message_id": mid, "idx": inline_idx}])
     assert exc.value.status == 404
+
+
+def test_attachment_tree_groups_by_year_month_account(service):
+    acc1, acc2, _ = _seed_list_messages(service)
+    tree = service.attachment_tree({})
+    assert tree["total"] == 7
+    assert tree["total_size"] == sum(it["size"] for it in service.list_attachments({})["items"])
+    assert [y["year"] for y in tree["years"]] == [2023]
+    year = tree["years"][0]
+    assert year["count"] == 7
+    assert [m["month"] for m in year["months"]] == [11]
+    month = year["months"][0]
+    assert month["count"] == 7
+    assert [a["account_id"] for a in month["accounts"]] == [acc1["id"], acc2["id"]]
+    assert [a["count"] for a in month["accounts"]] == [6, 1]
+    assert sum(a["size"] for a in month["accounts"]) == month["size"]
+    assert month["size"] == year["size"] == tree["total_size"]
+
+
+def test_attachment_tree_timezone_and_validation(service):
+    import datetime
+
+    acc = add_account(service)
+    # 2023-12-31 20:00 UTC → UTC+8 已是 2024-01-01 04:00
+    ts = int(datetime.datetime(2023, 12, 31, 20, 0, tzinfo=datetime.timezone.utc).timestamp())
+    store.ingest_message(
+        service.db, service.data_dir, acc["id"], "INBOX",
+        make_raw("跨年", "正文", date_ts=ts, attachments=[("跨年.txt", "text/plain", b"x")]),
+        uid=1,
+    )
+    t0 = service.attachment_tree({})
+    assert [(y["year"], [m["month"] for m in y["months"]]) for y in t0["years"]] == [(2023, [12])]
+    t8 = service.attachment_tree({"tz": 480})
+    assert [(y["year"], [m["month"] for m in y["months"]]) for y in t8["years"]] == [(2024, [1])]
+    assert t8["total"] == 1 and t8["years"][0]["count"] == 1
+    assert service.attachment_tree({"tz": -480})["years"][0]["year"] == 2023
+
+    for bad in ("abc", "841", "-841", "1.5"):
+        with pytest.raises(ApiError) as exc:
+            service.attachment_tree({"tz": bad})
+        assert exc.value.status == 400

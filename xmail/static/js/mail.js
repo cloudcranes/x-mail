@@ -675,6 +675,7 @@
       if (XM.resetFilterState) XM.resetFilterState();
       S.accountId = null;
       if (S.view === 'folder') { S.view = 'inbox'; S.folder = ''; }
+      if (S.view === 'files' && S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; }
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -687,6 +688,7 @@
       const wasFolder = S.view === 'folder';
       if (wasFolder) { S.view = 'inbox'; S.folder = ''; S.category = ''; }
       S.accountId = wasFolder ? id : ((Number(S.accountId) === id) ? null : id);
+      if (S.view === 'files' && S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; }
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -1190,6 +1192,8 @@
     }
     if (S.attachViewer && S.attachViewer.key) closeAttachmentPreview({ skipHistory: true });
     applyListPaneMode();
+    const filesPaneEl = $id('reader-pane');
+    if (filesPaneEl && filesPaneEl.querySelector('.acf-view')) renderReader();
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) {
       S.items = [];
@@ -2591,6 +2595,10 @@
       renderAttachmentViewer();
       return;
     }
+    if (S.view === 'files' && XM.renderAttachmentFilesPane) {
+      XM.renderAttachmentFilesPane();
+      return;
+    }
     if (S.readerLoading) {
       pane.innerHTML = '<div class="reader-view"><div class="reader-toolbar"><div class="tb-left"><span class="skel" style="width:76px;height:22px;border-radius:999px"></span><span class="skel" style="width:110px;height:12px"></span></div><div class="tb-right"><span class="skel" style="width:68px;height:32px;border-radius:9px"></span><span class="skel" style="width:100px;height:32px;border-radius:9px"></span></div></div>' +
         '<div class="reader-loading"><div class="skel skel-line skel-title"></div><div class="skel skel-line w40"></div><div class="skel skel-line w70"></div><div class="skel skel-line w90"></div><div class="skel skel-line w90"></div><div class="skel skel-line w70"></div></div></div>';
@@ -3489,9 +3497,10 @@
       } catch (e) { /* fall through */ }
     }
     const wasFromFiles = v.from === 'files';
+    const stayReading = !!opts.keepReading || S.view === 'files';
     clearAttachmentViewerState();
     if (XM.setAttachmentViewing) XM.setAttachmentViewing('');
-    if (wasFromFiles && !opts.keepReading) document.body.classList.remove('reading');
+    if (wasFromFiles && !stayReading) document.body.classList.remove('reading');
     if (!opts.skipRender) renderReader();
   }
   XM.closeAttachmentPreview = closeAttachmentPreview;
@@ -4612,10 +4621,13 @@
       ac.q = (p.get('aq') || '').slice(0, 200);
       const ak = (p.get('akind') || '').toLowerCase();
       ac.kind = (XM.ATTACHMENT_KIND_KEYS && XM.ATTACHMENT_KIND_KEYS.has(ak)) ? ak : '';
-      const afrom = p.get('afrom') || '';
-      const ato = p.get('ato') || '';
-      ac.dateFrom = /^\d{4}-\d{2}-\d{2}$/.test(afrom) ? afrom : '';
-      ac.dateTo = /^\d{4}-\d{2}-\d{2}$/.test(ato) ? ato : '';
+      const ay = Number(p.get('ayear') || 0);
+      const am = Number(p.get('amonth') || 0);
+      const yearOk = Number.isInteger(ay) && ay >= 1970 && ay <= 9999;
+      ac.year = yearOk ? ay : 0;
+      ac.month = (yearOk && Number.isInteger(am) && am >= 1 && am <= 12) ? am : 0;
+      if (ac.year) ac.expanded.add('y:' + ac.year);
+      if (ac.year && ac.month) ac.expanded.add('y:' + ac.year + ':m:' + ac.month);
     }
     const labelParam = p.get('label');
     if (labelParam && /^\d+$/.test(labelParam)) {
@@ -4651,8 +4663,8 @@
         const ac = S.attachCenter || {};
         if (ac.q) p.set('aq', ac.q);
         if (ac.kind) p.set('akind', ac.kind);
-        if (ac.dateFrom) p.set('afrom', ac.dateFrom);
-        if (ac.dateTo) p.set('ato', ac.dateTo);
+        if (ac.year) p.set('ayear', String(ac.year));
+        if (ac.year && ac.month) p.set('amonth', String(ac.month));
       } else if (S.q) {
         p.set('q', S.q);
       }

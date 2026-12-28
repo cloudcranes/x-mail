@@ -1121,6 +1121,13 @@ def test_attachment_center_api_filters_zip_and_inline(web):
     assert s.get(web.base + "/api/attachments", params={"kind": "bogus"}).status_code == 400
     assert s.get(web.base + "/api/attachments", params={"date_from": "x"}).status_code == 400
 
+    tree = s.get(web.base + "/api/attachments/tree", params={"tz": 480}).json()
+    assert tree["total"] == 3
+    assert tree["years"][0]["year"] == 2023 and tree["years"][0]["months"][0]["month"] == 11
+    assert tree["years"][0]["months"][0]["count"] == 3
+    assert [a["account_id"] for a in tree["years"][0]["months"][0]["accounts"]] == [acc["id"], acc2["id"]]
+    assert s.get(web.base + "/api/attachments/tree", params={"tz": "abc"}).status_code == 400
+
     p1 = s.get(web.base + "/api/attachments", params={"limit": 1}).json()
     assert len(p1["items"]) == 1 and p1["next_cursor"]
     p2 = s.get(web.base + "/api/attachments", params={"limit": 10, "cursor": p1["next_cursor"], "as_of_id": p1["as_of_id"]}).json()

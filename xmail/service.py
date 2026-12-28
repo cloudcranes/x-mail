@@ -2898,6 +2898,73 @@ class MailService:
             "next_cursor": next_cursor,
         }
 
+    def attachment_tree(self, params: dict[str, Any]) -> dict[str, Any]:
+        tz = 0
+        raw_tz = params.get("tz")
+        if raw_tz not in (None, ""):
+            try:
+                tz = int(raw_tz)
+            except (TypeError, ValueError):
+                raise ApiError("时区参数无效", 400) from None
+            if tz < -840 or tz > 840:
+                raise ApiError("时区参数无效", 400)
+        offset = tz * 60
+        rows = self.db.query(
+            "SELECT m.account_id AS aid, "
+            "CAST(strftime('%Y', m.date_ts + ?, 'unixepoch') AS INTEGER) AS y, "
+            "CAST(strftime('%m', m.date_ts + ?, 'unixepoch') AS INTEGER) AS mo, "
+            "COUNT(*) AS n, COALESCE(SUM(ma.size), 0) AS s "
+            "FROM message_attachments ma JOIN messages m ON m.id=ma.message_id "
+            "WHERE ma.inline=0 AND m.folder_role NOT IN ('junk','trash') "
+            "GROUP BY aid, y, mo ORDER BY y DESC, mo DESC, aid ASC",
+            (offset, offset),
+        )
+        years: dict[int, dict[str, Any]] = {}
+        total = 0
+        total_size = 0
+        for r in rows:
+            count = int(r["n"] or 0)
+            if count <= 0:
+                continue
+            size = int(r["s"] or 0)
+            year = int(r["y"] or 0)
+            month = int(r["mo"] or 0)
+            total += count
+            total_size += size
+            ynode = years.get(year)
+            if ynode is None:
+                ynode = {"year": year, "count": 0, "size": 0, "months": {}}
+                years[year] = ynode
+            ynode["count"] += count
+            ynode["size"] += size
+            mnode = ynode["months"].get(month)
+            if mnode is None:
+                mnode = {"month": month, "count": 0, "size": 0, "accounts": []}
+                ynode["months"][month] = mnode
+            mnode["count"] += count
+            mnode["size"] += size
+            mnode["accounts"].append({"account_id": int(r["aid"]), "count": count, "size": size})
+        out_years: list[dict[str, Any]] = []
+        for year in sorted(years, reverse=True):
+            ynode = years[year]
+            months: list[dict[str, Any]] = []
+            for month in sorted(ynode["months"], reverse=True):
+                mnode = ynode["months"][month]
+                accounts = sorted(mnode["accounts"], key=lambda x: (-x["count"], x["account_id"]))
+                months.append({
+                    "month": month,
+                    "count": mnode["count"],
+                    "size": mnode["size"],
+                    "accounts": accounts,
+                })
+            out_years.append({
+                "year": year,
+                "count": ynode["count"],
+                "size": ynode["size"],
+                "months": months,
+            })
+        return {"total": total, "total_size": total_size, "years": out_years}
+
     def get_attachment(self, message_id: int, idx: int) -> tuple[str, str, bytes]:
         row = self.db.query_one("SELECT raw_path FROM messages WHERE id=?", (int(message_id),))
         if row is None:
