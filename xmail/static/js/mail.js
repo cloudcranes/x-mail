@@ -18,6 +18,124 @@
     { key: 'junk', label: '垃圾邮件', icon: 'alert-triangle' },
     { key: 'trash', label: '废纸篓', icon: 'trash' },
   ];
+  const MAIL_BUILTIN_VIEWS = [
+    { key: 'inbox', order: 10, mainNav: true },
+    { key: 'unread', order: 20, mainNav: true },
+    { key: 'starred', order: 30, mainNav: true },
+    { key: 'attachments', order: 40, mainNav: true },
+    { key: 'snoozed', order: 60, mainNav: true },
+    { key: 'sent', order: 70, mainNav: false },
+    { key: 'archive', order: 80, mainNav: false },
+    { key: 'junk', order: 90, mainNav: false },
+    { key: 'trash', order: 100, mainNav: false },
+    { key: 'all', order: 110, mainNav: false },
+    { key: 'folder', order: 120, mainNav: false },
+  ];
+  if (XM.views && typeof XM.views.register === 'function') {
+    MAIL_BUILTIN_VIEWS.forEach((item) => {
+      const meta = VIEWS[item.key] || {};
+      const sb = item.mainNav ? { group: 'main', order: item.order, showCount: true } : null;
+      XM.views.register({
+        key: item.key, label: meta.label || item.key, icon: meta.icon || 'mail',
+        order: item.order, sidebar: sb,
+      });
+    });
+    // 兜底 manifest：未加载 dashboard.js / attachments.js 的 harness 亦保持布局与能力位一致（模块加载后按 key 合并覆盖）
+    XM.views.register({
+      key: 'dashboard', label: (VIEWS.dashboard && VIEWS.dashboard.label) || '看板', icon: 'chart', order: 5,
+      sidebar: { group: 'main', order: 5, showCount: false, separatorAfter: true },
+      layout: { modeClass: 'dashboard-mode', appClass: 'dashboard-mode', containerId: 'dashboard-center', ariaLabel: '看板' },
+      caps: { listLoad: false, readerPane: 'hidden', listChrome: false, keyboardMail: false, accountFilterKeep: false },
+      hooks: {
+        load: (opts) => (XM.loadDashboard ? XM.loadDashboard(opts) : false),
+        renderHeader: () => { if (XM.renderDashboardHeader) XM.renderDashboardHeader(); },
+        render: () => { if (XM.renderDashboard) XM.renderDashboard(); },
+        bind: () => { if (XM.bindDashboard) XM.bindDashboard(); },
+        onAccountFilter: () => 'inbox',
+      },
+    });
+    XM.views.register({
+      key: 'files', label: (VIEWS.files && VIEWS.files.label) || '附件中心', icon: 'file', order: 50,
+      sidebar: { group: 'main', order: 50, countKind: 'attachment_total', showCount: true },
+      layout: { modeClass: 'files-mode', appClass: '', containerId: 'attachment-center', ariaLabel: '附件中心' },
+      caps: { listLoad: false, readerPane: 'external-list', listChrome: false, keyboardMail: false, accountFilterKeep: true },
+      hooks: {
+        load: (opts) => (XM.loadAttachmentCenter ? XM.loadAttachmentCenter(opts) : false),
+        renderHeader: () => { if (XM.renderAttachmentCenterHeader) XM.renderAttachmentCenterHeader(); },
+        render: () => { if (XM.renderAttachmentFilesPane) XM.renderAttachmentFilesPane(); },
+        bind: () => { if (XM.bindAttachmentCenter) XM.bindAttachmentCenter(); },
+        resetAccountScope: () => { if (S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; } },
+        readUrl: (p) => {
+          const ac = S.attachCenter;
+          if (!ac) return;
+          ac.q = (p.get('aq') || '').slice(0, 200);
+          const ak = (p.get('akind') || '').toLowerCase();
+          ac.kind = (XM.ATTACHMENT_KIND_KEYS && XM.ATTACHMENT_KIND_KEYS.has(ak)) ? ak : '';
+          const ay = Number(p.get('ayear') || 0);
+          const am = Number(p.get('amonth') || 0);
+          const yearOk = Number.isInteger(ay) && ay >= 1970 && ay <= 9999;
+          ac.year = yearOk ? ay : 0;
+          ac.month = (yearOk && Number.isInteger(am) && am >= 1 && am <= 12) ? am : 0;
+          if (ac.year && ac.expanded) {
+            ac.expanded.add('y:' + ac.year);
+            if (ac.month) ac.expanded.add('y:' + ac.year + ':m:' + ac.month);
+          }
+        },
+        writeUrl: (p) => {
+          const ac = S.attachCenter || {};
+          if (ac.q) p.set('aq', ac.q);
+          if (ac.kind) p.set('akind', ac.kind);
+          if (ac.year) p.set('ayear', String(ac.year));
+          if (ac.year && ac.month) p.set('amonth', String(ac.month));
+        },
+      },
+    });
+  }
+
+  function currentViewDef() {
+    if (XM.views && typeof XM.views.resolve === 'function') {
+      const d = XM.views.resolve(S.view);
+      if (d) return d;
+    }
+    return {
+      key: S.view || 'inbox', label: (VIEWS[S.view] || VIEWS.inbox || {}).label || '',
+      caps: { listLoad: true, readerPane: 'message', listChrome: true, keyboardMail: true, accountFilterKeep: true },
+      layout: {}, sidebar: null, hooks: {},
+    };
+  }
+  function viewCaps() { return currentViewDef().caps || {}; }
+  function isListLoadView() { return viewCaps().listLoad !== false; }
+  function isExternalListView() { return viewCaps().readerPane === 'external-list'; }
+
+  function featureOn(key) {
+    return !(XM.featureEnabled && !XM.featureEnabled(key));
+  }
+
+  function viewSidebarFeatureOk(key) {
+    if (key === 'snoozed') return featureOn('snooze');
+    const def = (XM.views && typeof XM.views.get === 'function') ? XM.views.get(key) : null;
+    if (def && typeof def.visible === 'function') {
+      try { return !!def.visible(); } catch (e) { return false; }
+    }
+    if (def && def.visible === false) return false;
+    return true;
+  }
+
+  function enterViewByKey(key, opts) {
+    opts = opts || {};
+    const target = XM.views ? XM.views.get(key) : null;
+    const prevKey = S.view;
+    const prevDef = currentViewDef();
+    if (prevKey !== key && prevDef.hooks && typeof prevDef.hooks.onExit === 'function') {
+      try { prevDef.hooks.onExit({ nextKey: key }); } catch (e) { /* ignore */ }
+    }
+    S.view = key;
+    S.folder = '';
+    S.category = '';
+    if (target && target.hooks && typeof target.hooks.onEnter === 'function') {
+      try { target.hooks.onEnter(opts); } catch (e) { /* ignore */ }
+    }
+  }
   const STRUCTURAL_ACTIONS = new Set(['delete', 'archive', 'junk', 'notjunk', 'move']);
   const LABEL_ACTIONS = new Set(['add_label', 'remove_label']);
   const ACTION_DONE = { read: '已标为已读', unread: '已标为未读', star: '已加星标', unstar: '已取消星标' };
@@ -170,7 +288,7 @@
   let ptrUiState = 'idle';
 
   function canCollapseListHeader() {
-    if (S.view === 'files' || S.view === 'dashboard') return false;
+    if (!isListLoadView()) return false;
     if (window.innerWidth > 760) return false;
     if (document.body.classList.contains('reading')) return false;
     if (S.sidebarOpen) return false;
@@ -213,7 +331,7 @@
     const btn = $id('scroll-top-btn');
     const listEl = $id('message-list');
     if (!btn || !listEl) return;
-    if (S.view === 'files' || S.view === 'dashboard') { btn.hidden = true; return; }
+    if (!isListLoadView()) { btn.hidden = true; return; }
     const show = window.innerWidth <= 760 && listEl.scrollTop > 620 && !document.body.classList.contains('reading');
     if (btn.hidden === !show) return;
     btn.hidden = !show;
@@ -366,7 +484,7 @@
   }
 
   function triggerPullRefresh() {
-    if (S.view === 'files' || S.view === 'dashboard' || ptrBusy) return false;
+    if (!isListLoadView() || ptrBusy) return false;
     void doPullRefresh();
     return true;
   }
@@ -384,6 +502,7 @@
       S.customFoldersOpen ? 1 : 0, S.accountsExpanded ? 1 : 0,
       (S.auth && S.auth.required) ? 1 : 0,
       XM.effectiveTheme(),
+      (S.capabilities && S.capabilities.features) || null,
     ]);
   }
 
@@ -422,17 +541,20 @@
     html += '<button type="button" class="compose-btn" data-side-action="compose">' + I('compose') + '<span>写邮件</span></button>';
 
     html += '<nav class="side-nav" aria-label="邮件视图">';
-    ['dashboard', 'inbox', 'unread', 'starred', 'attachments', 'files', 'snoozed'].forEach((key) => {
-      const v = VIEWS[key];
-      const n = key === 'snoozed'
-        ? Number((ov.snoozed && ov.snoozed.count) || 0)
-        : (key === 'files' ? Number(ov.attachment_total || 0) : (counts[key] || 0));
+    const mainDefs = (XM.views ? XM.views.list() : []).filter((d) => d.sidebar && d.sidebar.group === 'main' && viewSidebarFeatureOk(d.key));
+    mainDefs.forEach((d) => {
+      const key = d.key;
+      const sb = d.sidebar || {};
+      const v = VIEWS[key] || d;
+      const n = sb.countKind === 'attachment_total'
+        ? Number(ov.attachment_total || 0)
+        : (key === 'snoozed' ? Number((ov.snoozed && ov.snoozed.count) || 0) : (counts[key] || 0));
       const active = S.view === key && !S.viewId;
       const snoozeTitle = key === 'snoozed' && ov.snoozed && ov.snoozed.unread ? ' title="' + esc(ov.snoozed.unread + ' 封未读') + '"' : '';
-      const countHtml = key === 'dashboard' ? '' : '<span class="count' + (n ? '' : ' zero') + '">' + n + '</span>';
-      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + snoozeTitle + '>' +
-        I(v.icon) + '<span>' + v.label + '</span>' + countHtml + '</button>';
-      if (key === 'dashboard') html += '<div class="side-divider" aria-hidden="true"></div>';
+      const countHtml = sb.showCount === false ? '' : '<span class="count' + (n ? '' : ' zero') + '">' + n + '</span>';
+      html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + esc(key) + '"' + (active ? ' aria-current="page"' : '') + snoozeTitle + '>' +
+        I(v.icon || d.icon || 'mail') + '<span>' + esc(d.label || v.label) + '</span>' + countHtml + '</button>';
+      if (sb.separatorAfter) html += '<div class="side-divider" aria-hidden="true"></div>';
     });
     html += '</nav>';
 
@@ -610,17 +732,19 @@
     if (action === 'help') { closeSidebar(); if (XM.openHelp) XM.openHelp(); return; }
     if (action === 'view') {
       closeSidebar();
+      const targetKey = el.dataset.view || 'inbox';
+      if (!viewSidebarFeatureOk(targetKey) || !(VIEWS[targetKey] || (XM.views && XM.views.get(targetKey)))) return;
+      const targetDef = (XM.views && XM.views.get(targetKey)) || null;
       if (XM.resetFilterState) XM.resetFilterState();
-      S.view = el.dataset.view || 'inbox';
-      S.folder = '';
-      S.category = '';
-      if (S.view === 'dashboard') S.accountId = null;
+      enterViewByKey(targetKey, {});
+      if (targetDef && targetDef.caps && targetDef.caps.listLoad === false && !targetDef.caps.accountFilterKeep) S.accountId = null;
       resetSelection();
       clearSearchSilent();
       loadMessages();
       return;
     }
     if (action === 'label') {
+      if (!featureOn('labels')) return;
       closeSidebar();
       const id = Number(el.dataset.id);
       if (!id) return;
@@ -639,6 +763,7 @@
       return;
     }
     if (action === 'saved-view') {
+      if (!featureOn('views')) return;
       closeSidebar();
       const id = Number(el.dataset.id);
       const view = (S.views || []).find((v) => Number(v.id) === id);
@@ -646,6 +771,7 @@
       return;
     }
     if (action === 'manage-labels' || action === 'manage-views') {
+      if ((action === 'manage-labels' && !featureOn('labels')) || (action === 'manage-views' && !featureOn('views'))) return;
       closeSidebar();
       if (XM.openSettings) XM.openSettings('organize');
       return;
@@ -678,7 +804,8 @@
       if (XM.resetFilterState) XM.resetFilterState();
       S.accountId = null;
       if (S.view === 'folder') { S.view = 'inbox'; S.folder = ''; }
-      if (S.view === 'files' && S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; }
+      const curHooks0 = currentViewDef().hooks || {};
+      if (typeof curHooks0.resetAccountScope === 'function') curHooks0.resetAccountScope();
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -689,10 +816,15 @@
       if (XM.resetFilterState) XM.resetFilterState();
       const id = Number(el.dataset.id);
       const wasFolder = S.view === 'folder';
+      const prevKey = S.view;
+      const curHooks = currentViewDef().hooks || {};
       if (wasFolder) { S.view = 'inbox'; S.folder = ''; S.category = ''; }
-      if (S.view === 'dashboard') { S.view = 'inbox'; S.folder = ''; S.category = ''; }
+      if (!isListLoadView() && typeof curHooks.onAccountFilter === 'function') {
+        const nextView = curHooks.onAccountFilter();
+        if (nextView) { S.view = nextView; S.folder = ''; S.category = ''; }
+      }
       S.accountId = wasFolder ? id : ((Number(S.accountId) === id) ? null : id);
-      if (S.view === 'files' && S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; }
+      if (S.view === prevKey && typeof curHooks.resetAccountScope === 'function') curHooks.resetAccountScope();
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -714,9 +846,10 @@
   /* 看板等外部入口切换视图：与侧栏「视图」点击同口径（清空筛选 / 账户 / 搜索） */
   function openView(key, opts) {
     opts = opts || {};
-    if (!key || !VIEWS[key]) return false;
+    if (!key || (!VIEWS[key] && !(XM.views && XM.views.get(key)))) return false;
+    if (!viewSidebarFeatureOk(key)) return false;
     if (XM.resetFilterState) XM.resetFilterState();
-    S.view = key;
+    enterViewByKey(key, opts);
     S.folder = '';
     S.category = (opts.category && CAT_MAP[opts.category] && INBOX_VIEWS.has(key)) ? opts.category : '';
     S.accountId = (opts.accountId != null && Number.isFinite(Number(opts.accountId))) ? Number(opts.accountId) : null;
@@ -961,7 +1094,7 @@
         : '') +
       '</div>';
     const labels = S.labels || [];
-    const labelMenu = '<div class="bulk-menu bulk-menu-labels" role="menu" data-bulk-menu-panel="label" hidden>' +
+    const labelMenu = featureOn('labels') ? '<div class="bulk-menu bulk-menu-labels" role="menu" data-bulk-menu-panel="label" hidden>' +
       (labels.length
         ? '<div class="menu-label">添加标签</div>' +
           labels.map((l) => '<button type="button" class="menu-item" role="menuitem" data-bulk="add_label" data-label-id="' + l.id + '"><span class="label-dot" style="background:' + esc(l.color) + '"></span><span>' + esc(l.name) + '</span></button>').join('') +
@@ -969,14 +1102,14 @@
           labels.map((l) => '<button type="button" class="menu-item" role="menuitem" data-bulk="remove_label" data-label-id="' + l.id + '"><span class="label-dot" style="background:' + esc(l.color) + '"></span><span>' + esc(l.name) + '</span></button>').join('')
         : '<div class="menu-empty">还没有标签</div>') +
       '<div class="menu-sep"></div><button type="button" class="menu-item" role="menuitem" data-bulk="manage-labels">' + I('tag', 'ic-sm') + '<span>管理标签…</span></button>' +
-      '</div>';
+      '</div>' : '';
     const snoozeTitle = S.scopeAll ? '全选范围不支持稍后提醒，请取消全选后选择具体邮件' : '设置稍后提醒';
     let html = '<span class="bulk-count">' + (S.scopeAll ? ('已选全部 ' + nSel + ' 封') : ('已选 ' + nSel + ' 封')) + '</span>' +
       '<button type="button" class="bulk-btn" data-bulk="read">' + I('check', 'ic-sm') + '标为已读</button>' +
       '<button type="button" class="bulk-btn" data-bulk="unread">' + I('mail', 'ic-sm') + '标为未读</button>' +
       '<button type="button" class="bulk-btn" data-bulk="star">' + I('star', 'ic-sm') + '加星标</button>' +
-      '<button type="button" class="bulk-btn" data-bulk="snooze" title="' + esc(snoozeTitle) + '"' + (S.scopeAll ? ' aria-disabled="true"' : '') + '>' + I('clock', 'ic-sm') + '稍后</button>' +
-      '<button type="button" class="bulk-btn bulk-label-btn" data-bulk-menu="label" aria-haspopup="menu" aria-expanded="false">' + I('tag', 'ic-sm') + '标签 ▾</button>' +
+      (featureOn('snooze') ? '<button type="button" class="bulk-btn" data-bulk="snooze" title="' + esc(snoozeTitle) + '"' + (S.scopeAll ? ' aria-disabled="true"' : '') + '>' + I('clock', 'ic-sm') + '稍后</button>' : '') +
+      (featureOn('labels') ? '<button type="button" class="bulk-btn bulk-label-btn" data-bulk-menu="label" aria-haspopup="menu" aria-expanded="false">' + I('tag', 'ic-sm') + '标签 ▾</button>' : '') +
       (S.view !== 'archive' ? '<button type="button" class="bulk-btn" data-bulk="archive">' + I('archive', 'ic-sm') + '归档</button>' : '') +
       '<button type="button" class="bulk-btn bulk-move-btn" data-bulk-menu="move" aria-haspopup="menu" aria-expanded="false">' + I('folder', 'ic-sm') + '移动到 ▾</button>' +
       menu + labelMenu;
@@ -1023,33 +1156,41 @@
   }
 
   function applyListPaneMode() {
-    const files = S.view === 'files';
-    const dash = S.view === 'dashboard';
+    const def = currentViewDef();
+    const layout = def.layout || {};
+    const modeClasses = new Set(['files-mode', 'dashboard-mode']);
+    const appClasses = new Set(['dashboard-mode']);
+    const containerIds = new Set(['attachment-center', 'dashboard-center']);
+    if (XM.views) {
+      XM.views.list().forEach((d) => {
+        const l = d.layout || {};
+        if (l.modeClass) modeClasses.add(l.modeClass);
+        if (l.appClass) appClasses.add(l.appClass);
+        if (l.containerId) containerIds.add(l.containerId);
+      });
+    }
+    const customMode = !layout.modeClass && viewCaps().listChrome === false;
     const pane = document.querySelector('.list-pane');
     if (pane) {
-      pane.classList.toggle('files-mode', files);
-      pane.classList.toggle('dashboard-mode', dash);
-      pane.setAttribute('aria-label', files ? '附件中心' : (dash ? '看板' : '邮件列表'));
+      modeClasses.forEach((cls) => pane.classList.toggle(cls, cls === layout.modeClass));
+      pane.classList.toggle('custom-view-mode', customMode);
+      pane.setAttribute('aria-label', layout.ariaLabel || '邮件列表');
     }
-    const center = $id('attachment-center');
-    if (center) center.hidden = !files;
-    const dashCenter = $id('dashboard-center');
-    if (dashCenter) dashCenter.hidden = !dash;
+    containerIds.forEach((cid) => {
+      const el = $id(cid);
+      if (el) el.hidden = cid !== layout.containerId;
+    });
     const app = $id('app');
-    if (app) app.classList.toggle('dashboard-mode', dash);
+    if (app) appClasses.forEach((cls) => app.classList.toggle(cls, cls === layout.appClass));
   }
   XM.applyListPaneMode = applyListPaneMode;
 
   function renderListHeader() {
     if (!$id('list-title')) return;
     applyListPaneMode();
-    if (S.view === 'files') {
-      if (XM.renderAttachmentCenterHeader) XM.renderAttachmentCenterHeader();
-      updateSyncBtn();
-      return;
-    }
-    if (S.view === 'dashboard') {
-      if (XM.renderDashboardHeader) XM.renderDashboardHeader();
+    if (!isListLoadView()) {
+      const hooks = currentViewDef().hooks || {};
+      if (typeof hooks.renderHeader === 'function') hooks.renderHeader();
       updateSyncBtn();
       return;
     }
@@ -1151,7 +1292,7 @@
   }
 
   function renderListSkeleton() {
-    if (S.view === 'files' || S.view === 'dashboard') return;
+    if (!isListLoadView()) return;
     const listEl = $id('message-list');
     if (!listEl) return;
     listEl.removeAttribute('role');
@@ -1225,18 +1366,14 @@
   async function loadMessages(opts) {
     opts = opts || {};
     renderSidebar();
-    if (S.view === 'files' || S.view === 'dashboard') {
-      const dash = S.view === 'dashboard';
+    if (!isListLoadView()) {
       if (S.attachViewer && S.attachViewer.key) {
         closeAttachmentPreview({ skipHistory: true, keepReading: true, skipRender: true });
       }
       applyListPaneMode();
       closeReader({ skipHistory: true });
-      if (dash) {
-        if (XM.loadDashboard) return XM.loadDashboard(opts);
-        return false;
-      }
-      if (XM.loadAttachmentCenter) return XM.loadAttachmentCenter(opts);
+      const hooks = currentViewDef().hooks || {};
+      if (typeof hooks.load === 'function') return hooks.load(opts);
       return false;
     }
     if (S.attachViewer && S.attachViewer.key) closeAttachmentPreview({ skipHistory: true });
@@ -1394,7 +1531,7 @@
   XM.loadMessages = loadMessages;
 
   async function loadMore() {
-    if (S.view === 'files' || S.view === 'dashboard') return;
+    if (!isListLoadView()) return;
     if (S.appending || S.listLoading || S.items.length >= S.total) return;
     await loadMessages({ append: true });
   }
@@ -1406,7 +1543,7 @@
   XM.refreshLoaded = refreshLoaded;
 
   function renderListError(msg) {
-    if (S.view === 'files' || S.view === 'dashboard') return;
+    if (!isListLoadView()) return;
     const listEl = $id('message-list');
     if (!listEl) return;
     listEl.removeAttribute('role');
@@ -1688,7 +1825,7 @@
   }
 
   function renderList() {
-    if (S.view === 'files' || S.view === 'dashboard') return;
+    if (!isListLoadView()) return;
     const listEl = $id('message-list');
     if (!listEl) return;
     const accounts = S.overview.accounts || [];
@@ -2054,7 +2191,7 @@
 
   async function openMessageById(id) {
     id = Number(id);
-    if (S.view === 'dashboard' || S.view === 'files') {
+    if (!isListLoadView()) {
       if (!id) return;
       // 从通知点击或非阅读视图打开邮件：先切到全部邮件，解除看板/附件中心对阅读窗的隐藏
       if (XM.resetFilterState) XM.resetFilterState();
@@ -2427,7 +2564,7 @@
 
   /* ---------- 阅读窗 ---------- */
   function renderReaderEmpty() {
-    if (S.view === 'files') {
+    if (isExternalListView()) {
       return '<div class="reader-empty"><div class="reader-empty-art">' + readerArt() + '</div>' +
         '<h2>选中附件即可预览</h2>' +
         '<p>在左侧附件中心选择图片、PDF 或文本附件，预览会直接显示在这里；可以用 J / K 切换上下一个。</p>' +
@@ -2523,15 +2660,15 @@
         html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="move" data-folder="' + esc(name) + '">' + I('folder', 'ic-sm') + '<span>' + esc(folderLeaf(name)) + '</span></button>';
       });
     }
-    html += '<div class="menu-sep"></div>' +
-      '<button type="button" class="menu-item" role="menuitem" data-reader-action="snooze-one">' + I('clock', 'ic-sm') + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '</button>' +
-      '<button type="button" class="menu-item" role="menuitem" data-reader-action="edit-labels">' + I('tag', 'ic-sm') + '编辑标签</button>';
-    if (d.sender_email) {
-      html += '<div class="menu-sep"></div>' +
-        '<button type="button" class="menu-item" role="menuitem" data-reader-action="rule-sender">' + I('filter', 'ic-sm') + '按此发件人建规则</button>' +
-        '<button type="button" class="menu-item" role="menuitem" data-reader-action="block-sender">' + I('shield', 'ic-sm') + '屏蔽发件人…</button>';
-    }
-    if (d.thread_key) {
+    const menuItems = (featureOn('snooze') ? '<button type="button" class="menu-item" role="menuitem" data-reader-action="snooze-one">' + I('clock', 'ic-sm') + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '</button>' : '') +
+      (featureOn('labels') ? '<button type="button" class="menu-item" role="menuitem" data-reader-action="edit-labels">' + I('tag', 'ic-sm') + '编辑标签</button>' : '');
+    if (menuItems) html += '<div class="menu-sep"></div>' + menuItems;
+    const senderMenu = (d.sender_email ? (
+      (featureOn('rules_v2') ? '<button type="button" class="menu-item" role="menuitem" data-reader-action="rule-sender">' + I('filter', 'ic-sm') + '按此发件人建规则</button>' : '') +
+      (featureOn('sender_blocks') ? '<button type="button" class="menu-item" role="menuitem" data-reader-action="block-sender">' + I('shield', 'ic-sm') + '屏蔽发件人…</button>' : '')
+    ) : '');
+    if (senderMenu) html += '<div class="menu-sep"></div>' + senderMenu;
+    if (d.thread_key && featureOn('sender_blocks')) {
       html += '<button type="button" class="menu-item" role="menuitem" data-reader-action="toggle-mute">' + I('bell', 'ic-sm') + (d.thread_muted ? '取消会话静音' : '静音此会话') + '</button>';
     }
     html += '<div class="menu-sep"></div>';
@@ -2612,6 +2749,7 @@
   }
 
   function translationButtonHtml(d) {
+    if (!featureOn('translation')) return '';
     const meta = translationButtonMeta(d);
     const active = meta.st.showing ? ' active' : '';
     const disabled = meta.st.loading ? ' disabled' : '';
@@ -2668,9 +2806,10 @@
       renderAttachmentViewer();
       return;
     }
-    if (S.view === 'files' && XM.renderAttachmentFilesPane) {
-      XM.renderAttachmentFilesPane();
-      return;
+    if (isExternalListView()) {
+      const hooks = currentViewDef().hooks || {};
+      if (typeof hooks.render === 'function') { hooks.render(); return; }
+      if (XM.renderAttachmentFilesPane) { XM.renderAttachmentFilesPane(); return; }
     }
     if (S.readerLoading) {
       pane.innerHTML = '<div class="reader-view"><div class="reader-toolbar"><div class="tb-left"><span class="skel" style="width:76px;height:22px;border-radius:999px"></span><span class="skel" style="width:110px;height:12px"></span></div><div class="tb-right"><span class="skel" style="width:68px;height:32px;border-radius:9px"></span><span class="skel" style="width:100px;height:32px;border-radius:9px"></span></div></div>' +
@@ -2717,7 +2856,7 @@
       '<span class="tb-sep"></span>' +
       '<button type="button" class="icon-btn' + (d.flagged ? ' active' : '') + '" data-reader-action="toggle-star" aria-label="' + (d.flagged ? '取消星标' : '加星标') + '" aria-pressed="' + (d.flagged ? 'true' : 'false') + '" title="' + (d.flagged ? '取消星标' : '加星标') + '">' + I(d.flagged ? 'star-filled' : 'star') + '</button>' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-read" aria-label="' + (d.seen ? '标为未读' : '标为已读') + '" aria-pressed="' + (d.seen ? 'true' : 'false') + '" title="' + (d.seen ? '标为未读' : '标为已读') + '">' + I(d.seen ? 'mail-open' : 'mail') + '</button>' +
-      '<button type="button" class="icon-btn' + (d.snoozed_until ? ' active' : '') + '" data-reader-action="snooze-one" aria-label="' + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '" title="' + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '">' + I('clock') + '</button>' +
+      (featureOn('snooze') ? '<button type="button" class="icon-btn' + (d.snoozed_until ? ' active' : '') + '" data-reader-action="snooze-one" aria-label="' + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '" title="' + (d.snoozed_until ? '修改稍后提醒' : '稍后提醒') + '">' + I('clock') + '</button>' : '') +
       '<button type="button" class="icon-btn" data-reader-action="archive" aria-label="归档" title="归档"' + ((d.folder_role || 'inbox') === 'archive' ? ' disabled' : '') + '>' + I('archive') + '</button>' +
       '<span class="tb-more-wrap">' +
       '<button type="button" class="icon-btn" data-reader-action="toggle-more" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" title="更多操作">' + I('more-horizontal') + '</button>' +
@@ -2912,7 +3051,7 @@
       const detail = await api(detailFetchUrl(id, theme), { signal: ctrl.signal });
       if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
-      if (S.view === 'dashboard') return;
+      if (viewCaps().readerPane === 'hidden') return;
       if (theme !== XM.effectiveTheme()) {
         loadDetail(id, opts);
         return;
@@ -2932,7 +3071,7 @@
     } catch (e) {
       if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
-      if (S.view === 'dashboard') return;
+      if (viewCaps().readerPane === 'hidden') return;
       if (silent) {
         if (e.status !== 401 && !e.canceled) toast(e.message || '刷新邮件失败', 'error', 3500);
         return;
@@ -3318,6 +3457,7 @@
       return;
     }
     const isLabel = LABEL_ACTIONS.has(action);
+    if (isLabel && !featureOn('labels')) return;
     const lid = labelId != null ? Number(labelId) : 0;
     if (isLabel && !lid) {
       toast('请选择标签', 'info', 2200);
@@ -3410,11 +3550,29 @@
     }
   }
 
+  /* 附件查看器数据源适配器：不直接耦合附件中心的内部存储字段 */
+  function attachmentViewerSource(v) {
+    if (v && v.from === 'files') {
+      const items = (S.attachCenter && S.attachCenter.items) || [];
+      return {
+        items,
+        hasMore: !!(S.attachCenter && S.attachCenter.nextCursor),
+        loadMore: () => (XM.loadMoreAttachments ? XM.loadMoreAttachments() : Promise.resolve(false)),
+      };
+    }
+    const d = S.detail;
+    return {
+      items: (d && d.attachments) || [],
+      hasMore: false,
+      loadMore: () => Promise.resolve(false),
+    };
+  }
+
   function viewerSequence() {
     const v = S.attachViewer;
     if (!v || !v.key) return [];
     if (v.from === 'files') {
-      const items = (S.attachCenter && S.attachCenter.items) || [];
+      const items = attachmentViewerSource(v).items || [];
       return items
         .filter((it) => attPreviewKind(it))
         .map((it) => ({
@@ -3439,7 +3597,7 @@
     if (!v || !v.key) return { prev: false, next: false, index: -1, total: 0 };
     const seq = viewerSequence();
     const index = seq.findIndex((x) => x.key === v.key);
-    const more = v.from === 'files' && !!(S.attachCenter && S.attachCenter.nextCursor);
+    const more = attachmentViewerSource(v).hasMore;
     if (index === -1) {
       return { prev: seq.length > 0, next: seq.length > 0 || more, index: -1, total: seq.length };
     }
@@ -3572,7 +3730,7 @@
       } catch (e) { /* fall through */ }
     }
     const wasFromFiles = v.from === 'files';
-    const stayReading = !!opts.keepReading || S.view === 'files';
+    const stayReading = !!opts.keepReading || isExternalListView();
     clearAttachmentViewerState();
     if (XM.setAttachmentViewing) XM.setAttachmentViewing('');
     if (wasFromFiles && !stayReading) document.body.classList.remove('reading');
@@ -3589,7 +3747,7 @@
       return;
     }
     const prev = S.attachViewer;
-    const from = opts.source || (prev && prev.from) || (S.view === 'files' ? 'files' : 'reader');
+    const from = opts.source || (prev && prev.from) || (isExternalListView() ? 'files' : 'reader');
     const keepHistory = !!opts.keepHistory && !!prev;
     const pushedHistory = keepHistory ? prev.pushedHistory : pushPreviewHistory();
     if (prev) {
@@ -3720,8 +3878,8 @@
     }
     let next = idx + delta;
     if (next < 0 || next >= seq.length) {
-      if (delta > 0 && v.from === 'files' && S.attachCenter && S.attachCenter.nextCursor && XM.loadMoreAttachments) {
-        const ok = await XM.loadMoreAttachments();
+      if (delta > 0 && attachmentViewerSource(v).hasMore) {
+        const ok = await attachmentViewerSource(v).loadMore();
         if (ok) {
           seq = viewerSequence();
           idx = seq.findIndex((x) => x.key === v.key);
@@ -3838,7 +3996,10 @@
       themeAbort = null;
     }
   }
-  XM.onThemeChanged = onThemeChanged;
+  XM.events.on('theme:changed', (p) => {
+    p = p || {};
+    return onThemeChanged(p.eff, p.id, p.prevEff);
+  });
 
   async function refreshTranslationTheme(id, theme) {
     try {
@@ -3955,7 +4116,7 @@
     if (action === 'reply') { XM.openCompose('reply', d); return; }
     if (action === 'reply-all') { XM.openCompose('reply_all', d); return; }
     if (action === 'forward') { XM.openCompose('forward', d); return; }
-    if (action === 'toggle-translation') { handleToggleTranslation(); return; }
+    if (action === 'toggle-translation') { if (!featureOn('translation')) return; handleToggleTranslation(); return; }
     if (action === 'toggle-star' || action === 'toggle-read') {
       if (el && el.closest && el.closest('.reader-menu')) {
         closeReaderMenu();
@@ -3979,16 +4140,19 @@
     }
     if (action === 'delete') { closeReaderMenu(); confirmDelete([d.id]); return; }
     if (action === 'rule-sender') {
+      if (!featureOn('rules_v2')) return;
       closeReaderMenu();
       if (XM.openRuleForSender && d.sender_email) XM.openRuleForSender(d.sender_email);
       return;
     }
     if (action === 'edit-labels') {
+      if (!featureOn('labels')) return;
       closeReaderMenu();
       if (XM.openLabelPicker) XM.openLabelPicker([d.id], { onDone: async () => { await refreshLoaded(); } });
       return;
     }
     if (action === 'remove-label') {
+      if (!featureOn('labels')) return;
       const labelId = Number(el && el.dataset ? el.dataset.labelId : 0);
       if (!labelId) return;
       const removed = (d.labels || []).find((l) => Number(l.id) === labelId);
@@ -4005,6 +4169,7 @@
       return;
     }
     if (action === 'snooze-one') {
+      if (!featureOn('snooze')) return;
       closeReaderMenu();
       if (!XM.openSnoozePicker) return;
       XM.openSnoozePicker([d.id], {
@@ -4017,6 +4182,7 @@
       return;
     }
     if (action === 'unsnooze') {
+      if (!featureOn('snooze')) return;
       markLocalChange();
       try {
         await api('/api/messages/unsnooze', { method: 'POST', body: { ids: [d.id] } });
@@ -4030,11 +4196,13 @@
       return;
     }
     if (action === 'block-sender') {
+      if (!featureOn('sender_blocks')) return;
       closeReaderMenu();
       if (XM.openBlockSenderModal) XM.openBlockSenderModal(d);
       return;
     }
     if (action === 'toggle-mute') {
+      if (!featureOn('sender_blocks')) return;
       closeReaderMenu();
       if (!d.thread_key) { toast('这封邮件没有会话信息', 'info', 2400); return; }
       const next = !d.thread_muted;
@@ -4064,6 +4232,7 @@
       return;
     }
     if (action === 'allow-sender-images') {
+      if (!featureOn('privacy_images')) return;
       closeReaderMenu();
       if (!XM.setSenderImagesAllowed) return;
       try {
@@ -4077,6 +4246,7 @@
       return;
     }
     if (action === 'block-sender-images') {
+      if (!featureOn('privacy_images')) return;
       closeReaderMenu();
       if (!XM.setSenderImagesAllowed) return;
       try {
@@ -4245,10 +4415,12 @@
           }
           hideBulkMenu();
           if (action === 'manage-labels') {
+            if (!featureOn('labels')) return;
             if (XM.openSettings) XM.openSettings('organize');
             return;
           }
           if (action === 'snooze') {
+            if (!featureOn('snooze')) return;
             if (S.scopeAll) {
               toast('全选范围不支持稍后提醒，请取消全选后选择具体邮件', 'info', 3200);
               return;
@@ -4351,7 +4523,7 @@
       });
       let scrollLoadTimer = 0;
       listEl.addEventListener('scroll', () => {
-        if (S.view === 'files' || S.view === 'dashboard') return;
+        if (!isListLoadView()) return;
         if (scrollLoadTimer) clearTimeout(scrollLoadTimer);
         scrollLoadTimer = 0;
         if (S.listLoading || S.appending || S.items.length >= S.total) return;
@@ -4369,7 +4541,7 @@
       resetListScrollTracking(listEl);
       const updateListScrollChrome = () => {
         headerScrollRaf = 0;
-        if (S.view === 'files' || S.view === 'dashboard') return;
+        if (!isListLoadView()) return;
         const top = listEl.scrollTop;
         const delta = top - lastListScrollTop;
         if (top <= 28) {
@@ -4614,8 +4786,16 @@
         if (!e.target.closest || (!e.target.closest('.tb-more-wrap') && !e.target.closest('.reader-menu'))) closeReaderMenu();
       });
     }
-    if (XM.bindAttachmentCenter) XM.bindAttachmentCenter();
-    if (XM.bindDashboard) XM.bindDashboard();
+    const boundViews = new Set();
+    if (XM.views) {
+      XM.views.list().forEach((d) => {
+        if (!d || boundViews.has(d.key)) return;
+        boundViews.add(d.key);
+        if (d.hooks && typeof d.hooks.bind === 'function') d.hooks.bind();
+      });
+    }
+    if (!boundViews.has('files') && XM.bindAttachmentCenter) XM.bindAttachmentCenter();
+    if (!boundViews.has('dashboard') && XM.bindDashboard) XM.bindDashboard();
   }
   XM.bindApp = bindApp;
 
@@ -4660,7 +4840,8 @@
     const accounts = S.overview.accounts || [];
     if (p.has('view')) {
       const v = p.get('view') || '';
-      if (VIEWS[v]) S.view = v;
+      const known = VIEWS[v] || (XM.views && XM.views.get(v));
+      if (known && viewSidebarFeatureOk(v)) S.view = v;
     }
     if (S.view === 'folder') {
       const f = p.get('folder') || '';
@@ -4675,7 +4856,7 @@
     } else {
       S.folder = '';
       const a = p.get('account');
-      if (S.view !== 'dashboard' && a && /^\d+$/.test(a) && accounts.some((x) => Number(x.id) === Number(a))) S.accountId = Number(a);
+      if ((isListLoadView() || viewCaps().accountFilterKeep) && a && /^\d+$/.test(a) && accounts.some((x) => Number(x.id) === Number(a))) S.accountId = Number(a);
     }
     if (INBOX_VIEWS.has(S.view)) {
       const c = p.get('category') || '';
@@ -4684,28 +4865,25 @@
       S.category = '';
     }
     const q = p.get('q');
-    if (q && S.view !== 'files' && S.view !== 'dashboard') {
-      S.q = q.slice(0, 200);
-      const inp = $id('search-input');
-      if (inp) inp.value = S.q;
+    const urlHooks = currentViewDef().hooks || {};
+    if (isListLoadView()) {
+      if (q) {
+        S.q = q.slice(0, 200);
+        const inp = $id('search-input');
+        if (inp) inp.value = S.q;
+      }
+    } else if (typeof urlHooks.readUrl === 'function') {
+      urlHooks.readUrl(p);
+      if (viewCaps().listChrome === false) {
+        S.q = '';
+        const inp = $id('search-input');
+        if (inp) inp.value = '';
+      }
     }
-    if (S.view === 'files') {
-      S.q = '';
-      const inp = $id('search-input');
-      if (inp) inp.value = '';
-      const ac = S.attachCenter;
-      ac.q = (p.get('aq') || '').slice(0, 200);
-      const ak = (p.get('akind') || '').toLowerCase();
-      ac.kind = (XM.ATTACHMENT_KIND_KEYS && XM.ATTACHMENT_KIND_KEYS.has(ak)) ? ak : '';
-      const ay = Number(p.get('ayear') || 0);
-      const am = Number(p.get('amonth') || 0);
-      const yearOk = Number.isInteger(ay) && ay >= 1970 && ay <= 9999;
-      ac.year = yearOk ? ay : 0;
-      ac.month = (yearOk && Number.isInteger(am) && am >= 1 && am <= 12) ? am : 0;
-      if (ac.year) ac.expanded.add('y:' + ac.year);
-      if (ac.year && ac.month) ac.expanded.add('y:' + ac.year + ':m:' + ac.month);
+    if (XM.views && typeof XM.views.resolve === 'function' && !XM.views.resolve(S.view)) {
+      S.view = 'inbox';
     }
-    const labelParam = p.get('label');
+    const labelParam = featureOn('labels') ? p.get('label') : null;
     if (labelParam && /^\d+$/.test(labelParam)) {
       const lid = Number(labelParam);
       if ((S.labels || []).some((l) => Number(l.id) === lid)) {
@@ -4724,7 +4902,7 @@
     }
     const m = p.get('m');
     if (m && /^\d+$/.test(m)) {
-      if (S.view === 'dashboard') {
+      if (viewCaps().readerPane === 'hidden') {
         S.view = 'all';
         S.folder = '';
         S.category = '';
@@ -4743,18 +4921,16 @@
       if (S.accountId != null) p.set('account', String(S.accountId));
       if (S.view === 'folder' && S.folder) p.set('folder', S.folder);
       if (S.category) p.set('category', S.category);
-      if (S.view === 'files') {
-        const ac = S.attachCenter || {};
-        if (ac.q) p.set('aq', ac.q);
-        if (ac.kind) p.set('akind', ac.kind);
-        if (ac.year) p.set('ayear', String(ac.year));
-        if (ac.year && ac.month) p.set('amonth', String(ac.month));
+      if (!isListLoadView()) {
+        const syncHooks = currentViewDef().hooks || {};
+        if (typeof syncHooks.writeUrl === 'function') syncHooks.writeUrl(p);
+        else if (S.q) p.set('q', S.q);
       } else if (S.q) {
         p.set('q', S.q);
       }
-      if (S.viewId) p.set('vid', String(S.viewId));
-      else if (S.labelId) p.set('label', String(S.labelId));
-      if (S.selectedId != null && !mobileReading() && S.view !== 'dashboard') p.set('m', String(S.selectedId));
+      if (S.viewId && featureOn('views')) p.set('vid', String(S.viewId));
+      else if (S.labelId && featureOn('labels')) p.set('label', String(S.labelId));
+      if (S.selectedId != null && !mobileReading() && viewCaps().readerPane !== 'hidden') p.set('m', String(S.selectedId));
       const qs = p.toString();
       const next = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
       const cur = window.location.pathname + window.location.search + window.location.hash;
@@ -4763,7 +4939,7 @@
   }
   XM.syncUrlState = syncUrlState;
 
-  XM.onAppReady = async function () {
+  const _onAppReadyImpl = async function () {
     if (XM.syncLabelsFromOverview) XM.syncLabelsFromOverview(S.overview);
     applyUrlState();
     if (XM.restoreSavedViewFromUrl) XM.restoreSavedViewFromUrl();
@@ -4781,7 +4957,7 @@
     }
   };
 
-  XM.onOverviewUpdated = async function (info) {
+  const _onOverviewUpdatedImpl = async function (info) {
     if (info && info.ov && XM.syncLabelsFromOverview) XM.syncLabelsFromOverview(info.ov);
     let needReload = false;
     const oldLabelId = S.labelId != null ? Number(S.labelId) : null;
@@ -4815,11 +4991,35 @@
     if (S.settingsOpen && S.settingsTab === 'accounts' && XM.refreshSettingsAccounts) XM.refreshSettingsAccounts();
   };
 
-  XM.flushListRefresh = async function () {
+  const _flushListRefreshImpl = async function () {
     if (!S.pendingListRefresh) return;
     S.pendingListRefresh = false;
     await refreshLoaded();
   };
+
+  XM.events.on('capabilities:changed', () => {
+    if (S.view !== 'inbox' && !viewSidebarFeatureOk(S.view) && !(S.view === 'folder' || S.view === 'all')) {
+      enterViewByKey('inbox', {});
+    }
+    if (S.labelId && !featureOn('labels')) {
+      S.labelId = null;
+      S.filters = (S.filters || []).filter((f) => !(f.field === 'label'));
+      if (S.view === 'all') S.view = 'inbox';
+    }
+    if (S.viewId && !featureOn('views')) {
+      S.viewId = null;
+      S.filters = [];
+      if (S.view === 'all') S.view = 'inbox';
+    }
+    renderSidebar();
+    renderListHeader();
+    renderBulkBar();
+    renderReader();
+    syncUrlState();
+  });
+  XM.events.on('app:ready', _onAppReadyImpl);
+  XM.events.on('overview:updated', _onOverviewUpdatedImpl);
+  XM.events.on('list:flush', _flushListRefreshImpl);
 
   XM.openSidebar = openSidebar;
   XM.renderSidebar = renderSidebar;

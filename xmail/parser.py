@@ -617,6 +617,15 @@ def html_uses_colors(fragment: str) -> bool:
     return False
 
 
+def print_document_csp(allow: bool, nonce: str) -> str:
+    """打印页 CSP：内嵌 <meta> 与 HTTP 响应头共用同一模板。"""
+    img_src = "data: https: http:" if allow else "data:"
+    return (
+        f"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; "
+        f"script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+
+
 def render_email_document(fragment: str, allow_remote: bool = False, theme: str = "light") -> str:
     fragment = force_img_no_referrer(fragment)
     img_src = "data: https: http:" if allow_remote else "data:"

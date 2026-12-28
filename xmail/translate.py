@@ -157,6 +157,15 @@ def normalize_custom_endpoint(raw: str, protocol: str = DEFAULT_CUSTOM_PROTOCOL)
     except UnicodeError:
         raise TranslateError("接口地址主机名无效", 400, "translation_config") from None
     path = (parts.path or "").rstrip("/")
+    if protocol not in _ENDPOINT_SUFFIXES:
+        if not path:
+            path = "/"
+        path = quote(path, safe="/%:@!$&'()*+,;=-._~")
+        host_display = f"[{host}]" if ":" in host else host
+        default_port = 443 if scheme == "https" else 80
+        actual_port = port or default_port
+        authority = host_display if actual_port == default_port else f"{host_display}:{actual_port}"
+        return f"{scheme}://{authority}{path}"
     suffix = _ENDPOINT_SUFFIXES[protocol]
     other_suffix = next(
         value for key, value in _ENDPOINT_SUFFIXES.items() if key != protocol
@@ -915,3 +924,113 @@ def translate_html(
                 + html_lib.escape(str(suffix), quote=False) + str(trail)
             )
     return "".join(out), truncated
+
+def register_builtin_translation_providers() -> None:
+    """注册内置翻译协议（openai/anthropic）与平台（baidu/custom）。
+
+    重复调用幂等（已注册同名项时覆盖回内置定义），保证字典顺序与历史完全一致。
+    """
+    from . import translate_registry as reg
+
+    def _openai_client(svc, url, key, model, target_lang, protocol):
+        return OpenAICompatibleTranslator(
+            url, key, model, target_lang,
+            resolver=svc.net_resolver, connector=svc.net_connector, timeout=30.0,
+            min_interval=svc.translate_interval, sleep=svc.translate_sleep,
+        )
+
+    def _anthropic_client(svc, url, key, model, target_lang, protocol):
+        return AnthropicCompatibleTranslator(
+            url, key, model, target_lang,
+            resolver=svc.net_resolver, connector=svc.net_connector, timeout=30.0,
+            min_interval=svc.translate_interval, sleep=svc.translate_sleep,
+        )
+
+    # 顺序必须保持 openai 在前、anthropic 在后（CUSTOM_PROTOCOLS 顺序被测试精确断言）。
+    reg.register_protocol(
+        reg.ProtocolSpec("openai", "OpenAI 兼容", _openai_client, "/chat/completions"), replace=True
+    )
+    reg.register_protocol(
+        reg.ProtocolSpec("anthropic", "Anthropic 兼容", _anthropic_client, "/messages"), replace=True
+    )
+
+    from .domains.translation import (
+        _builtin_baidu_client,
+        _builtin_custom_client,
+        _builtin_entry_builder,
+        _builtin_saver,
+        _builtin_top_status,
+    )
+
+    baidu_fields = (
+        reg.FieldSpec(
+            name="app_id", label="APPID", input_type="text", dom_id="translation-app-id",
+            placeholder="例如 2026122600...", env_flag="app_id_from_env", env_var="XMAIL_BAIDU_APP_ID",
+        ),
+        reg.FieldSpec(
+            name="key", label="密钥", input_type="password", dom_id="translation-key",
+            clear_dom_id="translation-clear-key", placeholder="填写百度翻译密钥",
+            env_flag="key_from_env", env_var="XMAIL_BAIDU_KEY",
+        ),
+    )
+    custom_fields = (
+        reg.FieldSpec(
+            name="base_url", label="接口地址", input_type="text", dom_id="translation-base-url",
+            placeholder="https://api.deepseek.com/v1 或 https://api.anthropic.com",
+            env_flag="base_url_from_env", env_var="XMAIL_TRANSLATE_API_URL",
+        ),
+        reg.FieldSpec(
+            name="model", label="模型", input_type="text", dom_id="translation-model",
+            placeholder="deepseek-chat / claude-opus-5-5",
+            env_flag="model_from_env", env_var="XMAIL_TRANSLATE_MODEL",
+        ),
+        reg.FieldSpec(
+            name="key", label="API Key", input_type="password", dom_id="translation-custom-key",
+            clear_dom_id="translation-clear-key-custom", placeholder="可选 · 填写 API Key",
+            env_flag="key_from_env", env_var="XMAIL_TRANSLATE_API_KEY",
+            dead_env_flag="base_url_from_env",
+        ),
+    )
+    # 顺序必须保持 baidu 在前、custom 在后（PROVIDER_LABELS 顺序被测试精确断言）。
+    reg.register_provider(
+        reg.ProviderSpec(
+            id="baidu",
+            label="百度翻译",
+            help="在百度翻译开放平台创建「通用文本翻译」应用后，填写 APPID 与密钥。密钥加密保存，保存后不再回显。",
+            section_title="百度翻译",
+            fields=baidu_fields,
+            cache_hash_extra=False,
+            entry_builder=_builtin_entry_builder("baidu"),
+            saver=_builtin_saver("baidu"),
+            client_factory=_builtin_baidu_client,
+            quota_fn=None,
+        ),
+        replace=True,
+    )
+    reg.register_provider(
+        reg.ProviderSpec(
+            id="custom",
+            label="自选平台",
+            help=(
+                "填写任意 OpenAI 或 Anthropic 兼容翻译接口，例如 DeepSeek、通义千问兼容模式、硅基流动、"
+                "Anthropic 官方 API 或自建网关。OpenAI 兼容自动补全 /v1/chat/completions 并使用 Bearer 鉴权；"
+                "Anthropic 兼容自动补全 /v1/messages 并使用 x-api-key 与 anthropic-version 请求头。"
+                "公网接口建议使用 HTTPS 443；使用 HTTP 接口需由运维通过 XMAIL_NET_ALLOW_HOSTS / "
+                "XMAIL_NET_ALLOW_CIDRS 显式放行并填写端口（API Key 将明文传输，仅建议可信内网）。"
+                "密钥可留空用于无鉴权网关，加密保存且不再回显。"
+            ),
+            section_title="自选平台（OpenAI / Anthropic 兼容）",
+            fields=custom_fields,
+            has_protocol_select=True,
+            cache_hash_extra=True,
+            entry_builder=_builtin_entry_builder("custom"),
+            saver=_builtin_saver("custom"),
+            client_factory=_builtin_custom_client,
+            quota_fn=None,
+            top_status=_builtin_top_status,
+        ),
+        replace=True,
+    )
+
+
+register_builtin_translation_providers()

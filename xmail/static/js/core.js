@@ -15,6 +15,81 @@
     { key: 'promo', label: '推广' },
     { key: 'social', label: '社交' },
   ];
+
+  /* ---------- 多播事件总线与 9 个单槽钩子兼容桥 ---------- */
+  function createEventBus() {
+    const listeners = Object.create(null);
+    return {
+      on(name, fn) {
+        if (typeof fn !== 'function') return function () {};
+        const key = String(name || '');
+        if (!listeners[key]) listeners[key] = [];
+        if (listeners[key].indexOf(fn) < 0) listeners[key].push(fn);
+        const self = this;
+        return function () { self.off(key, fn); };
+      },
+      off(name, fn) {
+        const key = String(name || '');
+        const arr = listeners[key];
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      listeners(name) {
+        return (listeners[String(name || '')] || []).slice();
+      },
+      emit(name, payload) {
+        const key = String(name || '');
+        const arr = (listeners[key] || []).slice();
+        const results = [];
+        for (let i = 0; i < arr.length; i++) {
+          try {
+            results.push(arr[i](payload));
+          } catch (e) {
+            try { console.error('[XM.events] listener error on ' + key, e); } catch (_) { /* ignore */ }
+            results.push(undefined);
+          }
+        }
+        return results;
+      },
+      emitAsync(name, payload) {
+        const key = String(name || '');
+        const arr = (listeners[key] || []).slice();
+        const tasks = arr.map((fn) => {
+          try {
+            return Promise.resolve(fn(payload)).catch((e) => {
+              try { console.error('[XM.events] async listener error on ' + key, e); } catch (_) { /* ignore */ }
+              return undefined;
+            });
+          } catch (e) {
+            try { console.error('[XM.events] async listener error on ' + key, e); } catch (_) { /* ignore */ }
+            return Promise.resolve(undefined);
+          }
+        });
+        return Promise.all(tasks);
+      },
+    };
+  }
+  XM.createEventBus = createEventBus;
+  XM.events = XM.events || createEventBus();
+
+  // 默认属性槽 → 总线桥：保留 core.js 内既有 XM.onXxx 属性槽调用（测试可直接赋值覆盖槽），
+  // 默认实现派发到总线事件，允许多个模块同时订阅互不覆盖。
+  const DEFAULT_HOOK_SLOTS = {
+    onOverviewUpdated: function (info) { return XM.events.emitAsync('overview:updated', info); },
+    onTranslationEvent: function (msg) { return XM.events.emit('translation:event', msg); },
+    onAppReady: function () { return XM.events.emitAsync('app:ready'); },
+    flushListRefresh: function () { return XM.events.emitAsync('list:flush'); },
+    onThemeChanged: function (eff, id, prevEff) { return XM.events.emit('theme:changed', { eff: eff, id: id, prevEff: prevEff }); },
+    onSettingsThemeChanged: function (nextEff) { return XM.events.emit('settings:theme-changed', nextEff); },
+    onBlocksEvent: function (msg) { return XM.events.emit('blocks:event', msg); },
+    onPreferencesEvent: function (msg) { return XM.events.emit('preferences:event', msg); },
+    onSearchEvent: function (msg) { return XM.events.emit('search:event', msg); },
+  };
+  Object.keys(DEFAULT_HOOK_SLOTS).forEach((k) => {
+    if (typeof XM[k] !== 'function') XM[k] = DEFAULT_HOOK_SLOTS[k];
+  });
+
   const CAT_MAP = {};
   CATS.forEach((c) => { CAT_MAP[c.key] = c; });
 
@@ -200,6 +275,122 @@
   XM.CATS = CATS;
   XM.CAT_MAP = CAT_MAP;
   XM.VIEWS = VIEWS;
+
+  /* ---------- 功能开关（B7）与注册表可见性 ---------- */
+  function featureEnabled(key) {
+    if (!key) return true;
+    const caps = S.capabilities;
+    if (!caps || !caps.features) return true;
+    return caps.features[key] !== false;
+  }
+  XM.featureEnabled = featureEnabled;
+
+  function isVisibleDef(def) {
+    if (!def) return false;
+    if (def.feature && !featureEnabled(def.feature)) return false;
+    if (typeof def.visible === 'function') {
+      try { if (!def.visible()) return false; } catch (e) { return false; }
+    } else if (def.visible === false) {
+      return false;
+    }
+    return true;
+  }
+
+  /* ---------- 视图注册表 XM.views ---------- */
+  const VIEW_CAPS_DEFAULT = { listLoad: true, readerPane: 'message', listChrome: true, keyboardMail: true, accountFilterKeep: false };
+  const VIEW_LAYOUT_DEFAULT = { modeClass: '', appClass: '', containerId: '', ariaLabel: '' };
+  const _viewDefs = new Map();
+
+  function registerView(def) {
+    if (!def || !def.key || typeof def.key !== 'string') throw new Error('view manifest requires string key');
+    const key = def.key;
+    const prev = _viewDefs.get(key) || {};
+    const merged = Object.assign({}, prev, def, {
+      key,
+      caps: Object.assign({}, VIEW_CAPS_DEFAULT, prev.caps || {}, def.caps || {}),
+      layout: Object.assign({}, VIEW_LAYOUT_DEFAULT, prev.layout || {}, def.layout || {}),
+      sidebar: (def.sidebar !== undefined ? def.sidebar : (prev.sidebar || null)),
+      hooks: Object.assign({}, prev.hooks || {}, def.hooks || {}),
+      prefixes: (def.prefixes !== undefined ? def.prefixes : (prev.prefixes || [])),
+    });
+    if (merged.label === undefined) merged.label = prev.label || key;
+    if (merged.icon === undefined) merged.icon = prev.icon || 'mail';
+    if (merged.order === undefined) merged.order = prev.order !== undefined ? prev.order : 100;
+    if (!Object.prototype.hasOwnProperty.call(VIEWS, key)) VIEWS[key] = { label: merged.label, icon: merged.icon };
+    else {
+      if (def.label !== undefined) VIEWS[key].label = def.label;
+      if (def.icon !== undefined) VIEWS[key].icon = def.icon;
+    }
+    _viewDefs.set(key, merged);
+    return merged;
+  }
+
+  function getView(key) { return _viewDefs.get(key) || null; }
+  function hasView(key) { return _viewDefs.has(key); }
+
+  function resolveView(key) {
+    const k = String(key || '');
+    const exact = _viewDefs.get(k);
+    if (exact) return isVisibleDef(exact) ? exact : null;
+    let match = null;
+    _viewDefs.forEach((def) => {
+      if (match || !def.prefixes || !def.prefixes.length || !isVisibleDef(def)) return;
+      for (const p of def.prefixes) {
+        const prefix = typeof p === 'string' ? p : (p && p.prefix);
+        if (prefix && k.indexOf(prefix) === 0) {
+          match = Object.assign({}, def, { resolvedKey: k });
+          break;
+        }
+      }
+    });
+    return match;
+  }
+
+  function listViews() {
+    const out = [];
+    _viewDefs.forEach((def) => { if (isVisibleDef(def)) out.push(def); });
+    out.sort((a, b) => ((a.order || 0) - (b.order || 0)) || String(a.key).localeCompare(String(b.key)));
+    return out;
+  }
+
+  XM.views = {
+    register: registerView,
+    get: getView,
+    has: hasView,
+    resolve: resolveView,
+    list: listViews,
+  };
+
+  /* ---------- 设置 Tab 注册表 XM.settingsTabs ---------- */
+  const TAB_DEFAULTS = {
+    icon: 'info', order: 100, feature: '', visible: null,
+    load: null, render: null, onAction: null, onInput: null, onChange: null, onKeydown: null,
+  };
+  const _settingTabDefs = new Map();
+
+  function registerSettingsTab(def) {
+    if (!def || !def.key || typeof def.key !== 'string') throw new Error('settings tab requires string key');
+    const prev = _settingTabDefs.get(def.key) || {};
+    const merged = Object.assign({}, TAB_DEFAULTS, prev, def, { key: def.key });
+    _settingTabDefs.set(def.key, merged);
+    return merged;
+  }
+
+  function getSettingsTab(key) { return _settingTabDefs.get(key) || null; }
+
+  function listSettingsTabs() {
+    const out = [];
+    _settingTabDefs.forEach((def) => { if (isVisibleDef(def)) out.push(def); });
+    out.sort((a, b) => ((a.order || 0) - (b.order || 0)) || String(a.key).localeCompare(String(b.key)));
+    return out;
+  }
+
+  XM.settingsTabs = {
+    register: registerSettingsTab,
+    get: getSettingsTab,
+    list: listSettingsTabs,
+  };
+
   XM.ATTACHMENT_KINDS = ATTACHMENT_KINDS;
   XM.ATTACHMENT_KIND_KEYS = ATTACHMENT_KIND_KEYS;
 
@@ -462,12 +653,15 @@
     close.addEventListener('click', dismiss);
     div._dismiss = dismiss;
     root.appendChild(div);
+    timer = setTimeout(dismiss, ms || 3600);
+    div._timer = timer;
+    // 超限时立即移除最旧节点（_dismiss 延迟 230ms 才移除 DOM，放 while 里会死循环）
     while (root.children.length > 4) {
       const oldest = root.firstElementChild;
-      if (oldest && oldest._dismiss) oldest._dismiss();
-      else if (oldest) oldest.remove();
+      if (!oldest) break;
+      if (oldest._timer) clearTimeout(oldest._timer);
+      oldest.remove();
     }
-    timer = setTimeout(dismiss, ms || 3600);
   }
   XM.toast = toast;
 
@@ -1117,22 +1311,13 @@
         }
         if (Date.now() - S.localChangeAt < 1200) return;
         scheduleEventRefresh();
-      } else if (msg.scope === 'rules') {
-        if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && !S.settingsRuleProgress && XM.reloadSettingsRules) {
-          XM.reloadSettingsRules();
-        }
-        if (XM.onBlocksEvent) XM.onBlocksEvent();
       } else if (msg.scope === 'labels' || msg.scope === 'views') {
         if (Date.now() - S.localChangeAt >= 1200) scheduleEventRefresh();
         else if (XM.refreshLabelsViews) XM.refreshLabelsViews();
-      } else if (msg.scope === 'blocks') {
-        if (XM.onBlocksEvent) XM.onBlocksEvent();
-      } else if (msg.scope === 'preferences') {
-        if (XM.onPreferencesEvent) XM.onPreferencesEvent();
-      } else if (msg.scope === 'search') {
-        if (XM.onSearchEvent) XM.onSearchEvent();
-      } else if (msg.scope === 'translation') {
-        if (XM.onTranslationEvent) XM.onTranslationEvent(msg);
+        XM.events.emit('sse:' + msg.scope, msg);
+      } else if (msg.scope) {
+        // 非核心 scope 统一广播 sse:<scope>，订阅方（settings/governance/插件）各自响应，互不覆盖
+        XM.events.emit('sse:' + msg.scope, msg);
       }
     }
   }

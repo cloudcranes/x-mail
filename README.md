@@ -76,6 +76,7 @@ python app.py
 | `XMAIL_LOG_LEVEL` | `INFO` | 日志级别 |
 | `XMAIL_NET_ALLOW_HOSTS` | 空 | 出站网络护栏显式放行内网的精确域名列表（逗号分隔，以 `.` 开头表示后缀），仅由运维配置 |
 | `XMAIL_NET_ALLOW_CIDRS` | 空 | 出站网络护栏显式放行内网的 CIDR 网段列表（逗号分隔），仅由运维配置 |
+| `XMAIL_FEATURES_DISABLED` | 空 | 强制关闭的功能开关（逗号分隔）：`labels`、`views`、`rules_v2`、`sender_blocks`、`unsubscribe`、`snooze`、`privacy_images`、`translation`。关闭后对应 API 返回 403 `feature_disabled`、前端入口隐藏；环境变量禁用的项优先于数据库中的功能开关 |
 
 ## Docker 部署
 
@@ -195,8 +196,9 @@ xmail/
   imap_utf7.py          IMAP 修改版 UTF-7
   imap_client.py        IMAP 连接、文件夹发现、拉取与操作
   smtp_client.py        SMTP 发信
-  oauth.py              Google / Microsoft OAuth2
-  translate.py          翻译平台抽象、百度与 OpenAI / Anthropic 兼容 API 客户端、文本分块与错误映射
+  oauth.py              OAuth2 流程与客户端（PROVIDERS / OAUTH_META 注册表，内置 Google / Microsoft）
+  translate.py          翻译客户端实现、文本分块与错误映射（内置 baidu / custom 与 openai / anthropic 在此自注册）
+  translate_registry.py 翻译平台（ProviderSpec / FieldSpec）与接口协议（ProtocolSpec）进程内注册表
   parser.py             邮件解析、HTML 清洗、正文文档渲染
   meta.py               邮件元数据（Reply-To / 退订头）读取与旧邮件懒解析
   classifier.py         启发式分类与验证码提取
@@ -208,16 +210,167 @@ xmail/
   worker.py             单线程持久后台任务运行器（jobs 表与租约）
   events.py             进程内事件总线（SSE 推送）
   sync.py               后台同步引擎
-  service.py            业务服务层（账户、查询、操作、发信、附件、标签、视图、规则、退订、稍后提醒）
+  service.py            MailService 组合入口（仅 __init__ 与 _now），re-export ApiError、上传/压缩包上限与 patch 兼容符号
+  domains/              业务域 Mixin（accounts、overview、preferences、translation、labels_views、search_filter、
+                        messages、unsubscribe、actions、snooze、attachments、rules_blocks、uploads、compose、contacts；
+                        各 Mixin 共用同一 self，不写 __init__）
+  errors.py             ApiError(message, status=400, code='')
+  limits.py             上传、附件与 ZIP 大小上限常量
+  patch_compat.py       svc_global(name, fallback)：兼容测试对 xmail.service 模块级符号的 monkeypatch
+  router.py             声明式路由表 Route / Router / Ctx（公开白名单硬编码、统一鉴权与 Origin 校验、feature 开关守卫）
+  api/                  按域拆分的 HTTP 路由（core、rules、organize、accounts、messages、attachments、compose、settings），
+                        build_router() 组装默认 Router
   auth.py               访问密码会话与限速
-  server.py             HTTP 服务与 JSON API
+  server.py             HTTP 服务、Handler 基础能力（响应头/Cookie/静态文件/SSE）与 XMailApp（挂载 self.router）
   demo.py               演示数据
-  static/               前端（index.html、styles.css、icons.js、js/*.js，含 labels.js、search.js、governance.js）
+  static/               前端零构建原生 JS/CSS：
+                        icons.js        图标字典 + xmIcon.register / XM.registerIcon
+                        js/core.js      状态 S、工具函数、XM.events 多播总线与 XM.onXxx 兼容桥、XM.views、XM.settingsTabs、
+                                        XM.featureEnabled、SSE 分派（核心 scope 内建，其余广播 sse:<scope>）
+                        js/app.js       启动流程与全局键盘快捷键（按视图 caps.keyboardMail 守卫）
+                        js/mail.js      邮件主视图族 manifest、侧栏/列表/阅读器与弹窗外壳
+                        js/dashboard.js 数据看板（顶层 XM.views.register('dashboard') 自注册）
+                        js/attachments.js 附件中心（顶层 XM.views.register('files') 自注册）
+                        js/labels.js    标签与智能视图（注册 organize 设置 Tab）
+                        js/search.js / governance.js / compose.js / settings.js
 tests/                  离线测试与假 IMAP/SMTP 服务器
 Dockerfile              镜像构建（python:3.12-slim，非 root 运行，数据卷 /data）
 docker-compose.yml      自托管部署（ghcr.io/cloudcranes/x-mail）
 .github/workflows/ci.yml  测试 + 构建推送 GHCR
 ```
+
+
+## 进程内扩展点开发指南
+
+X-Mail 的「插件」指**源码树内的可插拔功能模块**（进程内注册表扩展，不是从外网动态下载执行 Python/JS 的沙箱）：
+
+- 坚持零第三方运行依赖（仅标准库 + `cryptography`）与前端零构建（IIFE + `window.XM`，不使用 ES modules / npm / 打包器）。
+- **不新增 `<script>` 文件与 `<script>` 标签**：现有 Node `vm` 前端测试按固定清单加载脚本；新前端模块在既有脚本文件内顶层注册即可。
+- **顶层 IIFE 不得有 DOM / `requestAnimationFrame` / `IntersectionObserver` 副作用**：只做函数声明、`XM.*` 导出与注册表写入。
+- **跨模块调用一律 `if (XM.xxx)` 守卫**：部分测试只加载部分脚本文件。
+- 进程内后端注册（新增 `app.router` 路由、`register_provider` / `register_protocol` / `register_oauth_provider`）需在**应用启动前（进程 import 阶段或启动脚本里）完成**，对当前进程生效；DB 迁移由 `db.py` 统一管理，扩展代码不写 `user_version`。
+
+### 1. 后端路由扩展 `xmail/router.py` 与 `app.router`
+
+```python
+# app 为 xmail.server.XMailApp 实例（启动 HTTP 服务前调用）
+from xmail.errors import ApiError
+
+def list_items(ctx, group_id):
+    # ctx.svc 是 MailService；ctx.qs / ctx.q1(key, default) 读 query；ctx._read_json() 读请求体
+    ctx.json({"group": int(group_id), "items": []})
+
+def create_item(ctx, group_id):
+    body = ctx._read_json()
+    ctx.json({"group": int(group_id), "name": body.get("name", "")}, status=201)
+
+app.router.add("GET", r"/api/ext/groups/(\d+)/items", list_items)
+app.router.add("POST", r"/api/ext/groups/(\d+)/items", create_item, feature="my_feature")
+```
+
+- 未登录访问业务路由返回 **401**；写方法（`POST/PATCH/PUT/DELETE`）自动先过 `_check_origin()`（跨站 **403**），无需 handler 自己校验。
+- `feature="my_feature"`：仅当 `ctx.svc.feature_enabled(feature)` 为 False 时返回 403 `code=feature_disabled`。
+- `auth=False` 被硬编码限制在 4 个公开白名单（`/api/health`、`/api/auth/status`、`/api/auth/login`、`/api/oauth/callback`），其余传 `auth=False` 抛 `ValueError`——插件无法绕过登录。
+- 重复注册同一 `(method, pattern)` 抛 `ValueError`，显式 `replace=True` 才可覆盖；HTTP 方法不匹配落 404（非 405）。
+- 给 `MailService` 加跨域共用的公开业务方法：写到 `xmail/domains/` 对应 Mixin 文件里（普通方法即可被 `MailService` 继承；不要覆盖同名方法，也不要在 Mixin 里写 `__init__`）。新模块函数若需兼容测试 `monkeypatch.setattr("xmail.service.XXX", ...)`，用 `from xmail.patch_compat import svc_global` 在函数开头读取 `svc_global("XXX", 本地默认值)`。
+
+### 2. 翻译平台与协议 `xmail/translate_registry.py`
+
+```python
+from xmail.errors import ApiError
+from xmail.translate_registry import FieldSpec, ProviderSpec, register_provider, register_protocol
+
+# 1) 可选：给自选平台（custom）新增一种接口协议（出现在「接口协议」下拉中）
+register_protocol(ProtocolSpec(id="myproto", label="My 协议", client_factory=make_proto_client))
+
+# 2) 新增并列翻译平台（出现在「邮件翻译」平台下拉与 schemas 中，前端自动按字段渲染表单）
+register_provider(ProviderSpec(
+    id="mytrans",
+    label="我的翻译",
+    help="说明文案",
+    fields=(
+        FieldSpec(name="app_id", label="App ID", dom_id="translation-mytrans-app-id"),
+        FieldSpec(name="api_key", label="API Key", input_type="password",
+                  dom_id="translation-mytrans-key", clear_dom_id="translation-mytrans-clear-key"),
+    ),
+    entry_builder=build_entry,      # (svc, include_app_id) -> dict，含 configured / has_key / app_id 等展示字段
+    saver=save_credentials,         # (svc, data, protocol, current_protocol) -> None，失败抛 ApiError
+    client_factory=make_translator, # (svc, target_lang) -> translator（须实现 translate_lines/translate）
+    quota_fn=lambda cfg: 100000,    # 可选：月度字符额度基准
+))
+```
+
+- 回调签名固定为：`entry_builder(svc, include_app_id)`、`saver(svc, data, protocol, current_protocol)`、`client_factory(svc, target_lang)`、`ProtocolSpec.client_factory(svc, url, key, model, target_lang, protocol)`。
+- 注册时同步写入 `translate.PROVIDER_LABELS` / `translate.CUSTOM_PROTOCOLS`，`translation_status()` 自动把新平台放进 `providers` 与 `schemas`（内置 `baidu`/`custom` 在前、新平台按注册顺序追加）。前端有 `schemas` 时按 `FieldSpec` 自动渲染输入框（`input_type="password"` 留空表示不修改、勾选 `clear_dom_id` 清除；非内置平台提交时由前端按 schema 组装 payload），**保存逻辑始终由 `saver` 决定**。测试后清理用 `unregister_provider(id)` / `unregister_protocol(id)`（内置项不可注销）。
+- 出站 HTTP 必须复用 `xmail.translate` / `xmail.net_guard` 的护栏（禁止绕过 SSRF 校验直连内网）。
+
+### 3. OAuth 提供方 `xmail/oauth.py`
+
+```python
+from xmail.oauth import register_oauth_provider
+
+register_oauth_provider(
+    "myhub",
+    {
+        "label": "MyHub", "authorize_url": "https://hub.example/oauth/authorize",
+        "token_url": "https://hub.example/oauth/token", "scope": "mail.read mail.send",
+        "imap_host": "imap.hub.example", "imap_port": "993", "imap_security": "ssl",
+        "smtp_host": "smtp.hub.example", "smtp_port": "465", "smtp_security": "ssl",
+        "userinfo_url": "https://hub.example/oauth/me",
+    },
+    {
+        "account_provider_key": "myhub",      # 建账户时写入 accounts.provider
+        "config_id_attr": "myhub_client_id",  # Config 上的属性名（非内置键 config.py 会从 env_id 自动补）
+        "config_secret_attr": "myhub_client_secret",
+        "env_id": "XMAIL_MYHUB_CLIENT_ID", "env_secret": "XMAIL_MYHUB_CLIENT_SECRET",
+        "send_via_graph": False,              # True 时发信走 Graph（内置 Microsoft），False 走 SMTP
+    },
+)
+```
+
+- 设置页「授权登录」自动按 `status().providers` 的 key 渲染新卡片（无需改前端）；`Config.from_env` 会自动为非内置项从 `env_id` / `env_secret` 读取凭据（用 docker compose 部署时记得在 `environment:` 里透传该变量）。测试清理用 `unregister_oauth_provider(key)`（`google`/`microsoft` 不可注销）。
+
+### 4. 前端事件总线 `XM.events` 与 9 个兼容桥
+
+- `XM.events.on(name, fn)` 返回解绑函数 `off()`；`XM.events.off(name, fn)`；`XM.events.emit(name, payload)` 同步遍历监听器快照（单个监听器抛错不影响其余）；`await XM.events.emitAsync(name, payload)` 并发等待异步监听器。
+- 常用内建事件：`'app:ready'`、`'overview:updated'`、`'list:flush'`、`'theme:changed'`、`'settings:theme-changed'`、`'translation:event'`、`'capabilities:changed'`（功能开关变化）、`'sse:<scope>'`（服务端 SSE `change` 中非 `messages` 的 scope，如 `'sse:preferences'`、`'sse:rules'`、`'sse:myplugin'`）。
+- 9 个旧单槽钩子 `XM.onOverviewUpdated` / `XM.onAppReady` / `XM.flushListRefresh` / `XM.onThemeChanged` / `XM.onSettingsThemeChanged` / `XM.onTranslationEvent` / `XM.onBlocksEvent` / `XM.onPreferencesEvent` / `XM.onSearchEvent` 默认指向总线派发器：**新代码请用 `XM.events.on` 多播订阅，不要直接给 `XM.onXxx` 赋值**（直接赋值仍会覆盖默认派发器，仅保留给旧测试与外部兼容）。
+
+### 5. 前端视图 `XM.views` 与设置 Tab `XM.settingsTabs`、图标
+
+- 图标：`XM.registerIcon('rocket', '<path d="..."/>')`（传入 `<svg viewBox="0 0 24 24">` 内部片段，不含外层 `<svg>`），随后 `icon: 'rocket'` 即可在 manifest 中使用。
+
+```js
+// 注册一个自定义主区域视图（无需改 core.js / mail.js）
+XM.registerIcon && XM.registerIcon('kanban', '<rect x="4" y="4" width="5" height="16" rx="1"/><rect x="11" y="4" width="5" height="10" rx="1"/>');
+XM.views.register({
+  key: 'kanban', label: '看板扩展', icon: 'kanban', order: 15,
+  feature: '',                                  // 可选：绑定 XM.featureEnabled(key) 开关
+  sidebar: { group: 'main', order: 15, showCount: false }, // 省略则不进侧栏主导航（仍可 ?view=kanban 访问）
+  layout: { modeClass: 'kanban-mode', appClass: '', containerId: 'kanban-center', ariaLabel: '看板扩展' },
+  caps: { listLoad: false, readerPane: 'hidden', listChrome: false, keyboardMail: false },
+  hooks: {
+    load() { /* 拉取数据；listLoad:false 时不会请求 /api/messages */ },
+    renderHeader() { /* 渲染列表区头部 */ },
+    render() { /* readerPane:'external-list' 时渲染右侧列表；普通模式渲染到阅读器容器 */ },
+    bind() { /* 事件绑定，框架保证只调一次 */ },
+    readUrl(p) {}, writeUrl(p) {},
+    onEnter() {}, onExit() {},
+  },
+});
+```
+
+- 视图 `layout.containerId` 指向的元素需自行放进页面（或在 `hooks.load`/`bind` 里按需挂载容器）；`.list-pane` 上的 `modeClass` 与 `#app` 上的 `appClass` 由 `mail.js` 自动切换；无 `modeClass` 且 `caps.listChrome === false` 时自动加 `.custom-view-mode` 隐藏列表工具栏。
+- 设置 Tab：`XM.settingsTabs.register({ key: 'my-stats', label: '统计扩展', icon: 'chart', order: 45, render() { return '<div class="settings-pane">…</div>'; }, load({ initial }) {}, onAction(action, btn, id) { /* 处理 data-settings-action，返回 true 表示已消费 */ return false; }, onInput(target, e) {}, onChange(target, e) {}, onKeydown(e, root) {} })`。
+  - 同一 `key` 再次 `register` 为**按字段浅合并**（内置模块用此机制合并兜底 manifest）；`order` 决定排序，`feature` 与 `visible`（布尔或函数）决定可见性；当前 Tab 被功能开关隐藏时 `openSettings` / `capabilities:changed` 自动回退 `'accounts'`。
+  - 全局 `data-settings-action="close"`、遮罩关闭与左侧 tab 切换由 `settings.js` 统一处理，插件只需关心自己的 action。
+
+### 6. 功能启停开关（零 DB 迁移）
+
+- 8 个内建可开关键：`labels`、`views`、`rules_v2`、`sender_blocks`、`unsubscribe`、`snooze`、`privacy_images`、`translation`。
+- 运行时存于 `settings` 表 JSON 键 `feature_flags`（不新增列、不改 `SCHEMA_VERSION`/`user_version`），环境变量 `XMAIL_FEATURES_DISABLED`（逗号分隔）优先级最高且不可在页面覆盖。
+- HTTP：`GET /api/settings/features` 与 `PUT /api/settings/features` 返回 `{"features": {…8 键布尔…}}`；`PUT` 接受部分键更新（原子校验：含未知键或非布尔值整体 400，不落库），也兼容 `{"features": {...}}` 包装。状态变化经 `preferences` SSE 触发其它已打开页面调用 `loadCapabilities()` 并广播 `capabilities:changed`。
+- 关闭语义：对应后端 API 返回 403 `feature_disabled`；前端隐藏入口并回退非法 URL 视图/Tab；**`snooze` 关闭时已入队的到期提醒任务照常执行**；`privacy_images` 关闭只关掉发件人白名单管理，**远程图片拦截策略绝不因此放开**；后台存量规则 ingest 不受 `rules_v2` 开关影响。
 
 ## 已知限制
 

@@ -395,4 +395,23 @@
     root.addEventListener('click', handleDashboardClick);
   }
   XM.bindDashboard = bindDashboard;
+
+  if (XM.views && typeof XM.views.register === 'function') {
+    XM.views.register({
+      key: 'dashboard',
+      label: '看板',
+      icon: 'chart',
+      order: 5,
+      sidebar: { group: 'main', order: 5, showCount: false, separatorAfter: true },
+      layout: { modeClass: 'dashboard-mode', appClass: 'dashboard-mode', containerId: 'dashboard-center', ariaLabel: '看板' },
+      caps: { listLoad: false, readerPane: 'hidden', listChrome: false, keyboardMail: false, accountFilterKeep: false },
+      hooks: {
+        load: (opts) => loadDashboard(opts),
+        renderHeader: () => renderDashboardHeader(),
+        render: () => renderDashboard(),
+        bind: () => bindDashboard(),
+        onAccountFilter: () => 'inbox',
+      },
+    });
+  }
 })();

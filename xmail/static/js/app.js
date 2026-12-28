@@ -49,7 +49,8 @@
       XM.stepAttachmentPreview(delta);
       return;
     }
-    if (S.view === 'files' || S.view === 'dashboard') return;
+    const moveDef = (XM.views && XM.views.resolve(S.view)) || null;
+    if (moveDef && moveDef.caps && moveDef.caps.keyboardMail === false) return;
     if (XM.stepMessage) { XM.stepMessage(delta); return; }
     if (!S.items.length) return;
     const cur = selectedIndex();
@@ -135,7 +136,9 @@
     const onControl = e.target && e.target.closest && e.target.closest('button, a, [role="button"], [role="tab"]');
     if (onControl && (key === 'Enter' || key === ' ')) return;
 
-    if (S.view === 'dashboard' || S.view === 'files') {
+    const viewDef = (XM.views && XM.views.resolve(S.view)) || null;
+    const mailKeys = !viewDef || !viewDef.caps || viewDef.caps.keyboardMail !== false;
+    if (!mailKeys) {
       if (key === '?') { e.preventDefault(); if (XM.openHelp) XM.openHelp(); }
       else if (key === 'c') { e.preventDefault(); XM.openCompose('new'); }
       return;

@@ -1061,4 +1061,48 @@
   XM.attachmentNodeKey = nodeKeyOf;
   XM.parseAttachmentNodeKey = parseNodeKey;
   XM.attachmentNodeDateRange = nodeDateRange;
+
+  if (XM.views && typeof XM.views.register === 'function') {
+    XM.views.register({
+      key: 'files',
+      label: '附件中心',
+      icon: 'file',
+      order: 50,
+      sidebar: { group: 'main', order: 50, countKind: 'attachment_total', showCount: true },
+      layout: { modeClass: 'files-mode', appClass: '', containerId: 'attachment-center', ariaLabel: '附件中心' },
+      caps: { listLoad: false, readerPane: 'external-list', listChrome: false, keyboardMail: false, accountFilterKeep: true },
+      hooks: {
+        load: (opts) => loadAttachmentCenter(opts),
+        renderHeader: () => renderAttachmentCenterHeader(),
+        render: () => renderFilesPane(),
+        bind: () => bindAttachmentCenter(),
+        resetAccountScope: () => {
+          if (S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; }
+        },
+        readUrl: (p) => {
+          const acState = S.attachCenter;
+          if (!acState) return;
+          acState.q = (p.get('aq') || '').slice(0, 200);
+          const ak = (p.get('akind') || '').toLowerCase();
+          acState.kind = (XM.ATTACHMENT_KIND_KEYS && XM.ATTACHMENT_KIND_KEYS.has(ak)) ? ak : '';
+          const ay = Number(p.get('ayear') || 0);
+          const am = Number(p.get('amonth') || 0);
+          const yearOk = Number.isInteger(ay) && ay >= 1970 && ay <= 9999;
+          acState.year = yearOk ? ay : 0;
+          acState.month = (yearOk && Number.isInteger(am) && am >= 1 && am <= 12) ? am : 0;
+          if (acState.year && acState.expanded) {
+            acState.expanded.add('y:' + acState.year);
+            if (acState.month) acState.expanded.add('y:' + acState.year + ':m:' + acState.month);
+          }
+        },
+        writeUrl: (p) => {
+          const acState = S.attachCenter || {};
+          if (acState.q) p.set('aq', acState.q);
+          if (acState.kind) p.set('akind', acState.kind);
+          if (acState.year) p.set('ayear', String(acState.year));
+          if (acState.year && acState.month) p.set('amonth', String(acState.month));
+        },
+      },
+    });
+  }
 })();

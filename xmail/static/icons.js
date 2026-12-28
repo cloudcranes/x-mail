@@ -79,4 +79,14 @@
     const body = P[name] || P.info;
     return '<svg class="ic ' + (cls || '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
   };
+  window.xmIcon.register = function (name, svgInner) {
+    if (!name || typeof svgInner !== 'string') return false;
+    P[name] = svgInner;
+    return true;
+  };
+  window.xmIcon.has = function (name) {
+    return Object.prototype.hasOwnProperty.call(P, name);
+  };
+  window.XM = window.XM || {};
+  window.XM.registerIcon = window.xmIcon.register;
 })();

@@ -850,6 +850,17 @@ class SyncManager:
             self._sync_flags(imap, account_id, folder)
         return fetched
 
+    def run_folder_sync_now(
+        self, imap: Any, account_id: int, folder: str, initial_limit: int,
+        category_override: str | None, *, role: str = "inbox", scope: str = "background",
+        force_reconcile: bool = False, claim_null_uid: bool = False,
+    ) -> int:
+        """公开同步包装：供动作执行后立即同步单个文件夹，避免跨模块直调私有 _sync_folder。"""
+        return self._sync_folder(
+            imap, account_id, folder, initial_limit, category_override,
+            role=role, scope=scope, force_reconcile=force_reconcile, claim_null_uid=claim_null_uid,
+        )
+
     @staticmethod
     def _backfill_key(account_id: int, folder: str) -> str:
         return f"backfill_cursor.{int(account_id)}.{folder}"

@@ -43,10 +43,13 @@
 
   async function loadCapabilities() {
     try {
+      const prevFeatures = JSON.stringify((S.capabilities && S.capabilities.features) || null);
       const data = await api('/api/capabilities', { timeout: 8000 });
       S.capabilities = data;
       S.settingsCaps = data;
       S.settingsCapsError = '';
+      const nextFeatures = JSON.stringify((data && data.features) || null);
+      if (prevFeatures !== nextFeatures && XM.events) XM.events.emit('capabilities:changed', data);
       return data;
     } catch (e) {
       S.settingsCapsError = e.message || '加载能力信息失败';
@@ -78,22 +81,60 @@
   }
   XM.loadBlocks = loadBlocks;
 
-  XM.onPreferencesEvent = async function () {
-    if (S.localPrefsAt && Date.now() - S.localPrefsAt < 1200) return;
+  const _onPreferencesEventImpl = async function (msg) {
+    const capsJob = loadCapabilities();
+    // 功能开关写入仅发布 scope=preferences（无本地回声时间戳）；其余本地偏好回声仍保持 1200ms 抑制
+    const isFeatureFlagChange = !!(msg && msg.scope === 'preferences' && S.capabilities);
+    if (S.localPrefsAt && Date.now() - S.localPrefsAt < 1200 && !isFeatureFlagChange) { await capsJob; return; }
     const data = await loadPreferences();
+    await capsJob;
     if (data && S.settingsOpen && S.settingsTab === 'appearance' && XM.renderSettings) XM.renderSettings();
   };
 
-  XM.onSearchEvent = async function () {
+  const _onSearchEventImpl = async function () {
     await loadCapabilities();
     if (S.settingsOpen && S.settingsTab === 'appearance' && XM.renderSettings) XM.renderSettings();
   };
 
-  XM.onBlocksEvent = async function () {
+  const _onBlocksEventImpl = async function () {
     if (S.localBlocksAt && Date.now() - S.localBlocksAt < 1200) return;
     await loadBlocks();
     if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && XM.renderSettings) XM.renderSettings();
   };
+
+  // SSE 事件只由 sse:<scope> 驱动（core.js 广播），避免经默认槽重复触发；
+  // 同时订阅 blocks:event/preferences:event/search:event 供外部直接调用默认槽（向后兼容）。
+  let lastSseBlocksAt = 0;
+  let lastSsePrefsAt = 0;
+  let lastSseSearchAt = 0;
+  XM.events.on('sse:rules', function (msg) {
+    lastSseBlocksAt = Date.now();
+    _onBlocksEventImpl();
+  });
+  XM.events.on('sse:blocks', function (msg) {
+    lastSseBlocksAt = Date.now();
+    _onBlocksEventImpl();
+  });
+  XM.events.on('sse:preferences', function (msg) {
+    lastSsePrefsAt = Date.now();
+    _onPreferencesEventImpl(msg);
+  });
+  XM.events.on('sse:search', function (msg) {
+    lastSseSearchAt = Date.now();
+    _onSearchEventImpl();
+  });
+  XM.events.on('blocks:event', function () {
+    if (Date.now() - lastSseBlocksAt < 50) return;
+    _onBlocksEventImpl();
+  });
+  XM.events.on('preferences:event', function () {
+    if (Date.now() - lastSsePrefsAt < 50) return;
+    _onPreferencesEventImpl();
+  });
+  XM.events.on('search:event', function () {
+    if (Date.now() - lastSseSearchAt < 50) return;
+    _onSearchEventImpl();
+  });
 
   /* ---------- 稍后提醒 ---------- */
   function snoozePreset(key) {
@@ -139,6 +180,7 @@
   }
 
   function openSnoozePicker(ids, opts) {
+    if (XM.featureEnabled && !XM.featureEnabled('snooze')) return;
     opts = opts || {};
     ids = (ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
     if (!ids.length) { toast('请先选择邮件', 'info', 2200); return; }
@@ -235,6 +277,10 @@
 
   function snoozeBannerHtml(d) {
     if (!d || !d.snoozed_until) return '';
+    if (XM.featureEnabled && !XM.featureEnabled('snooze')) {
+      return '<div class="snooze-banner" role="status">' + I('clock', 'ic-sm') +
+        '<div class="snooze-banner-text"><strong>稍后提醒中</strong><span>将于 ' + esc(XM.fmtFull(d.snoozed_until)) + ' 回到收件箱</span></div></div>';
+    }
     return '<div class="snooze-banner" role="status">' + I('clock', 'ic-sm') +
       '<div class="snooze-banner-text"><strong>稍后提醒中</strong><span>将于 ' + esc(XM.fmtFull(d.snoozed_until)) + ' 回到收件箱</span></div>' +
       '<div class="snooze-banner-actions">' +
@@ -247,6 +293,7 @@
   /* ---------- 屏蔽发件人 ---------- */
   function openBlockSenderModal(d) {
     if (!d) return;
+    if (XM.featureEnabled && !XM.featureEnabled('sender_blocks')) return;
     const email = String(d.sender_email || '').trim().toLowerCase();
     if (!email || email.indexOf('@') < 1) { toast('该邮件没有有效的发件地址', 'info', 2400); return; }
     const domain = email.split('@').pop();
@@ -341,6 +388,7 @@
   }
 
   function unsubscribeBarHtml(d) {
+    if (XM.featureEnabled && !XM.featureEnabled('unsubscribe')) return '';
     const u = d && d.unsubscribe;
     if (!u) return '';
     let oneClickHost = '';
@@ -380,6 +428,7 @@
   XM.unsubscribeBarHtml = unsubscribeBarHtml;
 
   async function handleUnsubscribeAction(d, method) {
+    if (XM.featureEnabled && !XM.featureEnabled('unsubscribe')) return;
     if (!d) return;
     if (method === 'mailto') {
       const items = (d.unsubscribe && Array.isArray(d.unsubscribe.mailto)) ? d.unsubscribe.mailto : [];
@@ -432,6 +481,7 @@
   /* ---------- 远程图片隐私 ---------- */
   function privacyBannerHtml(d) {
     if (!d) return '';
+    const wlOn = !(XM.featureEnabled && !XM.featureEnabled('privacy_images'));
     const policy = (d.image_loading && d.image_loading.policy) || 'load';
     const sender = String((d.image_loading && d.image_loading.sender_email) || d.sender_email || '').trim().toLowerCase();
     const allowed = !!(d.image_loading && d.image_loading.sender_allowed);
@@ -443,8 +493,8 @@
         '，邮件不会自动连接外部服务器。' + (sender ? ('「始终允许」只针对完整邮箱地址 ' + esc(sender) + '，不针对显示名或整个域名。') : '') + '</span></div>' +
         '<div class="privacy-actions">' +
         '<button type="button" class="btn btn-primary btn-sm" data-reader-action="show-images-once">' + I('image', 'ic-sm') + '本次显示</button>' +
-        (sender && !allowed ? '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="allow-sender-images" title="始终允许 ' + esc(sender) + ' 的远程图片">始终允许此发件地址</button>' : '') +
-        (allowed ? '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="block-sender-images">移出图片白名单</button>' : '') +
+        (wlOn && sender && !allowed ? '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="allow-sender-images" title="始终允许 ' + esc(sender) + ' 的远程图片">始终允许此发件地址</button>' : '') +
+        (wlOn && allowed ? '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="block-sender-images">移出图片白名单</button>' : '') +
         '<button type="button" class="btn btn-ghost btn-sm" data-reader-action="open-privacy-settings">隐私设置</button>' +
         '</div></div>';
     }
@@ -453,14 +503,14 @@
         return '<div class="privacy-banner loaded" role="status">' + I('shield', 'ic-sm') +
           '<div class="privacy-text"><strong>已始终允许此发件地址的远程图片</strong><span>白名单只针对完整邮箱地址 ' + esc(sender) + '，不针对显示名或整个域名。</span></div>' +
           '<div class="privacy-actions">' +
-          '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="block-sender-images">移出图片白名单</button>' +
+          (wlOn ? '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="block-sender-images">移出图片白名单</button>' : '') +
           '<button type="button" class="btn btn-ghost btn-sm" data-reader-action="open-privacy-settings">隐私设置</button>' +
           '</div></div>';
       }
       return '<div class="privacy-banner loaded" role="status">' + I('eye', 'ic-sm') +
         '<div class="privacy-text"><strong>本次已显示远程图片</strong><span>此选择只保留在当前浏览器会话，不会写入永久白名单。</span></div>' +
         '<div class="privacy-actions">' +
-        '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="allow-sender-images" title="始终允许 ' + esc(sender) + ' 的远程图片">始终允许此发件地址</button>' +
+        (wlOn ? '<button type="button" class="btn btn-secondary btn-sm" data-reader-action="allow-sender-images" title="始终允许 ' + esc(sender) + ' 的远程图片">始终允许此发件地址</button>' : '') +
         '<button type="button" class="btn btn-ghost btn-sm" data-reader-action="open-privacy-settings">隐私设置</button>' +
         '</div></div>';
     }

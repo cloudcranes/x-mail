@@ -62,6 +62,112 @@ PROVIDERS: dict[str, dict[str, str]] = {
 }
 
 
+# OAuth 提供方扩展元数据：新增第三方 OAuth 服务商时经 register_oauth_provider 注册，
+# 无需修改 OAuthManager 或 MailService 的域名硬编码分支。
+OAUTH_META: dict[str, dict[str, Any]] = {
+    "google": {
+        "account_provider_key": "gmail",
+        "config_id_attr": "google_client_id",
+        "config_secret_attr": "google_client_secret",
+        "env_id": "XMAIL_GOOGLE_CLIENT_ID",
+        "env_secret": "XMAIL_GOOGLE_CLIENT_SECRET",
+        "extra_auth_params": {
+            "access_type": "offline",
+            "prompt": "consent",
+            "include_granted_scopes": "true",
+        },
+        "exchange_include_scope": False,
+        "refresh_include_scope": False,
+        "send_via_graph": False,
+        "password_hint": "应用专用密码",
+    },
+    "microsoft": {
+        "account_provider_key": "outlook",
+        "config_id_attr": "microsoft_client_id",
+        "config_secret_attr": "microsoft_client_secret",
+        "env_id": "XMAIL_MICROSOFT_CLIENT_ID",
+        "env_secret": "XMAIL_MICROSOFT_CLIENT_SECRET",
+        "extra_auth_params": {},
+        "exchange_include_scope": True,
+        "refresh_include_scope": True,
+        "send_via_graph": True,
+        "password_hint": "授权码 / 密码",
+    },
+}
+
+
+def _normalize_oauth_meta(key: str, meta: dict[str, Any] | None) -> dict[str, Any]:
+    m = dict(meta or {})
+    return {
+        "account_provider_key": str(m.get("account_provider_key") or f"{key}").strip().lower(),
+        "config_id_attr": str(m.get("config_id_attr") or f"{key}_client_id"),
+        "config_secret_attr": str(m.get("config_secret_attr") or f"{key}_client_secret"),
+        "env_id": str(m.get("env_id") or f"XMAIL_{key.upper()}_CLIENT_ID"),
+        "env_secret": str(m.get("env_secret") or f"XMAIL_{key.upper()}_CLIENT_SECRET"),
+        "extra_auth_params": dict(m.get("extra_auth_params") or {}),
+        "exchange_include_scope": bool(m.get("exchange_include_scope", False)),
+        "refresh_include_scope": bool(m.get("refresh_include_scope", False)),
+        "send_via_graph": bool(m.get("send_via_graph", False)),
+        "password_hint": str(m.get("password_hint") or "授权码 / 密码"),
+    }
+
+
+def register_oauth_provider(
+    key: str, info: dict[str, str], meta: dict[str, Any] | None = None, *, replace: bool = False
+) -> None:
+    """注册新的 OAuth 提供方（同步写入 PROVIDERS 与 OAUTH_META）。
+
+    info 需包含 label/authorize_url/token_url/scope/imap_host/imap_port/imap_security/
+    smtp_host/smtp_port/smtp_security，可选 userinfo_url/authorize_scope/graph_scope/help。
+    """
+    code = str(key or "").strip().lower()
+    if not code or not code.isalnum() and "_" not in code:
+        raise ValueError(f"非法 OAuth 提供方标识: {key!r}")
+    if code in PROVIDERS and not replace:
+        raise ValueError(f"OAuth 提供方已注册: {code}")
+    normalized_info = dict(info or {})
+    normalized_info.setdefault("label", code)
+    normalized_info.setdefault("help", "")
+    PROVIDERS[code] = normalized_info
+    OAUTH_META[code] = _normalize_oauth_meta(code, meta)
+
+
+def unregister_oauth_provider(key: str) -> bool:
+    code = str(key or "").strip().lower()
+    if code in ("google", "microsoft"):
+        raise ValueError(f"内置 OAuth 提供方不可注销: {code}")
+    existed = code in PROVIDERS
+    PROVIDERS.pop(code, None)
+    OAUTH_META.pop(code, None)
+    return existed
+
+
+def oauth_meta_for(provider_key: str) -> dict[str, Any]:
+    code = str(provider_key or "").strip().lower()
+    if code in OAUTH_META:
+        return OAUTH_META[code]
+    return _normalize_oauth_meta(code, None)
+
+
+def oauth_meta_for_account_provider(account_provider: str) -> dict[str, Any]:
+    """根据 accounts.provider（如 gmail/outlook）反查 OAuth meta；非 OAuth 提供方返回空 dict。"""
+    code = str(account_provider or "").strip().lower()
+    for pkey, meta in OAUTH_META.items():
+        if meta.get("account_provider_key") == code:
+            return meta
+    if code in PROVIDERS:
+        return OAUTH_META.get(code) or _normalize_oauth_meta(code, None)
+    return {}
+
+
+def oauth_provider_key_for_account_provider(account_provider: str) -> str:
+    code = str(account_provider or "").strip().lower()
+    for pkey, meta in OAUTH_META.items():
+        if meta.get("account_provider_key") == code:
+            return pkey
+    return code
+
+
 def _http_post_form(url: str, data: dict[str, str]) -> dict[str, Any]:
     body = urllib.parse.urlencode(data).encode("utf-8")
     headers = {
@@ -136,8 +242,9 @@ class OAuthManager:
     # ---------- 应用凭据 ----------
     def credentials(self, provider: str) -> tuple[str, str]:
         p = PROVIDERS[provider]
-        env_id = getattr(self.config, f"{provider}_client_id", "") or ""
-        env_secret = getattr(self.config, f"{provider}_client_secret", "") or ""
+        meta = OAUTH_META.get(provider) or {}
+        env_id = getattr(self.config, meta.get("config_id_attr", f"{provider}_client_id"), "") or ""
+        env_secret = getattr(self.config, meta.get("config_secret_attr", f"{provider}_client_secret"), "") or ""
         client_id = env_id or self.db.get_meta(f"oauth.{provider}.client_id", "")
         secret = env_secret
         if not secret:
@@ -176,14 +283,21 @@ class OAuthManager:
         out: dict[str, Any] = {"public_url": self.public_url(), "redirect_uri": self.redirect_uri(origin), "providers": {}}
         for key, p in PROVIDERS.items():
             cid, secret = self.credentials(key)
-            out["providers"][key] = {
+            meta = OAUTH_META.get(key) or {}
+            item = {
                 "label": p["label"],
                 "configured": bool(cid and secret),
                 "client_id": cid,
                 "has_secret": bool(secret),
-                "from_env": bool(getattr(self.config, f"{key}_client_id", "") or getattr(self.config, f"{key}_client_secret", "")),
-                "help": p["help"],
+                "from_env": bool(
+                    getattr(self.config, meta.get("config_id_attr", f"{key}_client_id"), "")
+                    or getattr(self.config, meta.get("config_secret_attr", f"{key}_client_secret"), "")
+                ),
+                "help": p.get("help", ""),
             }
+            if key not in ("google", "microsoft"):
+                item["env_hint"] = f"{meta.get('env_id', '')} / {meta.get('env_secret', '')}".strip(" /")
+            out["providers"][key] = item
         return out
 
     # ---------- 授权流程 ----------
@@ -220,10 +334,9 @@ class OAuthManager:
             "state": state,
             "response_mode": "query",
         }
-        if provider == "google":
-            params["access_type"] = "offline"
-            params["prompt"] = "consent"
-            params["include_granted_scopes"] = "true"
+        extra_params = (OAUTH_META.get(provider) or {}).get("extra_auth_params")
+        if extra_params:
+            params.update(extra_params)
         if login_hint:
             params["login_hint"] = login_hint
         return p["authorize_url"] + "?" + urllib.parse.urlencode(params)
@@ -238,7 +351,7 @@ class OAuthManager:
             "redirect_uri": redirect_uri,
             "grant_type": "authorization_code",
         }
-        if provider == "microsoft":
+        if (OAUTH_META.get(provider) or {}).get("exchange_include_scope"):
             data["scope"] = p["scope"]
         tokens = _http_post_form(p["token_url"], data)
         if not tokens.get("access_token"):
@@ -254,7 +367,7 @@ class OAuthManager:
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         }
-        if provider == "microsoft":
+        if (OAUTH_META.get(provider) or {}).get("refresh_include_scope") or scope:
             data["scope"] = scope or p["scope"]
         tokens = _http_post_form(p["token_url"], data)
         if not tokens.get("access_token"):
@@ -286,7 +399,7 @@ class OAuthManager:
         account_id = int(account["id"])
         provider = account["provider"]
         if provider not in PROVIDERS:
-            provider = (MAIL_PROVIDERS.get(provider) or {}).get("oauth_provider", "")
+            provider = (MAIL_PROVIDERS.get(provider) or {}).get("oauth_provider", "") or oauth_provider_key_for_account_provider(provider)
         if provider not in PROVIDERS:
             raise OAuthError("该账户不是 OAuth 账户")
         scope = PROVIDERS[provider].get(scope_key, "") if scope_key else ""

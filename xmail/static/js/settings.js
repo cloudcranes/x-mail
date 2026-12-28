@@ -11,15 +11,15 @@
 
   const PW_TYPE = 'pass' + 'word';
 
-  const TABS = [
-    { key: 'accounts', label: '邮箱账户', icon: 'user' },
-    { key: 'rules', label: '过滤规则', icon: 'filter' },
-    { key: 'organize', label: '标签与视图', icon: 'tag' },
-    { key: 'translation', label: '邮件翻译', icon: 'languages' },
-    { key: 'appearance', label: '外观与偏好', icon: 'sun' },
-    { key: 'oauth', label: '授权登录', icon: 'key' },
-    { key: 'about', label: '关于', icon: 'info' },
-  ];
+  const TAB_META = {
+    accounts: { label: '邮箱账户', icon: 'user', order: 10 },
+    rules: { label: '过滤规则', icon: 'filter', order: 20 },
+    organize: { label: '标签与视图', icon: 'tag', order: 30 },
+    translation: { label: '邮件翻译', icon: 'languages', order: 40 },
+    appearance: { label: '外观与偏好', icon: 'sun', order: 50 },
+    oauth: { label: '授权登录', icon: 'key', order: 60 },
+    about: { label: '关于', icon: 'info', order: 70 },
+  };
 
   const SHORTCUTS = [
     ['J / K', '下一封 / 上一封'],
@@ -54,6 +54,28 @@
   let translationLoadSeq = 0;
   let translationProviderSwitchSeq = 0;
 
+  function settingsTabAvailable(key) {
+    const def = XM.settingsTabs && XM.settingsTabs.get(key);
+    if (!def) return false;
+    if (def.feature && XM.featureEnabled && !XM.featureEnabled(def.feature)) return false;
+    if (typeof def.visible === 'function') { try { return !!def.visible(); } catch (e) { return false; } }
+    if (def.visible === false) return false;
+    return true;
+  }
+
+  function resolveSettingsTabKey(key) {
+    const want = key || 'accounts';
+    if (settingsTabAvailable(want)) return want;
+    if (settingsTabAvailable('accounts')) return 'accounts';
+    const list = (XM.settingsTabs && XM.settingsTabs.list()) || [];
+    return list.length ? list[0].key : 'accounts';
+  }
+
+  function callTabLoad(def, initial) {
+    if (!def || typeof def.load !== 'function') return undefined;
+    return def.load({ initial: !!initial });
+  }
+
   function openSettings(tab) {
     if (S.modalType === 'compose') {
       if (XM.saveComposeDraftNow) XM.saveComposeDraftNow();
@@ -61,7 +83,7 @@
     }
     if (S.modalType === 'wizard') S.wizard = null;
     S.settingsOpen = true;
-    S.settingsTab = tab || 'accounts';
+    S.settingsTab = resolveSettingsTabKey(tab);
     S.settingsAccounts = null;
     S.settingsSig = '';
     S.settingsData = { oauth: null, loading: false, error: '' };
@@ -85,13 +107,8 @@
     settingsPaneTab = '';
     renderSettings({ forceShell: true });
     refreshSettingsAccounts();
-    let ready = null;
-    if (S.settingsTab === 'rules') ready = Promise.all([loadRules(), loadBlocksForPane()]);
-    if (S.settingsTab === 'organize' && XM.refreshLabelsViews) ready = Promise.resolve(XM.refreshLabelsViews());
-    if (S.settingsTab === 'translation') ready = loadTranslation();
-    if (S.settingsTab === 'appearance') ready = loadPrefsAndCapsForPane();
-    if (S.settingsTab === 'oauth') loadOAuth();
-    return ready;
+    const def = XM.settingsTabs && XM.settingsTabs.get(S.settingsTab);
+    return Promise.resolve(callTabLoad(def, true));
   }
   XM.openSettings = openSettings;
 
@@ -129,13 +146,9 @@
   function renderSettings(opts) {
     if (!S.settingsOpen) return;
     opts = opts || {};
+    const tabDef = (XM.settingsTabs && XM.settingsTabs.get(S.settingsTab)) || null;
     let body = '';
-    if (S.settingsTab === 'accounts') body = renderAccountsPane();
-    else if (S.settingsTab === 'rules') body = renderRulesPane();
-    else if (S.settingsTab === 'organize') body = XM.renderOrganizePane ? XM.renderOrganizePane() : '<div class="settings-pane"><h4>标签与视图</h4></div>';
-    else if (S.settingsTab === 'translation') body = renderTranslationPane();
-    else if (S.settingsTab === 'appearance') body = renderAppearancePane();
-    else if (S.settingsTab === 'oauth') body = renderOAuthPane();
+    if (tabDef && typeof tabDef.render === 'function') body = String(tabDef.render());
     else body = renderAboutPane();
 
     const root = $id('modal-root');
@@ -160,7 +173,8 @@
     }
 
     let tabs = '';
-    TABS.forEach((t) => {
+    const visibleTabs = (XM.settingsTabs && XM.settingsTabs.list()) || [];
+    visibleTabs.forEach((t) => {
       const active = S.settingsTab === t.key;
       tabs += '<button type="button" class="settings-tab' + (active ? ' active' : '') + '" data-settings-tab="' + t.key + '"' + (active ? ' aria-current="page"' : '') + '>' +
         I(t.icon, 'ic-sm') + '<span>' + esc(t.label) + '</span></button>';
@@ -674,13 +688,18 @@
       }
       body = html;
     }
+    const rOn = !XM.featureEnabled || XM.featureEnabled('rules_v2');
+    const bOn = !XM.featureEnabled || XM.featureEnabled('sender_blocks');
+    if (!rOn && bOn) {
+      return '<div class="settings-pane"><div class="settings-head-row"><div><h4>发件人屏蔽</h4></div></div>' + renderBlocksSectionHtml() + '</div>';
+    }
+    const newBtn = '<button type="button" class="btn btn-primary btn-sm" data-settings-action="rule-new"' + (S.settingsRuleEdit || S.settingsRuleProgress ? ' disabled' : '') + '>' + I('plus', 'ic-sm') + '新建规则</button></div>';
     return '<div class="settings-pane">' +
-      '<div class="settings-head-row"><div><h4>过滤规则</h4></div>' +
-      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="rule-new"' + (S.settingsRuleEdit || S.settingsRuleProgress ? ' disabled' : '') + '>' + I('plus', 'ic-sm') + '新建规则</button></div>' +
-      '<p class="lead">新邮件进入收件箱时，按从上到下的顺序匹配启用规则。每条规则可设置全部/任一条件，并组合分类、星标、已读、标签、不提醒与移动等动作；默认命中第一条后停止。「应用到现有邮件」只处理收件箱里的邮件，每批最多 200 封，可重复执行直到完成。</p>' +
-      (S.settingsRulesError && S.settingsRules ? '<div class="callout error" style="margin-bottom:10px">' + I('alert-circle') + '<div>' + esc(S.settingsRulesError) + '</div></div>' : '') +
-      body +
-      renderBlocksSectionHtml() +
+      '<div class="settings-head-row"><div><h4>过滤规则</h4></div>' + (rOn ? newBtn : '</div>') +
+      (rOn ? '<p class="lead">新邮件进入收件箱时，按从上到下的顺序匹配启用规则。每条规则可设置全部/任一条件，并组合分类、星标、已读、标签、不提醒与移动等动作；默认命中第一条后停止。「应用到现有邮件」只处理收件箱里的邮件，每批最多 200 封，可重复执行直到完成。</p>' : '') +
+      (rOn && S.settingsRulesError && S.settingsRules ? '<div class="callout error" style="margin-bottom:10px">' + I('alert-circle') + '<div>' + esc(S.settingsRulesError) + '</div></div>' : '') +
+      (rOn ? body : '') +
+      (bOn ? renderBlocksSectionHtml() : '') +
       '</div>';
   }
 
@@ -1119,7 +1138,7 @@
     }
     const o = d.oauth;
     let provHtml = '';
-    ['google', 'microsoft'].forEach((key) => {
+    Object.keys((o && o.providers) || {}).forEach((key) => {
       const p = (o.providers || {})[key];
       if (!p) return;
       const status = p.from_env
@@ -1128,7 +1147,8 @@
       const dis = p.from_env ? ' disabled' : '';
       let foot;
       if (p.from_env) {
-        foot = '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（XMAIL_GOOGLE_* / XMAIL_MICROSOFT_*），界面中的修改不会生效。</p>';
+        const envHint = p.env_hint || (key === 'google' ? 'XMAIL_GOOGLE_*' : (key === 'microsoft' ? 'XMAIL_MICROSOFT_*' : 'XMAIL_' + String(key).toUpperCase() + '_*'));
+        foot = '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（' + esc(envHint) + '），界面中的修改不会生效。</p>';
       } else {
         foot = '<div class="settings-actions-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">' +
           '<label class="check-line"><input type="checkbox" id="oauth-' + key + '-clear"> 清除已保存的密钥</label>' +
@@ -1216,9 +1236,10 @@
     const providers = Array.isArray(data.providers) ? data.providers : [];
     const b = providers.find((p) => p && p.id === 'baidu') || {};
     const c = providers.find((p) => p && p.id === 'custom') || {};
+    let extraDirty = false;
     const val = (id) => { const el = $id(id); return el ? String(el.value == null ? '' : el.value) : null; };
     const providerEl = $id('translation-provider');
-    if (providerEl && providerEl.value !== (data.provider === 'custom' ? 'custom' : 'baidu')) return true;
+    if (providerEl && providerEl.value !== String(data.provider || 'baidu')) return true;
     const langVal = val('translation-target-lang');
     if (langVal != null && langVal !== String(data.target_lang || '')) return true;
     const protoVal = val('translation-protocol');
@@ -1237,6 +1258,23 @@
       const el = $id(id);
       if (el && el.checked) return true;
     }
+    const schemas = Array.isArray(data.schemas) ? data.schemas : [];
+    const knownDomIds = { 'translation-app-id': 1, 'translation-base-url': 1, 'translation-model': 1, 'translation-key': 1, 'translation-custom-key': 1, 'translation-clear-key': 1, 'translation-clear-key-custom': 1 };
+    schemas.forEach((sc) => {
+      if (!sc || !sc.id) return;
+      const info = providers.find((p) => p && p.id === sc.id) || {};
+      (sc.fields || []).forEach((f) => {
+        if (!f || !f.dom_id || knownDomIds[f.dom_id]) return;
+        const el = $id(f.dom_id);
+        if (el && f.input_type === 'password' && String(el.value || '').trim()) extraDirty = true;
+        if (el && f.input_type !== 'password' && String(el.value == null ? '' : el.value).trim() !== String(info[f.name] != null ? info[f.name] : '').trim()) extraDirty = true;
+        if (f.clear_dom_id && !knownDomIds[f.clear_dom_id]) {
+          const c = $id(f.clear_dom_id);
+          if (c && c.checked) extraDirty = true;
+        }
+      });
+    });
+    if (extraDirty) return true;
     return false;
   }
 
@@ -1294,7 +1332,7 @@
     if (translationFormDirty()) return;
     loadTranslation(true);
   }
-  XM.onTranslationEvent = onTranslationEvent;
+  XM.events.on('translation:event', onTranslationEvent);
   XM.loadTranslation = loadTranslation;
 
   function renderTranslationPane() {
@@ -1308,7 +1346,7 @@
       return '<div class="settings-pane"><h4>邮件翻译</h4><p class="lead">正在加载翻译配置…</p>' +
         '<div class="reader-loading" style="padding:6px 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:70%"></div></div></div>';
     }
-    const activeProvider = data.provider === 'custom' ? 'custom' : 'baidu';
+    const activeProvider = String(data.provider || 'baidu');
     const providers = Array.isArray(data.providers) ? data.providers.filter((p) => p && p.id) : [];
     if (!providers.length) {
       providers.push(
@@ -1318,12 +1356,19 @@
     }
     const providerById = {};
     providers.forEach((p) => { providerById[p.id] = p; });
+    const schemas = Array.isArray(data.schemas) ? data.schemas : null;
+    const schemaById = {};
+    (schemas || []).forEach((sc) => { if (sc && sc.id) schemaById[sc.id] = sc; });
+    const defaultLabelFor = (pid) => (
+      pid === 'baidu' ? '百度翻译'
+        : (pid === 'custom' ? '自选平台' : ((schemaById[pid] && schemaById[pid].label) || data.provider_label || pid))
+    );
     const activeInfo = providerById[activeProvider] || {
       id: activeProvider,
-      label: activeProvider === 'custom' ? '自选平台' : '百度翻译',
+      label: defaultLabelFor(activeProvider),
       configured: false, has_key: false, from_env: false,
     };
-    const activeLabel = activeInfo.label || data.provider_label || (activeProvider === 'custom' ? '自选平台' : '百度翻译');
+    const activeLabel = activeInfo.label || data.provider_label || defaultLabelFor(activeProvider);
     const statusOf = (info) => {
       const item = info || {};
       return item.from_env
@@ -1347,6 +1392,36 @@
       '<p class="form-error" id="translation-provider-error" role="alert" hidden></p>' +
       '</div>';
 
+    const sectionsHtml = (schemas && schemas.length)
+      ? schemaProviderSectionsHtml(data, activeProvider, providerById, statusOf, clearFoot)
+      : legacyProviderSectionsHtml(data, activeProvider, providerById, statusOf, clearFoot);
+
+    let langOpts = '';
+    (data.languages || []).forEach((l) => {
+      const code = l && l.code ? String(l.code) : '';
+      if (!code) return;
+      langOpts += '<option value="' + esc(code) + '"' + (code === data.target_lang ? ' selected' : '') + '>' + esc((l && l.label) || code) + '</option>';
+    });
+    const usageHtml = '<div id="translation-usage-box">' + translationUsageInnerHtml(data) + '</div>';
+    return '<div class="settings-pane">' +
+      '<h4>邮件翻译</h4>' +
+      '<p class="lead">按需使用当前选择的翻译平台翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到所选平台；译文缓存保存在本机数据库。</p>' +
+      providerSelectHtml +
+      sectionsHtml +
+      '<div class="settings-oauth-section">' +
+      '<h5>' + I('languages', 'ic-sm') + ' 目标语言</h5>' +
+      '<p class="help">在阅读器点击「翻译」时，邮件主题与正文会翻译为所选语言。</p>' +
+      '<div class="settings-actions-row" style="align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap">' +
+      '<label class="field-stack" style="max-width:280px;flex:1 1 200px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
+      '</div>' +
+      '</div>' +
+      usageHtml +
+      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 <span id="translation-active-label">' + esc(activeLabel) + '</span>；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
+      '</div>';
+  }
+
+  function legacyProviderSectionsHtml(data, activeProvider, providerById, statusOf, clearFoot) {
     const b = providerById.baidu || {
       id: 'baidu', label: '百度翻译', configured: false, has_key: false, from_env: false, app_id: data.app_id || '',
     };
@@ -1375,7 +1450,7 @@
           { id: 'openai', label: 'OpenAI 兼容' },
           { id: 'anthropic', label: 'Anthropic 兼容' },
         ];
-    const activeProtocol = data.protocol === 'anthropic' ? 'anthropic' : 'openai';
+    const activeProtocol = data.protocol || 'openai';
     let protocolOpts = '';
     protocols.forEach((p) => {
       const id = p && p.id ? String(p.id) : '';
@@ -1415,37 +1490,80 @@
       clearFoot(c, 'translation-clear-key-custom') +
       '</div>';
 
-    let langOpts = '';
-    (data.languages || []).forEach((l) => {
-      const code = l && l.code ? String(l.code) : '';
-      if (!code) return;
-      langOpts += '<option value="' + esc(code) + '"' + (code === data.target_lang ? ' selected' : '') + '>' + esc((l && l.label) || code) + '</option>';
+    return baiduSection + customSection;
+  }
+
+  function schemaProviderSectionsHtml(data, activeProvider, providerById, statusOf, clearFoot) {
+    const schemas = Array.isArray(data.schemas) ? data.schemas : [];
+    const protocols = Array.isArray(data.protocols) && data.protocols.length
+      ? data.protocols
+      : [{ id: 'openai', label: 'OpenAI 兼容' }, { id: 'anthropic', label: 'Anthropic 兼容' }];
+    const activeProtocol = data.protocol || 'openai';
+    let html = '';
+    schemas.forEach((sc) => {
+      if (!sc || !sc.id) return;
+      const pid = String(sc.id);
+      const info = providerById[pid] || { id: pid, configured: false, has_key: false, from_env: false };
+      const title = sc.section_title || sc.label || pid;
+      html += '<div class="settings-oauth-section translation-provider-fields" data-provider="' + esc(pid) + '"' +
+        (activeProvider === pid ? '' : ' hidden') + '>' +
+        '<h5>' + I('languages', 'ic-sm') + ' ' + esc(title) + ' ' + statusOf(info) + '</h5>' +
+        (sc.help ? '<p class="help">' + esc(sc.help) + '</p>' : '');
+      const fields = Array.isArray(sc.fields) ? sc.fields : [];
+      const lockNotes = [];
+      let clearFootHtml = '';
+      const rows = [];
+      if (sc.has_protocol_select) {
+        let protocolOpts = '';
+        protocols.forEach((p) => {
+          const id = p && p.id ? String(p.id) : '';
+          if (!id) return;
+          protocolOpts += '<option value="' + esc(id) + '"' + (id === activeProtocol ? ' selected' : '') + '>' + esc((p && p.label) || id) + '</option>';
+        });
+        rows.push('<label class="field-stack"><span>接口协议</span><select class="input" id="translation-protocol"' + (data.protocol_from_env ? ' disabled' : '') + '>' + protocolOpts + '</select></label>');
+      }
+      fields.forEach((f) => {
+        if (!f || !f.name) return;
+        const domId = f.dom_id || ('translation-ext-' + f.name);
+        const locked = !!(f.env_flag && info[f.env_flag]);
+        const dead = !!(f.dead_env_flag && info[f.dead_env_flag]) && !locked;
+        const fallbackVal = (pid === data.provider && data[f.name] != null) ? data[f.name] : '';
+        const val = f.input_type === 'password' ? '' : (info[f.name] != null ? info[f.name] : fallbackVal);
+        const ph = f.placeholder || (f.input_type === 'password' ? (info.has_key ? '已保存 · 留空则保持不变' : '填写' + (f.label || f.name)) : '');
+        const inputHtml = f.input_type === 'password'
+          ? '<input class="input" id="' + esc(domId) + '" type="' + PW_TYPE + '" placeholder="' + esc(ph) + '" value="" autocomplete="new-' + PW_TYPE + '"' + ((locked || dead) ? ' disabled' : '') + '>'
+          : '<input class="input" id="' + esc(domId) + '" type="' + esc(f.input_type || 'text') + '" placeholder="' + esc(ph) + '" value="' + esc(val) + '" autocomplete="off" spellcheck="false"' + (locked ? ' disabled' : '') + '>';
+        rows.push('<label class="field-stack"><span>' + esc(f.label || f.name) + '</span>' + inputHtml + '</label>');
+        if (f.env_var && locked && lockNotes.indexOf(f.env_var) < 0) lockNotes.push(f.env_var);
+        if (f.input_type === 'password' && f.clear_dom_id) {
+          clearFootHtml += clearFoot(info, f.clear_dom_id);
+        }
+      });
+      for (let i = 0; i < rows.length; i += 2) {
+        html += '<div class="form-grid-2">' + rows[i] + (rows[i + 1] || '') + '</div>';
+      }
+      if (sc.has_protocol_select && data.protocol_from_env) {
+        html += '<p class="help" style="margin:10px 0 0">接口协议由环境变量 XMAIL_TRANSLATE_PROTOCOL 指定，不能在此修改。</p>';
+      }
+      if (lockNotes.length) {
+        html += '<p class="help" style="margin:10px 0 0">' + esc(lockNotes.join(' / ')) + ' 由服务器环境变量提供，对应输入框不可修改；其余字段仍可保存。</p>';
+      }
+      if (pid === 'custom' && info.base_url_from_env && !info.key_from_env) {
+        html += '<p class="help" style="margin:6px 0 0">接口地址由环境变量 XMAIL_TRANSLATE_API_URL 指定且未设置 XMAIL_TRANSLATE_API_KEY：本地保存的 API Key 不会发送到该地址。</p>';
+      }
+      html += clearFootHtml + '</div>';
     });
-    const usageHtml = '<div id="translation-usage-box">' + translationUsageInnerHtml(data) + '</div>';
-    return '<div class="settings-pane">' +
-      '<h4>邮件翻译</h4>' +
-      '<p class="lead">按需使用当前选择的翻译平台翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到所选平台；译文缓存保存在本机数据库。</p>' +
-      providerSelectHtml +
-      baiduSection +
-      customSection +
-      '<div class="settings-oauth-section">' +
-      '<h5>' + I('languages', 'ic-sm') + ' 目标语言</h5>' +
-      '<p class="help">在阅读器点击「翻译」时，邮件主题与正文会翻译为所选语言。</p>' +
-      '<div class="settings-actions-row" style="align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap">' +
-      '<label class="field-stack" style="max-width:280px;flex:1 1 200px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
-      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
-      '</div>' +
-      '</div>' +
-      usageHtml +
-      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 <span id="translation-active-label">' + esc(activeLabel) + '</span>；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
-      '</div>';
+    return html;
   }
 
   function translationUsageInnerHtml(data) {
-    const activeProvider = data.provider === 'custom' ? 'custom' : 'baidu';
+    const activeProvider = String(data.provider || 'baidu');
     const providers = Array.isArray(data.providers) ? data.providers : [];
+    const schemas = Array.isArray(data.schemas) ? data.schemas : [];
+    const sc = schemas.find((x) => x && x.id === activeProvider) || {};
     const activeInfo = providers.find((p) => p && p.id === activeProvider) || {};
-    const activeLabel = activeInfo.label || data.provider_label || (activeProvider === 'custom' ? '自选平台' : '百度翻译');
+    const fallbackLabel = activeProvider === 'baidu' ? '百度翻译' : (activeProvider === 'custom' ? '自选平台' : (sc.label || activeProvider));
+    const activeLabel = activeInfo.label || data.provider_label || fallbackLabel;
     const usage = data.usage || {};
     const fmtUsage = (value) => {
       const n = Number(value) || 0;
@@ -1497,10 +1615,10 @@
   function syncTranslationProviderFields() {
     const sel = $id('translation-provider');
     if (!sel) return;
-    const provider = sel.value === 'custom' ? 'custom' : 'baidu';
-    const pane = sel.closest ? sel.closest('.settings-pane') : null;
-    if (!pane) return;
-    pane.querySelectorAll('.translation-provider-fields').forEach((el) => {
+    const provider = sel.value || '';
+    const root = (sel.closest && sel.closest('.settings-pane')) || (typeof document !== 'undefined' ? document : null);
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll('.translation-provider-fields').forEach((el) => {
       el.hidden = el.dataset.provider !== provider;
     });
   }
@@ -1537,8 +1655,8 @@
   async function switchTranslationProvider(sel) {
     const data = S.settingsTranslation;
     if (!data || !sel) return;
-    const current = data.provider === 'custom' ? 'custom' : 'baidu';
-    const provider = sel.value === 'custom' ? 'custom' : 'baidu';
+    const current = String(data.provider || 'baidu');
+    const provider = String(sel.value || current);
     const errEl = $id('translation-provider-error');
     const showErr = (msg) => {
       if (errEl) { errEl.textContent = msg || ''; errEl.hidden = !msg; }
@@ -1552,7 +1670,7 @@
       const st = await api('/api/settings/translation', { method: 'PUT', body: { provider } });
       if (token !== translationProviderSwitchSeq) return;
       // 保留表单里尚未保存的输入，不整页重绘，只同步当前平台与用量来源
-      applyActiveTranslation(st, sel.value === 'custom' ? 'custom' : 'baidu');
+      applyActiveTranslation(st, String(sel.value || provider));
       toast('已切换翻译平台：' + (st.provider_label || provider), 'success', 2400);
     } catch (e) {
       if (token !== translationProviderSwitchSeq) return;
@@ -1574,9 +1692,9 @@
   async function saveTranslationSettings(btn) {
     const data = S.settingsTranslation;
     if (!data) return;
-    const prevProvider = data.provider === 'custom' ? 'custom' : 'baidu';
+    const prevProvider = String(data.provider || 'baidu');
     const providerEl = $id('translation-provider');
-    const provider = providerEl && providerEl.value === 'custom' ? 'custom' : 'baidu';
+    const provider = providerEl && providerEl.value ? String(providerEl.value) : prevProvider;
     const providers = Array.isArray(data.providers) ? data.providers : [];
     const providerInfo = providers.find((p) => p && p.id === provider) || {};
     const langEl = $id('translation-target-lang');
@@ -1657,6 +1775,11 @@
         if (key) payload.key = key;
         if (clear) payload.clear_key = true;
       }
+    } else {
+      const schema = (Array.isArray(data.schemas) ? data.schemas : []).find((sc) => sc && sc.id === provider);
+      const built = buildPayloadFromSchema(schema, providerInfo, protocol);
+      if (!built) return;
+      Object.assign(payload, built);
     }
     btn.disabled = true;
     translationLoadSeq += 1;
@@ -1681,12 +1804,47 @@
   }
   XM.saveTranslationSettings = saveTranslationSettings;
 
+  function buildPayloadFromSchema(schema, providerInfo, protocol) {
+    const payload = {};
+    if (!schema) return payload;
+    if (schema.has_protocol_select && protocol) payload.protocol = protocol;
+    const info = providerInfo || {};
+    const fields = Array.isArray(schema.fields) ? schema.fields : [];
+    for (const f of fields) {
+      if (!f || !f.name) continue;
+      const domId = f.dom_id || ('translation-ext-' + f.name);
+      const locked = !!(f.env_flag && info[f.env_flag]);
+      const dead = !!(f.dead_env_flag && info[f.dead_env_flag]) && !locked;
+      const el = $id(domId);
+      const rawVal = el ? String(el.value == null ? '' : el.value).trim() : '';
+      if (f.input_type === 'password') {
+        const clearEl = f.clear_dom_id ? $id(f.clear_dom_id) : null;
+        const clear = !!(clearEl && clearEl.checked);
+        if (locked || dead) continue;
+        if (clear && rawVal) { toast('不能同时填写新密钥和清除密钥', 'error', 3600); return null; }
+        if (rawVal) payload[f.name] = rawVal;
+        if (clear) payload['clear_' + f.name] = true;
+      } else {
+        if (locked) continue;
+        if (f.required && !rawVal) {
+          toast('请填写' + (f.label || f.name), 'error', 3600);
+          if (el && el.focus) el.focus();
+          return null;
+        }
+        if (rawVal || el) payload[f.name] = rawVal;
+      }
+    }
+    return payload;
+  }
+
+
   /* ---------- 外观与偏好 ---------- */
   function privacyPolicyLabel(policy) {
     return policy === 'block' ? '全部阻止' : (policy === 'prompt' ? '询问' : '始终加载');
   }
 
   function renderPrivacyCardHtml() {
+    if (XM.featureEnabled && !XM.featureEnabled('privacy_images')) return '';
     if (S.settingsPrefsError && !S.settingsPrefs) {
       return '<section class="pref-card" id="privacy-card">' +
         '<div class="pref-row"><div><div class="pref-title">远程图片隐私</div><div class="pref-desc">决定阅读邮件时是否自动加载外部图片。默认始终加载。</div></div><span class="pill-status err">加载失败</span></div>' +
@@ -1953,7 +2111,16 @@
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   }
-  XM.onSettingsThemeChanged = function () { updateThemeSeg(); };
+  XM.events.on('settings:theme-changed', function () { updateThemeSeg(); });
+  XM.events.on('sse:rules', function () {
+    if (S.settingsOpen && S.settingsTab === 'rules' && !S.settingsRuleEdit && !S.settingsRuleProgress && XM.reloadSettingsRules) {
+      XM.reloadSettingsRules();
+    }
+  });
+  XM.events.on('sse:translation', function (msg) {
+    // 走默认槽属性（保持单槽测试或外部覆盖可生效），默认槽再同步派发到总线恰好一次
+    if (XM.onTranslationEvent) XM.onTranslationEvent(msg);
+  });
 
   async function enableNotify(btn) {
     if (typeof Notification === 'undefined') return;
@@ -2024,6 +2191,7 @@
   function openRuleForSender(email) {
     const addr = String(email || '').trim();
     if (!addr) return;
+    if (XM.featureEnabled && !XM.featureEnabled('rules_v2')) return;
     const rulesReady = openSettings('rules');
     S.settingsRules = S.settingsRules || [];
     S.settingsRuleEdit = {
@@ -2073,9 +2241,246 @@
   }
 
   /* ---------- 事件 ---------- */
+  function refreshSettingsTab(key) {
+    if (key && key !== S.settingsTab) return false;
+    if (!S.settingsOpen) return false;
+    renderSettings();
+    return true;
+  }
+
+  function delegateTabHandler(hookName, args, matchCurrentTab) {
+    if (!XM.settingsTabs) return false;
+    const list = XM.settingsTabs.list();
+    for (const t of list) {
+      if (matchCurrentTab && t.key !== S.settingsTab) continue;
+      const fn = t[hookName];
+      if (typeof fn !== 'function') continue;
+      if (fn.apply(null, args) === true) return true;
+    }
+    return false;
+  }
+
+  let settingsBound = false;
+
+  function registerBuiltinSettingsTabs() {
+    if (!XM.settingsTabs) return;
+    const reg = (key, extra) => {
+      const meta = TAB_META[key];
+      if (key === 'organize' && XM.settingsTabs.get('organize')) return;
+      XM.settingsTabs.register(Object.assign({ key, label: meta.label, icon: meta.icon, order: meta.order }, extra || {}));
+    };
+
+    reg('accounts', {
+      render: () => renderAccountsPane(),
+      onAction: (action, btn, id) => {
+        if (action === 'add') { S.settingsOpen = false; if (XM.openWizard) XM.openWizard(); return true; }
+        if (action === 'sync') { settingsSync(btn, id); return true; }
+        if (action === 'edit') { settingsEdit(id); return true; }
+        if (action === 'toggle') { settingsToggle(btn, id); return true; }
+        if (action === 'delete') { settingsDelete(btn, id); return true; }
+        return false;
+      },
+    });
+
+    reg('rules', {
+      visible: () => !(XM.featureEnabled && !XM.featureEnabled('rules_v2')) || !(XM.featureEnabled && !XM.featureEnabled('sender_blocks')),
+      render: () => renderRulesPane(),
+      load: () => {
+        const jobs = [];
+        if (!XM.featureEnabled || XM.featureEnabled('rules_v2')) jobs.push(loadRules());
+        if (!XM.featureEnabled || XM.featureEnabled('sender_blocks')) jobs.push(loadBlocksForPane());
+        return Promise.all(jobs);
+      },
+      onAction: (action, btn, id) => {
+        const ruleAction = typeof action === 'string' && action.indexOf('rule-') === 0;
+        const blockAction = typeof action === 'string' && action.indexOf('block-') === 0 || action === 'blocks-reload';
+        if (ruleAction && !( !XM.featureEnabled || XM.featureEnabled('rules_v2') )) return true;
+        if (blockAction && !( !XM.featureEnabled || XM.featureEnabled('sender_blocks') )) return true;
+        if (action === 'rule-toggle') return true;
+        if (action === 'rule-new') { newRule(); return true; }
+        if (action === 'rule-edit') { editRule(id); return true; }
+        if (action === 'rule-cancel') { S.settingsRuleEdit = null; renderSettings(); return true; }
+        if (action === 'rule-save') { saveRule(btn, id); return true; }
+        if (action === 'rule-delete') { deleteRule(id); return true; }
+        if (action === 'rule-apply') { applyRule(id); return true; }
+        if (action === 'rule-cond-add') { addRuleCondRow(); return true; }
+        if (action === 'rule-cond-remove') { removeRuleRow(btn, 'cond'); return true; }
+        if (action === 'rule-act-add') { addRuleActRow(); return true; }
+        if (action === 'rule-act-remove') { removeRuleRow(btn, 'act'); return true; }
+        if (action === 'rule-preview') { previewRule(btn); return true; }
+        if (action === 'rule-priority-up') { moveRule(id, -1); return true; }
+        if (action === 'rule-priority-down') { moveRule(id, 1); return true; }
+        if (action === 'block-add') { addBlock(btn); return true; }
+        if (action === 'block-delete') { deleteBlock(btn, id); return true; }
+        if (action === 'blocks-reload') { reloadBlocks(); return true; }
+        return false;
+      },
+      onInput: (target) => {
+        if (target.closest && target.closest('#rule-form')) {
+          hideRuleError();
+          clearRulePreview();
+          return true;
+        }
+        if (target.closest && target.closest('#block-form')) { showBlockError(''); return true; }
+        return false;
+      },
+      onChange: (target) => {
+        if (target.closest && target.closest('#rule-form')) {
+          hideRuleError();
+          clearRulePreview();
+        }
+        if (target.dataset && target.dataset.settingsAction === 'rule-toggle') {
+          toggleRule(Number(target.dataset.id), target.checked);
+          return true;
+        }
+        if (target.id === 'rule-account') { onRuleAccountChange(); return true; }
+        if (target.classList && target.classList.contains('rule-cond-field')) {
+          refreshRuleCondRow(target.closest('[data-rule-cond]'));
+          return true;
+        }
+        if (target.classList && target.classList.contains('rule-act-type')) {
+          refreshRuleActRow(target.closest('[data-rule-act]'));
+          return true;
+        }
+        if (target.id === 'block-kind') {
+          const valEl = $id('block-value');
+          if (valEl) valEl.placeholder = target.value === 'domain' ? 'example.com' : 'name@example.com';
+          showBlockError('');
+          return true;
+        }
+        return false;
+      },
+      onKeydown: (e, root) => {
+        if (e.key !== 'Enter') return false;
+        if (e.target.id === 'block-value') {
+          e.preventDefault();
+          const btn = root.querySelector('[data-settings-action="block-add"]');
+          if (btn) addBlock(btn);
+          return true;
+        }
+        return false;
+      },
+    });
+
+    // 兜底 organize：未加载 labels.js 的环境仍保持该 Tab 存在与可点
+    reg('organize', {
+      render: () => (XM.renderOrganizePane ? XM.renderOrganizePane() : '<div class="settings-pane"><h4>标签与视图</h4></div>'),
+      load: () => (XM.refreshLabelsViews ? Promise.resolve(XM.refreshLabelsViews()) : null),
+      onAction: (action, btn) => {
+        if (typeof action === 'string' && action.indexOf('org-') === 0) {
+          if (XM.handleOrganizeAction) XM.handleOrganizeAction(btn);
+          return true;
+        }
+        return false;
+      },
+    });
+
+    reg('translation', {
+      feature: 'translation',
+      render: () => renderTranslationPane(),
+      load: () => loadTranslation(),
+      onAction: (action, btn) => {
+        if (action === 'translation-reload') { loadTranslation(true, { discardDirty: true }); return true; }
+        if (action === 'save-translation') { saveTranslationSettings(btn); return true; }
+        return false;
+      },
+      onChange: (target) => {
+        if (target.id === 'translation-provider') { switchTranslationProvider(target); return true; }
+        return false;
+      },
+    });
+
+    reg('appearance', {
+      render: () => renderAppearancePane(),
+      load: () => loadPrefsAndCapsForPane(),
+      onAction: (action, btn) => {
+        if ((action === 'privacy-policy' || action === 'allowlist-add' || action === 'allowlist-remove' || action === 'privacy-reload') && XM.featureEnabled && !XM.featureEnabled('privacy_images')) return true;
+        if (action === 'privacy-policy') { setPrivacyPolicy(btn, btn.dataset.policy || ''); return true; }
+        if (action === 'allowlist-add') { addAllowlistEmail(btn); return true; }
+        if (action === 'allowlist-remove') { removeAllowlistEmail(btn, btn.dataset.email || ''); return true; }
+        if (action === 'privacy-reload') { reloadPrivacyCard(); return true; }
+        if (action === 'search-reload') { reloadSearchCard(); return true; }
+        if (action === 'search-rebuild') { rebuildIndex(btn); return true; }
+        if (action === 'theme') { XM.applyTheme(btn.dataset.pref || 'auto'); return true; }
+        if (action === 'notify-enable') { enableNotify(btn); return true; }
+        if (action === 'save-signature') { saveSignature(btn); return true; }
+        return false;
+      },
+      onInput: (target) => {
+        if (target.id === 'allowlist-email') { showAllowlistError(''); return true; }
+        if (target.id !== 'pref-signature') return false;
+        const val = target.value.slice(0, 2000);
+        const hint = $id('pref-sig-hint');
+        if (hint) hint.textContent = val.length + ' / 2000 · 正在保存…';
+        sigPending = val;
+        clearTimeout(sigTimer);
+        sigTimer = setTimeout(flushSignatureSave, 450);
+        return true;
+      },
+      onChange: (target) => {
+        if (target.id === 'pref-notify') {
+          const on = target.checked;
+          XM.setNotifyPref(on);
+          if (on) {
+            const latest = S.overview && S.overview.latest_inbox;
+            if (latest) { try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); localStorage.setItem('xmail.notifyLastTs', String(latest.date_ts || 0)); } catch (ex) { /* ignore */ } }
+          }
+          XM.schedulePoll();
+          toast(on ? '已开启新邮件通知' : '已关闭新邮件通知', 'success', 1800);
+          return true;
+        }
+        if (target.id === 'pref-threads') {
+          const on = target.checked;
+          if (XM.applyThreadsPref) XM.applyThreadsPref(on);
+          toast(on ? '已开启会话聚合' : '已切换为单封显示', 'info', 1800);
+          return true;
+        }
+        return false;
+      },
+      onKeydown: (e, root) => {
+        if (e.key !== 'Enter' || e.target.id !== 'allowlist-email') return false;
+        e.preventDefault();
+        const btn = root.querySelector('[data-settings-action="allowlist-add"]');
+        if (btn) addAllowlistEmail(btn);
+        return true;
+      },
+    });
+
+    reg('oauth', {
+      render: () => renderOAuthPane(),
+      load: (opts) => {
+        if (opts.initial || !S.settingsData.oauth) loadOAuth();
+        return undefined;
+      },
+      onAction: (action, btn) => {
+        if (action === 'reload-oauth') { S.settingsData.error = ''; loadOAuth(); return true; }
+        if (action === 'copy-redirect') {
+          const o = S.settingsData.oauth;
+          if (o && o.redirect_uri) copyText(o.redirect_uri, '回调地址已复制');
+          return true;
+        }
+        if (action === 'save-public-url') { savePublicUrl(btn); return true; }
+        if (action === 'save-oauth') { saveOAuthProvider(btn.dataset.provider, btn); return true; }
+        return false;
+      },
+    });
+
+    reg('about', {
+      render: () => renderAboutPane(),
+      onAction: (action) => {
+        if (action === 'open-help') { openHelp(); return true; }
+        return false;
+      },
+    });
+  }
+
+  registerBuiltinSettingsTabs();
+
   function bindSettings() {
     const root = $id('modal-root');
-    if (!root) return;
+    if (!root || settingsBound || (root.dataset && root.dataset.settingsBound === '1')) return;
+    settingsBound = true;
+    if (root.dataset) root.dataset.settingsBound = '1';
     root.addEventListener('click', (e) => {
       if (S.modalType === 'help') {
         if ((e.target.classList && e.target.classList.contains('modal-backdrop')) || e.target.closest('[data-help-action="close"]')) closeHelp();
@@ -2086,7 +2491,7 @@
       const tabBtn = e.target.closest('[data-settings-tab]');
       if (tabBtn) {
         const tab = tabBtn.dataset.settingsTab;
-        if (tab === S.settingsTab) return;
+        if (tab === S.settingsTab || !settingsTabAvailable(tab)) return;
         flushSignatureSave();
         S.settingsTab = tab;
         S.settingsSig = '';
@@ -2095,151 +2500,43 @@
         S.settingsRuleProgressText = '';
         S.organizeError = '';
         renderSettings();
-        if (tab === 'oauth' && !S.settingsData.oauth) loadOAuth();
         if (tab === 'accounts') refreshSettingsAccounts();
-        if (tab === 'rules') { loadRules(); loadBlocksForPane(); }
-        if (tab === 'organize' && XM.refreshLabelsViews) XM.refreshLabelsViews();
-        if (tab === 'translation') loadTranslation();
-        if (tab === 'appearance') loadPrefsAndCapsForPane();
+        callTabLoad(XM.settingsTabs && XM.settingsTabs.get(S.settingsTab), false);
         return;
       }
       const btn = e.target.closest('[data-settings-action]');
       if (!btn) return;
       const action = btn.dataset.settingsAction;
-      if (action === 'rule-toggle') return;
-      if (action && action.startsWith('org-')) {
-        if (XM.handleOrganizeAction) XM.handleOrganizeAction(btn);
-        return;
-      }
-      const id = Number(btn.dataset.id || 0);
-      if (action === 'rule-new') { newRule(); return; }
-      if (action === 'rule-edit') { editRule(id); return; }
-      if (action === 'rule-cancel') { S.settingsRuleEdit = null; renderSettings(); return; }
-      if (action === 'rule-save') { saveRule(btn, id); return; }
-      if (action === 'rule-delete') { deleteRule(id); return; }
-      if (action === 'rule-apply') { applyRule(id); return; }
-      if (action === 'rule-cond-add') { addRuleCondRow(); return; }
-      if (action === 'rule-cond-remove') { removeRuleRow(btn, 'cond'); return; }
-      if (action === 'rule-act-add') { addRuleActRow(); return; }
-      if (action === 'rule-act-remove') { removeRuleRow(btn, 'act'); return; }
-      if (action === 'rule-preview') { previewRule(btn); return; }
-      if (action === 'rule-priority-up') { moveRule(id, -1); return; }
-      if (action === 'rule-priority-down') { moveRule(id, 1); return; }
-      if (action === 'block-add') { addBlock(btn); return; }
-      if (action === 'block-delete') { deleteBlock(btn, id); return; }
-      if (action === 'blocks-reload') { reloadBlocks(); return; }
-      if (action === 'privacy-policy') { setPrivacyPolicy(btn, btn.dataset.policy || ''); return; }
-      if (action === 'allowlist-add') { addAllowlistEmail(btn); return; }
-      if (action === 'allowlist-remove') { removeAllowlistEmail(btn, btn.dataset.email || ''); return; }
-      if (action === 'privacy-reload') { reloadPrivacyCard(); return; }
-      if (action === 'search-reload') { reloadSearchCard(); return; }
-      if (action === 'search-rebuild') { rebuildIndex(btn); return; }
-      if (action === 'translation-reload') { loadTranslation(true, { discardDirty: true }); return; }
-      if (action === 'save-translation') { saveTranslationSettings(btn); return; }
+      if (!action) return;
       if (action === 'close') { closeSettings(); return; }
-      if (action === 'add') { S.settingsOpen = false; XM.openWizard(); return; }
-      if (action === 'sync') { settingsSync(btn, id); return; }
-      if (action === 'edit') { settingsEdit(id); return; }
-      if (action === 'toggle') { settingsToggle(btn, id); return; }
-      if (action === 'delete') { settingsDelete(btn, id); return; }
-      if (action === 'reload-oauth') { S.settingsData.error = ''; loadOAuth(); return; }
-      if (action === 'copy-redirect') {
-        const o = S.settingsData.oauth;
-        if (o && o.redirect_uri) copyText(o.redirect_uri, '回调地址已复制');
-        return;
-      }
-      if (action === 'save-public-url') { savePublicUrl(btn); return; }
-      if (action === 'save-oauth') { saveOAuthProvider(btn.dataset.provider, btn); return; }
-      if (action === 'theme') { XM.applyTheme(btn.dataset.pref || 'auto'); return; }
-      if (action === 'notify-enable') { enableNotify(btn); return; }
-      if (action === 'save-signature') { saveSignature(btn); return; }
-      if (action === 'open-help') { openHelp(); return; }
+      const id = Number(btn.dataset.id || 0);
+      delegateTabHandler('onAction', [action, btn, id], false);
     });
     root.addEventListener('input', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
-      if (S.settingsTab === 'rules') {
-        if (e.target.closest && e.target.closest('#rule-form')) {
-          hideRuleError();
-          clearRulePreview();
-        }
-        if (e.target.closest && e.target.closest('#block-form')) showBlockError('');
-      }
-      if (e.target.id === 'allowlist-email') showAllowlistError('');
-      if (e.target.id !== 'pref-signature') return;
-      const val = e.target.value.slice(0, 2000);
-      const hint = $id('pref-sig-hint');
-      if (hint) hint.textContent = val.length + ' / 2000 · 正在保存…';
-      sigPending = val;
-      clearTimeout(sigTimer);
-      sigTimer = setTimeout(flushSignatureSave, 450);
+      delegateTabHandler('onInput', [e.target, e], true);
     });
     root.addEventListener('keydown', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
-      if (e.key !== 'Enter') return;
-      if (e.target.id === 'block-value') {
-        e.preventDefault();
-        const btn = root.querySelector('[data-settings-action="block-add"]');
-        if (btn) addBlock(btn);
-        return;
-      }
-      if (e.target.id === 'allowlist-email') {
-        e.preventDefault();
-        const btn = root.querySelector('[data-settings-action="allowlist-add"]');
-        if (btn) addAllowlistEmail(btn);
-      }
+      delegateTabHandler('onKeydown', [e, root], true);
     });
     window.addEventListener('beforeunload', flushSignatureSave);
     root.addEventListener('change', (e) => {
       if (S.modalType !== 'settings' || !e.target) return;
-      if (S.settingsTab === 'rules') {
-        if (e.target.closest && e.target.closest('#rule-form')) {
-          hideRuleError();
-          clearRulePreview();
-        }
-        if (e.target.dataset && e.target.dataset.settingsAction === 'rule-toggle') {
-          toggleRule(Number(e.target.dataset.id), e.target.checked);
-          return;
-        }
-        if (e.target.id === 'rule-account') { onRuleAccountChange(); return; }
-        if (e.target.classList && e.target.classList.contains('rule-cond-field')) {
-          refreshRuleCondRow(e.target.closest('[data-rule-cond]'));
-          return;
-        }
-        if (e.target.classList && e.target.classList.contains('rule-act-type')) {
-          refreshRuleActRow(e.target.closest('[data-rule-act]'));
-          return;
-        }
-        if (e.target.id === 'block-kind') {
-          const valEl = $id('block-value');
-          if (valEl) valEl.placeholder = e.target.value === 'domain' ? 'example.com' : 'name@example.com';
-          showBlockError('');
-          return;
-        }
-      }
-      if (e.target.id === 'translation-provider') {
-        switchTranslationProvider(e.target);
-        return;
-      }
-      if (e.target.id === 'pref-notify') {
-        const on = e.target.checked;
-        XM.setNotifyPref(on);
-        if (on) {
-          const latest = S.overview && S.overview.latest_inbox;
-          if (latest) { try { localStorage.setItem('xmail.notifyLastId', String(latest.id)); localStorage.setItem('xmail.notifyLastTs', String(latest.date_ts || 0)); } catch (ex) { /* ignore */ } }
-          XM.schedulePoll();
-        }
-        toast(on ? '已开启新邮件通知' : '已关闭新邮件通知', 'success', 1800);
-        return;
-      }
-      if (e.target.id === 'pref-threads') {
-        const on = e.target.checked;
-        if (XM.applyThreadsPref) XM.applyThreadsPref(on);
-        toast(on ? '已开启会话聚合' : '已切换为单封显示', 'info', 1800);
-      }
+      delegateTabHandler('onChange', [e.target, e], true);
     });
   }
 
+  if (XM.events && typeof XM.events.on === 'function') {
+    XM.events.on('capabilities:changed', () => {
+      if (!S.settingsOpen) return;
+      S.settingsTab = resolveSettingsTabKey(S.settingsTab);
+      // 可见 Tab 集合或当前 Tab 可能变化：forceShell 重建左侧导航
+      renderSettings({ forceShell: true });
+    });
+  }
   XM.renderSettings = renderSettings;
+  XM.refreshSettingsTab = refreshSettingsTab;
   XM.renderTranslationPane = renderTranslationPane;
   XM.bindSettings = bindSettings;
 })();

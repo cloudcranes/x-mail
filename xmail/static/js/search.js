@@ -187,7 +187,7 @@
   }
 
   function fieldOptionsHtml(current) {
-    return FIELD_DEFS.map((d) => '<option value="' + d.key + '"' + (d.key === current ? ' selected' : '') + '>' + esc(d.label) + '</option>').join('');
+    return FIELD_DEFS.filter((d) => d.key !== 'label' || !XM.featureEnabled || XM.featureEnabled('labels')).map((d) => '<option value="' + d.key + '"' + (d.key === current ? ' selected' : '') + '>' + esc(d.label) + '</option>').join('');
   }
   function opOptionsHtml(field, current) {
     const def = fieldDef(field);
@@ -274,7 +274,7 @@
       '<div class="filter-panel-actions">' +
       '<div class="filter-action-group">' +
       '<button type="button" class="btn btn-ghost btn-sm" data-filter-action="clear">' + I('trash', 'ic-sm') + '清除条件</button>' +
-      '<button type="button" class="btn btn-secondary btn-sm" data-filter-action="save-view">' + I('layers', 'ic-sm') + '保存为视图</button>' +
+      (!XM.featureEnabled || XM.featureEnabled('views') ? '<button type="button" class="btn btn-secondary btn-sm" data-filter-action="save-view">' + I('layers', 'ic-sm') + '保存为视图</button>' : '') +
       '</div>' +
       '<div class="filter-action-group filter-action-group-end">' +
       '<button type="button" class="btn btn-ghost btn-sm" data-filter-action="close">取消</button>' +
@@ -551,6 +551,7 @@
   }
 
   function saveCurrentAsView() {
+    if (XM.featureEnabled && !XM.featureEnabled('views')) return;
     const res = collectPanel();
     if (res.error) {
       showPanelError(res.error);
@@ -573,6 +574,7 @@
   }
 
   function prepareSavedView(view, opts) {
+    if (XM.featureEnabled && !XM.featureEnabled('views')) return;
     opts = opts || {};
     S.view = VALID_SCOPES.includes(view.scope) ? view.scope : 'inbox';
     S.folder = '';

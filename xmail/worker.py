@@ -132,7 +132,10 @@ class JobRunner:
         self._run_lock = threading.Lock()
 
     # ---------- 注册与时间 ----------
-    def register(self, kind: str, handler: JobHandler) -> None:
+    def register(self, kind: str, handler: JobHandler, *, replace: bool = False) -> None:
+        prev = self._handlers.get(kind)
+        if prev is not None and prev is not handler and not replace:
+            raise ValueError(f"任务类型已注册: {kind}")
         self._handlers[kind] = handler
 
     def now(self) -> int:

@@ -50,10 +50,15 @@
 
   async function refreshLabelsViews() {
     try {
-      const [l, v] = await Promise.all([api('/api/labels'), api('/api/views')]);
+      const lOn = organizeFeatureOn('labels');
+      const vOn = organizeFeatureOn('views');
+      const [l, v] = await Promise.all([
+        lOn ? api('/api/labels') : Promise.resolve(null),
+        vOn ? api('/api/views') : Promise.resolve(null),
+      ]);
       const sig = (a) => JSON.stringify(a || []);
-      const nextL = (l && l.labels) || [];
-      const nextV = (v && v.views) || [];
+      const nextL = lOn ? ((l && l.labels) || []) : [];
+      const nextV = vOn ? ((v && v.views) || []) : [];
       const changed = sig(nextL) !== sig(S.labels) || sig(nextV) !== sig(S.views);
       S.labels = nextL;
       S.views = nextV;
@@ -75,7 +80,7 @@
   /* ---------- 侧栏 ---------- */
   function labelSidebarHtml() {
     let html = '';
-    const ls = labels();
+    const ls = organizeFeatureOn('labels') ? labels() : [];
     if (ls.length) {
       html += '<div class="side-section"><span>标签</span><button type="button" data-side-action="manage-labels" aria-label="管理标签" title="管理标签">' + I('sliders', 'ic-sm') + '</button></div>';
       html += '<nav class="side-nav side-nav-labels" aria-label="标签">';
@@ -89,7 +94,7 @@
       });
       html += '</nav>';
     }
-    const vs = views();
+    const vs = organizeFeatureOn('views') ? views() : [];
     if (vs.length) {
       html += '<div class="side-section"><span>智能视图</span><button type="button" data-side-action="manage-views" aria-label="管理智能视图" title="管理智能视图">' + I('sliders', 'ic-sm') + '</button></div>';
       html += '<nav class="side-nav side-nav-views" aria-label="智能视图">';
@@ -109,6 +114,7 @@
 
   /* ---------- 标签展示 ---------- */
   function labelChipHtml(l, opts) {
+    if (!organizeFeatureOn('labels')) return '';
     opts = opts || {};
     const color = esc(l.color || '#5d7a6c');
     return '<span class="label-chip' + (opts.cls ? ' ' + opts.cls : '') + '"><i style="background:' + color + '"></i><span>' + esc(l.name) + '</span>' +
@@ -117,6 +123,7 @@
   }
 
   function itemLabelsHtml(item) {
+    if (!organizeFeatureOn('labels')) return '';
     const arr = (item && Array.isArray(item.labels)) ? item.labels : [];
     if (!arr.length) return '';
     return arr.slice(0, 2).map((l) => '<span class="row-label" title="标签：' + esc(l.name) + '"><i style="background:' + esc(l.color || '#5d7a6c') + '"></i>' + esc(l.name) + '</span>').join('') +
@@ -125,6 +132,7 @@
   XM.itemLabelsHtml = itemLabelsHtml;
 
   function readerLabelsHtml(d) {
+    if (!organizeFeatureOn('labels')) return '';
     const arr = (d && Array.isArray(d.labels)) ? d.labels : [];
     let html = '<div class="reader-labels" aria-label="邮件标签">';
     arr.forEach((l) => { html += labelChipHtml(l, { removable: true }); });
@@ -135,7 +143,12 @@
 
   function updateReaderLabelDom(d) {
     const box = document.querySelector('#reader-pane .reader-labels');
-    if (!box) return;
+    if (!box) {
+      if (!organizeFeatureOn('labels') && typeof document !== 'undefined' && document.querySelectorAll) {
+        document.querySelectorAll('#reader-pane .reader-labels').forEach((el) => { if (el.parentNode) el.parentNode.removeChild(el); });
+      }
+      return;
+    }
     const tmp = document.createElement('div');
     tmp.innerHTML = readerLabelsHtml(d);
     if (tmp.firstElementChild) box.replaceWith(tmp.firstElementChild);
@@ -144,6 +157,7 @@
 
   /* ---------- 标签选择弹窗 ---------- */
   function openLabelPicker(ids, opts) {
+    if (!organizeFeatureOn('labels')) return;
     opts = opts || {};
     ids = (ids || []).map(Number).filter((n) => !Number.isNaN(n));
     if (!ids.length) { toast('请先选择邮件', 'info', 2200); return; }
@@ -285,6 +299,7 @@
 
   /* ---------- 保存 / 编辑智能视图 ---------- */
   function openViewModal(opts) {
+    if (!organizeFeatureOn('views')) return;
     opts = opts || {};
     const view = opts.view || null;
     const filtersObj = opts.filters || (view && view.filters) || { filters: [], match: 'all' };
@@ -445,25 +460,32 @@
           '</div></div>';
       });
     }
+    const lOn = organizeFeatureOn('labels');
+    const vOn = organizeFeatureOn('views');
+    const title = lOn && vOn ? '标签与智能视图' : (lOn ? '标签' : '智能视图');
     return '<div class="settings-pane">' +
-      '<div class="settings-head-row"><div><h4>标签与智能视图</h4></div></div>' +
-      '<p class="lead">标签是保存在本机的标记，不会改写邮箱服务商的分类；智能视图保存一组筛选条件，打开时实时查询，不会复制邮件。</p>' +
+      '<div class="settings-head-row"><div><h4>' + title + '</h4></div></div>' +
+      (lOn && vOn ? '<p class="lead">标签是保存在本机的标记，不会改写邮箱服务商的分类；智能视图保存一组筛选条件，打开时实时查询，不会复制邮件。</p>' : '') +
       (S.organizeError ? '<div class="callout error" style="margin-bottom:10px">' + I('alert-circle') + '<div>' + esc(S.organizeError) + '</div></div>' : '') +
-      '<section class="org-section"><div class="org-section-head"><h5>' + I('tag', 'ic-sm') + ' 标签</h5><span class="help">最多 100 个</span></div>' +
-      '<div class="org-create-row">' +
-      '<input class="input" id="org-label-name" type="text" maxlength="40" placeholder="新标签名称，例如：待跟进" autocomplete="off" aria-label="新标签名称">' +
-      '<select class="input org-color-select" id="org-label-color" aria-label="标签颜色">' + colorOptions(LABEL_COLORS[0]) + '</select>' +
-      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="org-label-create">' + I('plus', 'ic-sm') + '添加标签</button>' +
-      '</div><div class="org-list">' + labelRows + '</div></section>' +
-      '<section class="org-section"><div class="org-section-head"><h5>' + I('layers', 'ic-sm') + ' 智能视图</h5>' +
-      '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="org-view-new">' + I('plus', 'ic-sm') + '新建视图</button></div>' +
-      '<div class="org-list">' + viewRows + '</div></section>' +
+      (lOn ?
+        '<section class="org-section"><div class="org-section-head"><h5>' + I('tag', 'ic-sm') + ' 标签</h5><span class="help">最多 100 个</span></div>' +
+        '<div class="org-create-row">' +
+        '<input class="input" id="org-label-name" type="text" maxlength="40" placeholder="新标签名称，例如：待跟进" autocomplete="off" aria-label="新标签名称">' +
+        '<select class="input org-color-select" id="org-label-color" aria-label="标签颜色">' + colorOptions(LABEL_COLORS[0]) + '</select>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-settings-action="org-label-create">' + I('plus', 'ic-sm') + '添加标签</button>' +
+        '</div><div class="org-list">' + labelRows + '</div></section>' : '') +
+      (vOn ?
+        '<section class="org-section"><div class="org-section-head"><h5>' + I('layers', 'ic-sm') + ' 智能视图</h5>' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-settings-action="org-view-new">' + I('plus', 'ic-sm') + '新建视图</button></div>' +
+        '<div class="org-list">' + viewRows + '</div></section>' : '') +
       '</div>';
   }
   XM.renderOrganizePane = renderOrganizePane;
 
   async function handleOrganizeAction(btn) {
     const action = btn.dataset.settingsAction;
+    if (action && action.indexOf('org-label-') === 0 && !organizeFeatureOn('labels')) return;
+    if (action && action.indexOf('org-view-') === 0 && !organizeFeatureOn('views')) return;
     const id = Number(btn.dataset.id || 0);
     const org = S.organize || (S.organize = { labelEditId: null });
     S.organizeError = '';
@@ -591,4 +613,48 @@
     }
   }
   XM.handleOrganizeAction = handleOrganizeAction;
+
+  function organizeFeatureOn(key) {
+    return !XM.featureEnabled || XM.featureEnabled(key);
+  }
+
+  if (XM.settingsTabs && typeof XM.settingsTabs.register === 'function') {
+    XM.settingsTabs.register({
+      key: 'organize',
+      label: '标签与视图',
+      icon: 'tag',
+      order: 30,
+      feature: '',
+      visible: () => organizeFeatureOn('labels') || organizeFeatureOn('views'),
+      render: () => renderOrganizePane(),
+      load: () => {
+        if (!organizeFeatureOn('labels') && !organizeFeatureOn('views')) return null;
+        return refreshLabelsViews();
+      },
+      onAction: (action, btn) => {
+        if (typeof action === 'string' && action.indexOf('org-') === 0) {
+          if (action.indexOf('org-label-') === 0 && !organizeFeatureOn('labels')) return true;
+          if (action.indexOf('org-view-') === 0 && !organizeFeatureOn('views')) return true;
+          handleOrganizeAction(btn);
+          return true;
+        }
+        return false;
+      },
+    });
+  }
+
+  if (XM.events && typeof XM.events.on === 'function') {
+    XM.events.on('sse:labels', () => { if (organizeFeatureOn('labels')) refreshLabelsViews(); });
+    XM.events.on('sse:views', () => { if (organizeFeatureOn('views')) refreshLabelsViews(); });
+    XM.events.on('capabilities:changed', () => {
+      if (!organizeFeatureOn('labels')) S.labels = [];
+      if (!organizeFeatureOn('views')) S.views = [];
+      if (S.labelId && !organizeFeatureOn('labels')) S.labelId = null;
+      if (S.viewId && !organizeFeatureOn('views')) S.viewId = null;
+      if (XM.renderSidebar) XM.renderSidebar();
+      if (S.settingsOpen && S.settingsTab === 'organize' && (organizeFeatureOn('labels') || organizeFeatureOn('views'))) {
+        refreshLabelsViews();
+      }
+    });
+  }
 })();

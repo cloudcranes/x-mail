@@ -1164,7 +1164,8 @@
       '</div>';
 
     if (oauthProvider) {
-      const label = oauthProvider === 'google' ? 'Google' : 'Microsoft';
+      const oauthLabelMap = { google: 'Google', microsoft: 'Microsoft' };
+      const label = oauthLabelMap[oauthProvider] || (p.oauth_label || oauthProvider);
       if (oauthConfigured) {
         body += '<div class="oauth-box"><h4>使用 ' + label + ' 授权登录</h4>' +
           '<p>点击后跳转到 ' + label + ' 完成授权，成功后自动返回 X-Mail 并开始同步。无需手动填写授权码或应用密码。</p>' +

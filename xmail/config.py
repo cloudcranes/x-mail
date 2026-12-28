@@ -77,13 +77,29 @@ class Config:
     translate_model: str = ""
     translate_monthly_quota: int = 0
     root: Path = ROOT
+    features_disabled: str = ""
 
     @property
     def auth_required(self) -> bool:
         return bool(self.password)
 
     def translation_monthly_quota(self, provider: str = "baidu") -> int:
-        if str(provider or "").strip().lower() == "custom":
+        key = str(provider or "").strip().lower()
+        if key == "custom":
+            try:
+                value = int(self.translate_monthly_quota)
+            except (TypeError, ValueError):
+                return 0
+            return max(0, value)
+        if key not in ("", "baidu"):
+            from . import translate_registry as _reg
+
+            spec = _reg.get_provider(key)
+            if spec is not None and spec.quota_fn is not None:
+                try:
+                    return max(0, int(spec.quota_fn(self)))
+                except (TypeError, ValueError):
+                    return 0
             try:
                 value = int(self.translate_monthly_quota)
             except (TypeError, ValueError):
@@ -104,7 +120,7 @@ class Config:
         if not data_dir.is_absolute():
             data_dir = (root / data_dir).resolve()
         host = os.environ.get("XMAIL_HOST", "127.0.0.1").strip() or "127.0.0.1"
-        return cls(
+        cfg = cls(
             data_dir=data_dir,
             host=host,
             port=_int_env("XMAIL_PORT", 8790),
@@ -131,4 +147,17 @@ class Config:
             translate_model=os.environ.get("XMAIL_TRANSLATE_MODEL", "").strip(),
             translate_monthly_quota=max(0, _int_env("XMAIL_TRANSLATE_MONTHLY_QUOTA", 0)),
             root=root,
+            features_disabled=os.environ.get("XMAIL_FEATURES_DISABLED", "").strip(),
         )
+        from .oauth import OAUTH_META as _OAUTH_META
+
+        for _key, _meta in _OAUTH_META.items():
+            if _key in ("google", "microsoft"):
+                continue
+            _env_id = str(_meta.get("env_id") or f"XMAIL_{_key.upper()}_CLIENT_ID")
+            _env_secret = str(_meta.get("env_secret") or f"XMAIL_{_key.upper()}_CLIENT_SECRET")
+            if os.environ.get(_env_id):
+                setattr(cfg, _meta["config_id_attr"], os.environ[_env_id].strip())
+            if os.environ.get(_env_secret):
+                setattr(cfg, _meta["config_secret_attr"], os.environ[_env_secret].strip())
+        return cfg
