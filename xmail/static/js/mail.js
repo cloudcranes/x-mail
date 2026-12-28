@@ -2513,11 +2513,18 @@
     return { tr, loading, error, hasTranslation, showing: !!(hasTranslation && tr.showTranslated) };
   }
 
+  function activeTranslateProviderLabel() {
+    const t = (S.settingsTranslation && S.settingsTranslation.provider_label) ||
+      (S.capabilities && S.capabilities.translation && S.capabilities.translation.provider_label) || '';
+    return t ? String(t) : '';
+  }
+
   function translationButtonMeta(d) {
     const st = translationViewState(d);
+    const pLabel = activeTranslateProviderLabel();
     let text = '翻译';
     let label = '翻译邮件';
-    let title = '翻译邮件';
+    let title = pLabel ? '使用' + pLabel + '翻译邮件' : '翻译邮件';
     if (st.loading) {
       text = '翻译中';
       label = '正在翻译';
@@ -4741,6 +4748,7 @@
   XM.renderSidebar = renderSidebar;
   XM.renderList = renderList;
   XM.renderReader = renderReader;
+  XM.resetReaderTranslation = resetReaderTranslation;
   XM.clearFilters = clearFilters;
   XM.clearSearch = clearSearch;
 })();

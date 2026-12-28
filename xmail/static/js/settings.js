@@ -52,6 +52,7 @@
 
   let settingsPaneTab = '';
   let translationLoadSeq = 0;
+  let translationProviderSwitchSeq = 0;
 
   function openSettings(tab) {
     if (S.modalType === 'compose') {
@@ -78,6 +79,7 @@
     S.settingsTranslationLoading = false;
     S.settingsTranslationError = '';
     translationLoadSeq += 1;
+    translationProviderSwitchSeq += 1;
     S.organizeError = '';
     if (S.settingsTab === 'rules') S.settingsRules = null;
     settingsPaneTab = '';
@@ -1268,7 +1270,25 @@
     }
   }
 
-  function onTranslationEvent() {
+  function onTranslationEvent(msg) {
+    const isSettings = !msg || msg.action === 'settings';
+    if (isSettings) {
+      // 平台/语言/凭据保存：阅读器旧配置下的译文与在途请求立即作废
+      if (XM.resetReaderTranslation) {
+        try { XM.resetReaderTranslation(); } catch (e) { /* ignore */ }
+      }
+      if (XM.renderReader) {
+        try { XM.renderReader(); } catch (e) { /* ignore */ }
+      }
+      // 失效本地缓存的设置翻译快照，使下次打开设置页或 loadTranslation(true) 拿到最新配置
+      if (!S.settingsOpen || S.settingsTab !== 'translation') {
+        S.settingsTranslation = null;
+      }
+    }
+    if (XM.loadCapabilities) {
+      try { Promise.resolve(XM.loadCapabilities()).catch(() => {}); } catch (e) { /* ignore */ }
+    }
+    if (!isSettings) return;
     if (!S.settingsOpen || S.settingsTab !== 'translation') return;
     if (S.settingsTranslationLoading) return;
     if (translationFormDirty()) return;
@@ -1289,7 +1309,6 @@
         '<div class="reader-loading" style="padding:6px 0"><div class="skel skel-line"></div><div class="skel skel-line" style="width:70%"></div></div></div>';
     }
     const activeProvider = data.provider === 'custom' ? 'custom' : 'baidu';
-    const providerFromEnv = !!data.provider_from_env;
     const providers = Array.isArray(data.providers) ? data.providers.filter((p) => p && p.id) : [];
     if (!providers.length) {
       providers.push(
@@ -1323,9 +1342,9 @@
     });
     const providerSelectHtml = '<div class="settings-oauth-section">' +
       '<h5>' + I('languages', 'ic-sm') + ' 翻译平台</h5>' +
-      '<p class="help">选择用于翻译邮件主题与正文的平台，保存后生效。译文缓存按平台与目标语言分别保存。</p>' +
-      '<label class="field-stack" style="max-width:320px"><span>平台</span><select class="input" id="translation-provider"' + (providerFromEnv ? ' disabled' : '') + '>' + providerOpts + '</select></label>' +
-      (providerFromEnv ? '<p class="help" style="margin:8px 0 0">翻译平台由环境变量 XMAIL_TRANSLATE_PROVIDER 指定，不能在此切换。</p>' : '') +
+      '<p class="help">切换下拉立即热生效并记住选择（环境变量 XMAIL_TRANSLATE_PROVIDER 仅作未选择时的初始默认）。凭据与目标语言修改后点「保存翻译设置」。译文缓存按平台与目标语言分别保存。</p>' +
+      '<label class="field-stack" style="max-width:320px"><span>平台</span><select class="input" id="translation-provider">' + providerOpts + '</select></label>' +
+      '<p class="form-error" id="translation-provider-error" role="alert" hidden></p>' +
       '</div>';
 
     const b = providerById.baidu || {
@@ -1402,6 +1421,31 @@
       if (!code) return;
       langOpts += '<option value="' + esc(code) + '"' + (code === data.target_lang ? ' selected' : '') + '>' + esc((l && l.label) || code) + '</option>';
     });
+    const usageHtml = '<div id="translation-usage-box">' + translationUsageInnerHtml(data) + '</div>';
+    return '<div class="settings-pane">' +
+      '<h4>邮件翻译</h4>' +
+      '<p class="lead">按需使用当前选择的翻译平台翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到所选平台；译文缓存保存在本机数据库。</p>' +
+      providerSelectHtml +
+      baiduSection +
+      customSection +
+      '<div class="settings-oauth-section">' +
+      '<h5>' + I('languages', 'ic-sm') + ' 目标语言</h5>' +
+      '<p class="help">在阅读器点击「翻译」时，邮件主题与正文会翻译为所选语言。</p>' +
+      '<div class="settings-actions-row" style="align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap">' +
+      '<label class="field-stack" style="max-width:280px;flex:1 1 200px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
+      '</div>' +
+      '</div>' +
+      usageHtml +
+      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 ' + esc(activeLabel) + '；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
+      '</div>';
+  }
+
+  function translationUsageInnerHtml(data) {
+    const activeProvider = data.provider === 'custom' ? 'custom' : 'baidu';
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const activeInfo = providers.find((p) => p && p.id === activeProvider) || {};
+    const activeLabel = activeInfo.label || data.provider_label || (activeProvider === 'custom' ? '自选平台' : '百度翻译');
     const usage = data.usage || {};
     const fmtUsage = (value) => {
       const n = Number(value) || 0;
@@ -1437,7 +1481,7 @@
         '<p class="help" style="margin:6px 0 0">当前平台未设置本地额度基准，可用 XMAIL_TRANSLATE_MONTHLY_QUOTA 设置每月参考字符数后显示进度条。</p>' +
       '</div>';
     }
-    const usageHtml = '<div class="settings-oauth-section">' +
+    return '<div class="settings-oauth-section">' +
       '<h5>' + I('languages', 'ic-sm') + ' 本地字符用量 <span class="pill-status">' + esc(activeLabel) + ' · 本地统计</span></h5>' +
       '<p class="help">按本机实际成功发往' + esc(activeLabel) + '的源字符数累计，仅供额度参考，不代表该平台官方余额。</p>' +
       '<div class="translation-usage-grid">' +
@@ -1447,23 +1491,6 @@
       '</div>' +
       usageProgressHtml +
       '<p class="help" style="margin:10px 0 0">成功请求的源文本才算一次；缓存命中不计入，HTML 标签不计入，批量请求包含换行符。按北京时间（UTC+8）划分今日与本月。切换平台并保存后显示该平台的独立用量。' + usageNote + '</p>' +
-      '</div>';
-    return '<div class="settings-pane">' +
-      '<h4>邮件翻译</h4>' +
-      '<p class="lead">按需使用当前选择的翻译平台翻译邮件主题与正文。仅在阅读器点击「翻译」时，才会把该邮件内容发送到所选平台；译文缓存保存在本机数据库。</p>' +
-      providerSelectHtml +
-      baiduSection +
-      customSection +
-      '<div class="settings-oauth-section">' +
-      '<h5>' + I('languages', 'ic-sm') + ' 目标语言</h5>' +
-      '<p class="help">在阅读器点击「翻译」时，邮件主题与正文会翻译为所选语言。</p>' +
-      '<div class="settings-actions-row" style="align-items:flex-end;justify-content:flex-start;gap:10px;flex-wrap:wrap">' +
-      '<label class="field-stack" style="max-width:280px;flex:1 1 200px"><span>翻译为</span><select class="input" id="translation-target-lang">' + langOpts + '</select></label>' +
-      '<button type="button" class="btn btn-primary btn-sm" data-settings-action="save-translation">保存翻译设置</button>' +
-      '</div>' +
-      '</div>' +
-      usageHtml +
-      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 ' + esc(activeLabel) + '；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
       '</div>';
   }
 
@@ -1478,9 +1505,74 @@
     });
   }
 
+  function applyActiveTranslation(st, keepProviderView) {
+    const prevProvider = S.settingsTranslation && S.settingsTranslation.provider;
+    if (keepProviderView) {
+      st = Object.assign({}, st, { provider: keepProviderView });
+    }
+    // 作废旧的在途 GET，避免晚到响应覆盖刚热切换的平台；同步复位 loading 防卡死
+    translationLoadSeq += 1;
+    S.settingsTranslationLoading = false;
+    S.settingsTranslation = st;
+    S.settingsTranslationError = '';
+    if (prevProvider && st.provider !== prevProvider) {
+      // 平台变更：阅读器旧平台的译文/请求立即作废，下次点翻译走新平台
+      if (XM.resetReaderTranslation) XM.resetReaderTranslation();
+    }
+    if (S.capabilities) {
+      S.capabilities = Object.assign({}, S.capabilities, { translation: st });
+    }
+    const usageBox = $id('translation-usage-box');
+    if (usageBox) usageBox.innerHTML = translationUsageInnerHtml(st);
+    if (XM.loadCapabilities) {
+      try { Promise.resolve(XM.loadCapabilities()).catch(() => {}); } catch (e) { /* ignore */ }
+    }
+    if (XM.renderReader) {
+      try { XM.renderReader(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  async function switchTranslationProvider(sel) {
+    const data = S.settingsTranslation;
+    if (!data || !sel) return;
+    const current = data.provider === 'custom' ? 'custom' : 'baidu';
+    const provider = sel.value === 'custom' ? 'custom' : 'baidu';
+    const errEl = $id('translation-provider-error');
+    const showErr = (msg) => {
+      if (errEl) { errEl.textContent = msg || ''; errEl.hidden = !msg; }
+    };
+    syncTranslationProviderFields();
+    showErr('');
+    if (provider === current) return;
+    const token = (translationProviderSwitchSeq += 1);
+    sel.disabled = true;
+    try {
+      const st = await api('/api/settings/translation', { method: 'PUT', body: { provider } });
+      if (token !== translationProviderSwitchSeq) return;
+      // 保留表单里尚未保存的输入，不整页重绘，只同步当前平台与用量来源
+      applyActiveTranslation(st, sel.value === 'custom' ? 'custom' : 'baidu');
+      toast('已切换翻译平台：' + (st.provider_label || provider), 'success', 2400);
+    } catch (e) {
+      if (token !== translationProviderSwitchSeq) return;
+      const liveSel = $id('translation-provider');
+      if (liveSel) liveSel.value = current;
+      syncTranslationProviderFields();
+      const msg = (e && e.message) || '切换翻译平台失败';
+      showErr(msg);
+      if (!e || e.status !== 401) toast(msg, 'error', 4200);
+    } finally {
+      if (token === translationProviderSwitchSeq) {
+        const liveSel = $id('translation-provider');
+        if (liveSel) liveSel.disabled = false;
+      }
+    }
+  }
+  XM.switchTranslationProvider = switchTranslationProvider;
+
   async function saveTranslationSettings(btn) {
     const data = S.settingsTranslation;
     if (!data) return;
+    const prevProvider = data.provider === 'custom' ? 'custom' : 'baidu';
     const providerEl = $id('translation-provider');
     const provider = providerEl && providerEl.value === 'custom' ? 'custom' : 'baidu';
     const providers = Array.isArray(data.providers) ? data.providers : [];
@@ -1566,11 +1658,17 @@
     }
     btn.disabled = true;
     translationLoadSeq += 1;
+    translationProviderSwitchSeq += 1;
     S.settingsTranslationLoading = false;
     try {
       const st = await api('/api/settings/translation', { method: 'PUT', body: payload });
       S.settingsTranslation = st;
       S.settingsTranslationError = '';
+      const changedProvider = st.provider !== prevProvider;
+      if (changedProvider) {
+        if (XM.resetReaderTranslation) { try { XM.resetReaderTranslation(); } catch (e) { /* ignore */ } }
+        if (XM.renderReader) { try { XM.renderReader(); } catch (e) { /* ignore */ } }
+      }
       if (XM.loadCapabilities) { try { XM.loadCapabilities(); } catch (e) { /* ignore */ } }
       toast('翻译设置已保存', 'success', 2600);
       if (S.settingsOpen && S.settingsTab === 'translation') renderSettings();
@@ -2117,7 +2215,7 @@
         }
       }
       if (e.target.id === 'translation-provider') {
-        syncTranslationProviderFields();
+        switchTranslationProvider(e.target);
         return;
       }
       if (e.target.id === 'pref-notify') {
@@ -2140,5 +2238,6 @@
   }
 
   XM.renderSettings = renderSettings;
+  XM.renderTranslationPane = renderTranslationPane;
   XM.bindSettings = bindSettings;
 })();

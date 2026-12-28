@@ -1330,12 +1330,84 @@ def test_custom_provider_validation_and_env_override(tmp_path):
                 "provider": "custom", "base_url": "https://other.example/v1", "model": "other",
             })
         assert "环境变量" in str(ei.value)
-        with pytest.raises(ApiError) as ei:
-            svc2.save_translation_settings({"provider": "baidu"})
-        assert "XMAIL_TRANSLATE_PROVIDER" in str(ei.value)
+        # XMAIL_TRANSLATE_PROVIDER 仅作初始默认，不锁定切换；DB 保存的选择优先于 env
+        assert svc2.save_translation_settings({"provider": "baidu"})["provider"] == "baidu"
         assert svc2.save_translation_settings({"target_lang": "jp"})["target_lang"] == "jp"
     finally:
         svc2.db.close()
+
+    # 同一数据库重建实例（模拟重启）：DB 里已保存 baidu，env 仍为 custom，应优先 DB
+    svc3 = MailService(make_config(
+        tmp_path / "env",
+        translate_provider="custom",
+        translate_api_url="https://api.example.com/v1",
+        translate_model="env-model",
+    ))
+    try:
+        assert svc3.translation_status()["provider"] == "baidu"
+        assert svc3.translation_status()["configured"] is False  # 百度凭据未配，按当前平台状态如实返回
+    finally:
+        svc3.db.close()
+
+
+def test_translation_provider_env_is_default_only_and_hot_switch(tmp_path, monkeypatch):
+    """XMAIL_TRANSLATE_PROVIDER 只决定初始默认；前端可热切换并持久化，重启后仍是 DB 选择。"""
+    from xmail.config import Config
+
+    for name in ("XMAIL_TRANSLATE_PROVIDER",):
+        monkeypatch.delenv(name, raising=False)
+    db_root = tmp_path / "hot"
+    monkeypatch.setenv("XMAIL_TRANSLATE_PROVIDER", "custom")
+    monkeypatch.setenv("XMAIL_TRANSLATE_API_URL", "http://192.168.1.170:3425")
+    monkeypatch.setenv("XMAIL_TRANSLATE_MODEL", "group/deepseek")
+    monkeypatch.setenv("XMAIL_TRANSLATE_API_KEY", "env-key")
+    monkeypatch.setenv("XMAIL_NET_ALLOW_HOSTS", "192.168.1.170")
+    monkeypatch.setattr("xmail.config.load_dotenv", lambda path: None)
+
+    svc = MailService(Config.from_env(db_root))
+    try:
+        # 1) DB 无记录 → 用 env 默认 custom
+        st = svc.translation_status()
+        assert st["provider"] == "custom" and st["configured"] is True
+        assert st["base_url"] == "http://192.168.1.170:3425/v1/chat/completions"
+
+        # 2) 前端下拉只提交 {provider: "baidu"} 也能热切换成功（不校验百度表单字段）
+        switched = svc.save_translation_settings({"provider": "baidu"})
+        assert switched["provider"] == "baidu"
+        assert svc._make_translation_client.__name__ == "_make_translation_client"
+        assert svc._translation_provider() == "baidu"
+        assert svc.translation_usage()["provider"] == "baidu"
+
+        # 3) 前端下拉切回 custom 同样即时生效，且 env 凭据不被改动/写入 DB
+        back = svc.save_translation_settings({"provider": "custom"})
+        assert back["provider"] == "custom" and back["configured"] is True
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_URL_KEY, "") == ""
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_SECRET_KEY, "") == ""
+    finally:
+        svc.db.close()
+
+    # 4) 未设 env 时默认 baidu；DB 保存 custom 后 env 改 baidu 也不覆盖 DB
+    for name in (
+        "XMAIL_TRANSLATE_PROVIDER", "XMAIL_TRANSLATE_API_URL",
+        "XMAIL_TRANSLATE_MODEL", "XMAIL_TRANSLATE_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    plain = MailService(Config.from_env(tmp_path / "plain"))
+    try:
+        assert plain.translation_status()["provider"] == "baidu"
+        assert plain._translation_provider_from_env() is False
+        assert plain.save_translation_settings({
+            "provider": "custom", "base_url": "https://a.example/v1", "model": "m",
+        })["provider"] == "custom"
+    finally:
+        plain.db.close()
+
+    monkeypatch.setenv("XMAIL_TRANSLATE_PROVIDER", "baidu")
+    again = MailService(Config.from_env(db_root))
+    try:
+        assert again.translation_status()["provider"] == "custom"
+    finally:
+        again.db.close()
 
 
 def test_translate_env_config_parsing(tmp_path, monkeypatch):

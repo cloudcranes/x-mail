@@ -575,6 +575,103 @@ async function test(name, fn) {
     assert.strictEqual(JSON.stringify(S.overview), JSON.stringify(ovFresh));
   });
 
+  await test('翻译平台热切换：下拉不再被 env 禁用，不显示锁定提示', async () => {
+    const env = createEnv();
+    const S = env.S;
+    S.settingsOpen = true;
+    S.settingsTab = 'translation';
+    const d = JSON.parse(JSON.stringify(TRANSLATION_DATA));
+    d.provider = 'custom';
+    d.provider_from_env = true;
+    S.settingsTranslation = d;
+    const html = env.XM.renderTranslationPane();
+    assert.ok(html.indexOf('id="translation-provider" disabled') === -1, '下拉仍被禁用');
+    assert.ok(html.indexOf('不能在此切换') === -1, '仍显示锁定提示');
+    assert.ok(html.indexOf('立即热生效') >= 0, '缺少热生效提示');
+  });
+
+  await test('翻译平台热切换：切换下拉 PUT 仅带 provider，成功后更新状态与用量并重置阅读器译文', async () => {
+    const env = createEnv();
+    const S = env.S;
+    const data = setupTranslationEnv(env);
+    data.provider_from_env = true;
+    const calls = [];
+    env.setFetch(async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      calls.push({ url, method, body: init && init.body ? JSON.parse(init.body) : null });
+      if (url === '/api/settings/translation' && method === 'PUT') {
+        const next = JSON.parse(JSON.stringify(data));
+        next.provider = 'custom';
+        next.provider_label = '自选平台';
+        next.usage = { provider: 'custom', month_chars: 123 };
+        return jsonResp(next);
+      }
+      if (url === '/api/capabilities') return jsonResp({ translation: {} });
+      throw new Error('unexpected fetch ' + method + ' ' + url);
+    });
+    S.translation = { messageId: 7, showTranslated: true, bodyText: '旧平台译文' };
+    S.translationSeq = 1;
+    S.translationAbort = null;
+    env.setEl('translation-provider-error', { textContent: '', hidden: true });
+    const sel = env.setEl('translation-provider', { value: 'custom', disabled: false });
+    env.el('translation-target-lang').value = 'zh';  // 用户未改目标语言
+    await env.XM.switchTranslationProvider(sel);
+    const puts = calls.filter((c) => c.method === 'PUT');
+    assert.strictEqual(puts.length, 1);
+    assert.strictEqual(JSON.stringify(puts[0].body), JSON.stringify({ provider: 'custom' }));
+    assert.strictEqual(S.settingsTranslation.provider, 'custom');
+    assert.strictEqual(S.settingsTranslation.usage.month_chars, 123);
+    assert.strictEqual(S.translation.messageId, null, '阅读器旧译文未清');
+    assert.strictEqual(S.translation.showTranslated, false);
+    assert.strictEqual(sel.disabled, false);
+  });
+
+  await test('翻译平台热切换：失败回滚下拉值并显示错误，保留表单未保存输入', async () => {
+    const env = createEnv();
+    const S = env.S;
+    setupTranslationEnv(env);
+    env.setFetch(async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (method === 'PUT') return jsonResp({ error: '不支持的平台' }, 400);
+      throw new Error('unexpected fetch');
+    });
+    env.setEl('translation-provider-error', { textContent: '', hidden: true });
+    const sel = env.setEl('translation-provider', { value: 'custom', disabled: false });
+    env.el('translation-app-id').value = 'UNSAVED-APP';
+    await env.XM.switchTranslationProvider(sel);
+    assert.strictEqual(sel.value, 'baidu');
+    assert.strictEqual(sel.disabled, false);
+    assert.strictEqual(env.el('translation-provider-error').textContent, '不支持的平台');
+    assert.strictEqual(env.el('translation-provider-error').hidden, false);
+    assert.strictEqual(S.settingsTranslation.provider, 'baidu');
+    assert.strictEqual(env.el('translation-app-id').value, 'UNSAVED-APP');
+  });
+
+  await test('翻译平台热切换：选回当前平台不发请求；用量 SSE 不清阅读器译文', async () => {
+    const env = createEnv();
+    const S = env.S;
+    setupTranslationEnv(env);
+    let puts = 0;
+    env.setFetch(async (url, init) => {
+      const method = (init && init.method) || 'GET';
+      if (method === 'PUT') { puts++; return jsonResp({}); }
+      return jsonResp({ translation: { provider: 'baidu' } });
+    });
+    env.setEl('translation-provider-error', { textContent: '', hidden: true });
+    const sel = env.setEl('translation-provider', { value: 'baidu', disabled: false });
+    await env.XM.switchTranslationProvider(sel);
+    assert.strictEqual(puts, 0);
+
+    S.settingsOpen = false;
+    S.translation = { messageId: 9, showTranslated: true, bodyText: '刚翻好的译文' };
+    env.XM.handleServerEvent({ kind: 'change', scope: 'translation' });
+    assert.strictEqual(S.translation.bodyText, '刚翻好的译文', '用量事件误清了阅读器译文');
+
+    S.translation = { messageId: 9, showTranslated: true, bodyText: '旧平台译文' };
+    env.XM.handleServerEvent({ kind: 'change', scope: 'translation', action: 'settings' });
+    assert.strictEqual(S.translation.messageId, null, '设置保存事件未清阅读器译文');
+  });
+
   const failed = results.filter((r) => !r.ok);
   console.log(JSON.stringify(results, null, 2));
   process.exit(failed.length ? 1 : 0);

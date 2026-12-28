@@ -69,7 +69,7 @@ python app.py
 | `XMAIL_MICROSOFT_CLIENT_ID` / `XMAIL_MICROSOFT_CLIENT_SECRET` | 空 | Microsoft OAuth 应用凭据（也可在页面设置中填写） |
 | `XMAIL_BAIDU_APP_ID` / `XMAIL_BAIDU_KEY` | 空 | 百度翻译 API 凭据（也可在「设置 → 邮件翻译」中填写）；密钥加密保存，环境变量优先且设置页不再允许修改凭据 |
 | `XMAIL_BAIDU_MONTHLY_QUOTA` | `50000` | 百度翻译本地本月用量进度条使用的每月字符额度估算（默认标准版 5 万字符/月，个人认证高级版为 100 万）；仅用于页面进度展示，不改变实际 API 限额 |
-| `XMAIL_TRANSLATE_PROVIDER` | 空 | 默认翻译平台：`baidu` 或 `custom`；留空则使用设置页中选择的平台。设置后锁定平台切换（设置页仍可管理目标语言） |
+| `XMAIL_TRANSLATE_PROVIDER` | 空 | 初始默认翻译平台：`baidu` 或 `custom`；仅未在设置页选择过平台时生效。设置页可随时热切换平台并持久化到数据库，数据库中的选择优先于该环境变量 |
 | `XMAIL_TRANSLATE_PROTOCOL` | 空 | 自选平台接口协议：`openai` 或 `anthropic`；留空则使用设置页中选择的协议。设置后锁定协议切换 |
 | `XMAIL_TRANSLATE_API_URL` / `XMAIL_TRANSLATE_MODEL` / `XMAIL_TRANSLATE_API_KEY` | 空 | 自选翻译平台的接口地址、模型与 API Key；环境变量优先于设置页，任一变量设置后页面不再允许修改该平台凭据与地址（未设置 `XMAIL_TRANSLATE_PROTOCOL` 时仍可在设置页切换协议） |
 | `XMAIL_TRANSLATE_MONTHLY_QUOTA` | `0` | 自选翻译平台本地本月用量进度条的每月字符额度；`0` 表示未设置额度（页面不显示进度条） |
@@ -144,7 +144,7 @@ docker compose up -d
 1. 在「设置 → 邮件翻译」将翻译平台切换为「自选平台」，选择接口协议（OpenAI 兼容 / Anthropic 兼容），填写接口地址、模型与 API Key（API Key 可留空，但多数平台需要），选择目标语言并保存。
 2. 接口地址支持 `https://`（默认 443 端口）与 `http://`；不能包含用户名 / 密码、查询串或片段；若未写路径，会自动补全为 `/v1/chat/completions`（OpenAI）或 `/v1/messages`（Anthropic）；若粘贴了另一协议的完整路径，会替换为当前协议的标准路径。例如 `https://api.deepseek.com/v1`、`https://api.openai.com/v1`、`https://api.anthropic.com`，或自建兼容网关（如 `http://192.168.1.10:3425`，HTTP 需显式放行且可使用自定义端口）。
 3. OpenAI 兼容：服务端以 `POST <接口地址>` 发送 JSON（`model`、`messages`、`stream: false`），有 API Key 时附带 `Authorization: Bearer <密钥>`；兼容返回 `choices[0].message.content`（字符串或内容数组）的 Chat Completions 响应。Anthropic 兼容：以 `POST <接口地址>` 发送 JSON（`model`、`max_tokens`、`system`、`messages`），有 API Key 时附带 `x-api-key` 与 `anthropic-version: 2023-06-01`；兼容返回 `content` 文本块数组的 Messages 响应（忽略 `thinking` 等非文本块），`stop_reason: refusal` 视为拒绝翻译。API Key 以 AES-256-GCM 加密保存，保存后不回显。
-4. 也可用环境变量配置：`XMAIL_TRANSLATE_PROVIDER=custom`、`XMAIL_TRANSLATE_PROTOCOL`、`XMAIL_TRANSLATE_API_URL`、`XMAIL_TRANSLATE_MODEL`、`XMAIL_TRANSLATE_API_KEY`；任一自选平台凭据环境变量设置后，该平台凭据区由环境变量接管，设置页不再允许修改。设置 `XMAIL_TRANSLATE_PROVIDER` 后平台切换被锁定为环境变量指定的平台；设置 `XMAIL_TRANSLATE_PROTOCOL` 后协议切换被锁定。
+4. 也可用环境变量配置：`XMAIL_TRANSLATE_PROVIDER=custom`、`XMAIL_TRANSLATE_PROTOCOL`、`XMAIL_TRANSLATE_API_URL`、`XMAIL_TRANSLATE_MODEL`、`XMAIL_TRANSLATE_API_KEY`；任一自选平台凭据环境变量设置后，该平台凭据区由环境变量接管，设置页不再允许修改对应凭据。`XMAIL_TRANSLATE_PROVIDER` 仅作初始默认平台，不锁定切换：在设置页切换平台下拉即热生效并写入数据库，之后以数据库选择为准（删除数据库记录或重置偏好可恢复 env 默认）。设置 `XMAIL_TRANSLATE_PROTOCOL` 后协议切换被锁定。
 5. 自选平台的本地用量独立统计，默认未设额度、不显示月度进度条；设置 `XMAIL_TRANSLATE_MONTHLY_QUOTA` 后按该字符数额度展示进度条。切换平台或协议不会复用另一平台 / 协议的译文缓存。若接口位于内网或使用 HTTP，需要运维通过 `XMAIL_NET_ALLOW_HOSTS` 或 `XMAIL_NET_ALLOW_CIDRS` 显式放行；HTTPS 仍仅允许 443 端口，HTTP 仅允许访问显式放行列表内的主机/CIDR，API Key 会以明文经该链路发送，请仅在可信网络使用。
 6. 出错时页面会显示对应原因：401/403 为密钥无效，429 为频率或额度受限，404/400 多与接口地址、模型名或额度有关；请核对平台控制台与接口兼容性。
 

@@ -1123,7 +1123,7 @@
       } else if (msg.scope === 'search') {
         if (XM.onSearchEvent) XM.onSearchEvent();
       } else if (msg.scope === 'translation') {
-        if (XM.onTranslationEvent) XM.onTranslationEvent();
+        if (XM.onTranslationEvent) XM.onTranslationEvent(msg);
       }
     }
   }

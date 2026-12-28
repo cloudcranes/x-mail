@@ -332,16 +332,17 @@ class MailService:
     TRANSLATE_CUSTOM_PROTOCOL_KEY = "translate.custom.protocol"
 
     def _translation_provider_from_env(self) -> bool:
+        """XMAIL_TRANSLATE_PROVIDER 仅作初始默认平台（未在设置页保存过平台选择时生效），不锁定前端切换。"""
         raw = str(getattr(self.config, "translate_provider", "") or "").strip().lower()
         return raw in translate_mod.PROVIDER_LABELS
 
     def _translation_provider(self) -> str:
-        raw = str(getattr(self.config, "translate_provider", "") or "").strip().lower()
-        if raw in translate_mod.PROVIDER_LABELS:
-            return raw
         saved = str(self.get_preference(self.TRANSLATE_PROVIDER_KEY, "") or "").strip().lower()
         if saved in translate_mod.PROVIDER_LABELS:
             return saved
+        raw = str(getattr(self.config, "translate_provider", "") or "").strip().lower()
+        if raw in translate_mod.PROVIDER_LABELS:
+            return raw
         return translate_mod.DEFAULT_PROVIDER
 
     def _baidu_translation_env_flags(self) -> tuple[bool, bool]:
@@ -674,8 +675,6 @@ class MailService:
             raw_provider = str(data.get("provider") or "").strip().lower()
             if raw_provider not in translate_mod.PROVIDER_LABELS:
                 raise ApiError("不支持的翻译平台")
-            if self._translation_provider_from_env() and raw_provider != current_provider:
-                raise ApiError("翻译平台由环境变量 XMAIL_TRANSLATE_PROVIDER 指定，不能在此修改")
             provider = raw_provider
 
         if provider == "baidu" and any(k in data for k in ("app_id", "key", "clear_key")):
@@ -692,7 +691,7 @@ class MailService:
             self._set_preference_raw(self.TRANSLATE_CUSTOM_PROTOCOL_KEY, protocol)
         if lang is not None:
             self._set_preference_raw(self.TRANSLATE_TARGET_KEY, lang)
-        self.events.publish("change", {"scope": "translation"})
+        self.events.publish("change", {"scope": "translation", "action": "settings"})
         return self.translation_status()
 
     def _make_translation_client(self, provider: str, target_lang: str) -> Any:
