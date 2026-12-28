@@ -145,14 +145,16 @@ async function test(name, fn) {
     assert.deepStrictEqual(year, [startOf(2026, 0), startOf(2027, 0) - 1]);
 
     const dec = rng({ year: 2026, month: 12, accountId: 3 });
-    assert.deepStrictEqual(dec, [startOf(2026, 0), startOf(2027, 0) - 1]);
+    assert.deepStrictEqual(dec, [startOf(2026, 11), startOf(2027, 0) - 1]);
 
     const jan = rng({ year: 2026, month: 1, accountId: null });
     assert.deepStrictEqual(jan, [startOf(2026, 0), startOf(2026, 1) - 1]);
 
     const jun = rng({ year: 2025, month: 6, accountId: null });
-    assert.deepStrictEqual(jun, [startOf(2025, 0), startOf(2025, 6) - 1]);
+    assert.deepStrictEqual(jun, [startOf(2025, 5), startOf(2025, 6) - 1]);
     assert.ok(jun[0] < jun[1]);
+    // 月范围必须窄于全年，且与树的按月分组口径一致
+    assert.ok(dec[0] > year[0] && dec[1] === year[1]);
   });
 
   const failed = results.filter((r) => !r.ok);

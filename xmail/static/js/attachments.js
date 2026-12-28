@@ -117,7 +117,7 @@
 
   function nodeDateRange(parts) {
     if (!parts.year) return null;
-    const from = new Date(parts.year, 0, 1, 0, 0, 0, 0);
+    const from = new Date(parts.year, parts.month ? parts.month - 1 : 0, 1, 0, 0, 0, 0);
     const to = parts.month
       ? new Date(parts.year, parts.month, 1, 0, 0, 0, 0)
       : new Date(parts.year + 1, 0, 1, 0, 0, 0, 0);
