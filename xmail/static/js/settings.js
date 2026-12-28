@@ -1437,7 +1437,7 @@
       '</div>' +
       '</div>' +
       usageHtml +
-      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 ' + esc(activeLabel) + '；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
+      '<div class="callout info" style="margin-top:2px">' + I('shield') + '<div>邮件主题与正文属于敏感数据。只有在你点击「翻译」时才会发送给当前翻译平台 <span id="translation-active-label">' + esc(activeLabel) + '</span>；原文与译文缓存保存在本机数据库。也可通过环境变量提供配置，避免在界面中录入密钥。</div></div>' +
       '</div>';
   }
 
@@ -1524,6 +1524,8 @@
     }
     const usageBox = $id('translation-usage-box');
     if (usageBox) usageBox.innerHTML = translationUsageInnerHtml(st);
+    const labelEl = $id('translation-active-label');
+    if (labelEl) labelEl.textContent = st.provider_label || '';
     if (XM.loadCapabilities) {
       try { Promise.resolve(XM.loadCapabilities()).catch(() => {}); } catch (e) { /* ignore */ }
     }
