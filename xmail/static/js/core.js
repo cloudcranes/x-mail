@@ -110,6 +110,8 @@
     threadChildren: {},
     threadLoading: {},
     threadErrors: {},
+    threadTotals: {},
+    threadMoreLoading: {},
     detailSeq: 0,
     bulkBusy: false,
     bulkProgress: null,
@@ -319,7 +321,7 @@
       ov.attachment_total || 0,
       (ov.accounts || []).map((a) => [a.id, a.unread, a.total]),
       ov.folders || [],
-      ov.latest_inbox ? ov.latest_inbox.id : null,
+      ov.latest_inbox ? [ov.latest_inbox.id, !!ov.latest_inbox.seen] : null,
       ov.labels || [],
       ov.views || [],
       ov.snoozed || null,
@@ -693,6 +695,8 @@
     S.threadChildren = {};
     S.threadLoading = {};
     S.threadErrors = {};
+    S.threadTotals = {};
+    S.threadMoreLoading = {};
     S.bulkBusy = false;
     S.bulkProgress = null;
     S.sidebarSig = '';
@@ -1030,7 +1034,11 @@
   }
   XM.markLocalChange = markLocalChange;
 
-  function scheduleEventRefresh() {
+  let pendingForceList = false;
+  let lastForceListAt = 0;
+
+  function scheduleEventRefresh(forceList) {
+    if (forceList) pendingForceList = true;
     if (S.eventRefreshTimer) return;
     S.eventRefreshTimer = setTimeout(async () => {
       S.eventRefreshTimer = null;
@@ -1085,8 +1093,9 @@
           if (Date.now() - S.localChangeAt >= 1200) scheduleEventRefresh();
           return;
         }
-        if (msg.action === 'sync') {
-          scheduleEventRefresh();
+        if (msg.action === 'sync' || msg.action === 'sync-flags') {
+          // 仅靠 overview 聚合计数判断不出「一升一降」的标志变化，强制刷新一次列表
+          scheduleEventRefresh(true);
           return;
         }
         if (Date.now() - S.localChangeAt < 1200) return;
@@ -1110,6 +1119,8 @@
       }
     }
   }
+  XM.handleServerEvent = handleServerEvent;
+  XM.scheduleEventRefresh = scheduleEventRefresh;
 
   function startEventStream() {
     if (typeof EventSource === 'undefined' || S.eventSource) return;
@@ -1181,28 +1192,45 @@
   }
   XM.enterApp = enterApp;
 
+  let overviewReqSeq = 0;
+
   async function pollOverview() {
-    if (S.pollInFlight) {
+    if (S.pollInFlight || S.overviewRefreshInFlight) {
       S.pollQueued = true;
       return;
     }
     S.pollInFlight = true;
     try {
+      const reqSeq = ++overviewReqSeq;
       let ov;
       try {
         ov = await api('/api/overview', { timeout: 8000 });
       } catch (e) {
         return;
       }
+      if (reqSeq !== overviewReqSeq) return;
       const old = S.overview;
       const newSig = overviewSig(ov);
       notifyBaseline(ov);
       updateFavicon((ov.counts || {}).unread || 0);
+      let forceList = false;
+      if (pendingForceList) {
+        const now = Date.now();
+        if (now - S.localChangeAt >= 1200 && now - lastForceListAt >= 1200) {
+          forceList = true;
+          pendingForceList = false;
+          lastForceListAt = now;
+        }
+      }
       if (newSig === S.overviewSig) {
         if (!hasSyncing(ov)) S.manualSync = false;
+        if (forceList) {
+          S.overview = ov;
+          if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged: true });
+        }
         return;
       }
-      const listChanged = listSignature(old) !== listSignature(ov);
+      const listChanged = forceList || listSignature(old) !== listSignature(ov);
       S.overview = ov;
       S.overviewSig = newSig;
       if (!hasSyncing(ov)) S.manualSync = false;
@@ -1257,19 +1285,26 @@
   function refreshOverviewOnly() {
     if (S.overviewRefreshInFlight) return S.overviewRefreshInFlight;
     S.overviewRefreshInFlight = (async () => {
+      const reqSeq = ++overviewReqSeq;
       try {
         const ov = await api('/api/overview', { timeout: 8000 });
-        const old = S.overview;
-        S.overview = ov;
-        S.overviewSig = overviewSig(ov);
-        notifyBaseline(ov);
-        updateFavicon((ov.counts || {}).unread || 0);
-        if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged: false });
+        if (reqSeq === overviewReqSeq) {
+          const old = S.overview;
+          S.overview = ov;
+          S.overviewSig = overviewSig(ov);
+          notifyBaseline(ov);
+          updateFavicon((ov.counts || {}).unread || 0);
+          if (XM.onOverviewUpdated) await XM.onOverviewUpdated({ old, ov, listChanged: false });
+        }
         return ov;
       } catch (e) {
         return null;
       } finally {
         S.overviewRefreshInFlight = null;
+        if (S.pollQueued) {
+          S.pollQueued = false;
+          if (S.auth && S.auth.authenticated) scheduleEventRefresh();
+        }
       }
     })();
     return S.overviewRefreshInFlight;

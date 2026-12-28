@@ -876,9 +876,14 @@ def parse_raw_message(raw: bytes, internaldate: Any = None) -> dict[str, Any]:
             date_ts = 0
     if date_ts <= 0:
         # 139/QQ 的部分系统通知邮件 Date 头缺失或为空：优先用 IMAP INTERNALDATE（服务器收件时间），其次 Received 头。
-        date_ts = parse_internaldate_ts(internaldate) or _received_date_ts(msg) or int(time.time())
-        if not raw_date:
-            raw_date = email.utils.formatdate(date_ts, usegmt=True)
+        fallback_ts = parse_internaldate_ts(internaldate) or _received_date_ts(msg)
+        if fallback_ts > 0:
+            date_ts = fallback_ts
+            if not raw_date:
+                raw_date = email.utils.formatdate(date_ts, usegmt=True)
+        else:
+            # 都没有：先用当前时间排序，但保持 date_raw 为空，后续 date_repair 拉到 INTERNALDATE 后还能回填。
+            date_ts = int(time.time())
     headers = {
         "list-unsubscribe": _hdr(msg, "List-Unsubscribe")[:500],
         "list-id": _hdr(msg, "List-ID")[:300],

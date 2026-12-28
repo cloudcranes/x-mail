@@ -285,3 +285,150 @@ def test_get_attachment_inline_sniffs_and_enforces_limits(service, monkeypatch):
         service.get_attachment_inline(by_name["pic.png"]["message_id"], by_name["pic.png"]["idx"])
     assert exc.value.status == 413
     assert mid
+
+
+# ---------------- P1-9 ZIP 预检：超限不读 .eml ----------------
+
+
+def _att_index(service, mid):
+    rows = service.db.query(
+        "SELECT idx, filename, inline, size FROM message_attachments WHERE message_id=? ORDER BY idx", (mid,)
+    )
+    return {r["filename"]: r for r in rows}
+
+
+def test_zip_precheck_rejects_oversize_before_reading_raw(service, monkeypatch):
+    import xmail.service as service_mod
+
+    acc = add_account(service)
+    a = b"A" * (60 * 1024)
+    b = b"B" * (60 * 1024)
+    mid = store.ingest_message(
+        service.db, service.data_dir, acc["id"], "INBOX",
+        make_raw(
+            "两个大附件", "正文", date_ts=BASE_TS,
+            html='<p><img src="cid:c1"></p>',
+            inline_images=[("c1", "image/png", PNG)],
+            attachments=[("a.bin", "application/octet-stream", a), ("b.bin", "application/octet-stream", b)],
+        ),
+        uid=1,
+    )
+    monkeypatch.setattr(service_mod, "ZIP_MAX_BYTES", 100 * 1024)
+    idx = _att_index(service, mid)
+    ia, ib = int(idx["a.bin"]["idx"]), int(idx["b.bin"]["idx"])
+    assert idx["a.bin"]["inline"] == 0 and idx["b.bin"]["inline"] == 0
+
+    # 单封 ZIP：合计 120KB > 100KB → 413，且不读 .eml
+    def boom(row):
+        raise AssertionError("超限时不应读取原始邮件")
+
+    monkeypatch.setattr(service, "_raw_bytes", boom)
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip(mid)
+    assert exc.value.status == 413
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip_many([{"message_id": mid, "idx": ia}, {"message_id": mid, "idx": ib}])
+    assert exc.value.status == 413
+    # 单选 A（60KB）不超限 → 走读取路径
+    monkeypatch.undo()
+    monkeypatch.setattr(service_mod, "ZIP_MAX_BYTES", 100 * 1024)
+    name, data = service.get_attachments_zip_many([{"message_id": mid, "idx": ia}])
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        assert zf.read(zf.namelist()[0]) == a
+    assert name.endswith(".zip")
+
+
+def test_zip_precheck_single_small_attachment_allowed_among_large(service, monkeypatch):
+    import xmail.service as service_mod
+
+    acc = add_account(service)
+    small = b"S" * (50 * 1024)
+    big = b"G" * (150 * 1024)
+    mid = store.ingest_message(
+        service.db, service.data_dir, acc["id"], "INBOX",
+        make_raw(
+            "一大一小", "正文", date_ts=BASE_TS,
+            attachments=[("small.bin", "application/octet-stream", small), ("big.bin", "application/octet-stream", big)],
+        ),
+        uid=1,
+    )
+    monkeypatch.setattr(service_mod, "ZIP_MAX_BYTES", 100 * 1024)
+    idx = _att_index(service, mid)
+    ismall, ibig = int(idx["small.bin"]["idx"]), int(idx["big.bin"]["idx"])
+
+    # 只选小附件成功
+    _, data = service.get_attachments_zip_many([{"message_id": mid, "idx": ismall}])
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        assert zf.read(zf.namelist()[0]) == small
+
+    # 只选大附件：索引表预检即 413，不读 .eml
+    def boom(row):
+        raise AssertionError("超限时不应读取原始邮件")
+
+    monkeypatch.setattr(service, "_raw_bytes", boom)
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip_many([{"message_id": mid, "idx": ibig}])
+    assert exc.value.status == 413
+    # 单封 ZIP 也会被预检拦下
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip(mid)
+    assert exc.value.status == 413
+
+
+def test_zip_accumulates_decoded_bytes_when_index_size_is_stale(service, monkeypatch):
+    import xmail.service as service_mod
+
+    acc = add_account(service)
+    a = b"X" * (60 * 1024)
+    b = b"Y" * (60 * 1024)
+    mid = store.ingest_message(
+        service.db, service.data_dir, acc["id"], "INBOX",
+        make_raw(
+            "索引大小过期", "正文", date_ts=BASE_TS,
+            attachments=[("a.bin", "application/octet-stream", a), ("b.bin", "application/octet-stream", b)],
+        ),
+        uid=1,
+    )
+    monkeypatch.setattr(service_mod, "ZIP_MAX_BYTES", 100 * 1024)
+    idx = _att_index(service, mid)
+    ia, ib = int(idx["a.bin"]["idx"]), int(idx["b.bin"]["idx"])
+    # 模拟索引 size 偏小（如旧数据），预检通过但真实解码超限
+    service.db.execute("UPDATE message_attachments SET size=1 WHERE message_id=?", (mid,))
+
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip_many([{"message_id": mid, "idx": ia}, {"message_id": mid, "idx": ib}])
+    assert exc.value.status == 413
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip(mid)
+    assert exc.value.status == 413
+
+
+def test_zip_many_skips_missing_idx_and_inline_only(service):
+    acc = add_account(service)
+    mid = store.ingest_message(
+        service.db, service.data_dir, acc["id"], "INBOX",
+        make_raw(
+            "混合选择", "正文", date_ts=BASE_TS,
+            html='<p><img src="cid:c1"></p>',
+            inline_images=[("c1", "image/png", PNG)],
+            attachments=[("ok.txt", "text/plain", b"ok")],
+        ),
+        uid=1,
+    )
+    idx = _att_index(service, mid)
+    iok = int(idx["ok.txt"]["idx"])
+    inline_idx = next(int(r["idx"]) for r in idx.values() if int(r["inline"]) == 1)
+
+    _, data = service.get_attachments_zip_many([
+        {"message_id": mid, "idx": iok},
+        {"message_id": mid, "idx": 999},          # 不存在的 idx → 跳过
+        {"message_id": 99999, "idx": 0},           # 不存在的邮件 → 跳过
+    ])
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        assert zf.namelist() == ["ok.txt"]
+        assert zf.read("ok.txt") == b"ok"
+
+    # 只选 inline 附件：不算可下载附件 → 404
+    with pytest.raises(ApiError) as exc:
+        service.get_attachments_zip_many([{"message_id": mid, "idx": inline_idx}])
+    assert exc.value.status == 404

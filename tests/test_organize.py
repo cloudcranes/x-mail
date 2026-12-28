@@ -736,3 +736,127 @@ def test_sync_publishes_events(service, fake_imap):
         assert any(k["kind"] == "change" and k.get("action") == "sync" for k in kinds)
     finally:
         svc.events.unsubscribe(q)
+
+
+# ============================================================
+# 代码审查修复回归（批 C：P1-8 / P2-4 / P1-3）
+# ============================================================
+def test_save_folders_keeps_folder_missing_from_list_when_targeted_list_finds_it(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    state.add_message("INBOX", make_raw("收件", "a", date_ts=1700000001))
+    state.add_message("项目", make_raw("项目邮件", "p", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    aid = acc["id"]
+    assert svc.sync.sync_account(aid)["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='项目'") == 1
+
+    # 单次 LIST 漏掉该文件夹，但定向 LIST 仍能查到 → 保留本地数据
+    state.hidden_from_list.add("项目")
+    assert svc.sync.sync_account(aid)["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='项目'") == 1
+    assert svc.db.query_one("SELECT 1 FROM account_folders WHERE account_id=? AND name='项目'", (aid,)) is not None
+    assert svc.db.query_one("SELECT 1 FROM folders WHERE account_id=? AND name='项目'", (aid,)) is not None
+
+
+def test_save_folders_keeps_noselect_folder_and_marks_unsynced(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    state.add_message("INBOX", make_raw("收件", "a", date_ts=1700000001))
+    state.add_message("项目", make_raw("项目邮件", "p", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    aid = acc["id"]
+    assert svc.sync.sync_account(aid)["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='项目'") == 1
+    af = svc.db.query_one("SELECT synced FROM account_folders WHERE account_id=? AND name='项目'", (aid,))
+    assert af["synced"] == 1
+
+    # 文件夹临时被标为 \Noselect：LIST 仍返回但归类跳过 → 保留数据，只标记待重新同步
+    state.folders["项目"]["noselect"] = True
+    assert svc.sync.sync_account(aid)["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='项目'") == 1
+    af = svc.db.query_one("SELECT synced FROM account_folders WHERE account_id=? AND name='项目'", (aid,))
+    assert af["synced"] == 0
+
+
+def test_removed_folder_clears_backfill_meta_and_recreate_backfills(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    for i in range(3):
+        state.add_message("项目", make_raw(f"旧项目{i}", "x", date_ts=1700000001 + i))
+    acc = _account(svc, fake_imap)
+    aid = acc["id"]
+    svc.config.initial_sync = 2
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    # 第二轮对账回填最早一封，游标落到 '0'
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 1}
+    assert svc.db.get_meta(svc.sync._backfill_key(aid, "项目"), "") == "0"
+    svc.db.set_meta(svc.sync._backfill_retry_key(aid, "项目"), '{"1":1}')
+
+    # 服务器删除该文件夹：本地清理的同时清掉回填游标与重试表
+    state.folders.pop("项目")
+    assert svc.sync.sync_account(aid, scope="full")["ok"]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='项目'") == 0
+    assert svc.db.get_meta(svc.sync._backfill_key(aid, "项目"), "") == ""
+    assert svc.db.get_meta(svc.sync._backfill_retry_key(aid, "项目"), "") == ""
+
+    # 同名文件夹重建：新 UID 空间从头开始，历史回填不被旧游标卡死
+    state.add_folder("项目")
+    for i in range(5):
+        state.add_message("项目", make_raw(f"新项目{i}", "y", date_ts=1700001000 + i))
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='项目'") == 2
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 3}
+    rows = svc.db.query("SELECT subject FROM messages WHERE folder='项目' ORDER BY uid")
+    assert [r["subject"] for r in rows] == [f"新项目{i}" for i in range(5)]
+
+
+def test_move_uid_conflict_merges_labels_into_existing_row(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    state.add_message("INBOX", make_raw("待移动", "x", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    aid = acc["id"]
+    assert svc.sync.sync_account(aid)["ok"]
+    m1 = svc.db.scalar("SELECT id FROM messages WHERE folder='INBOX'")
+    l1 = svc.create_label({"name": "原标签"})
+    l2 = svc.create_label({"name": "目标标签"})
+    svc.bulk_action([m1], "add_label", label_id=l1["id"])
+
+    # 目标文件夹本地残留同 UIDVALIDITY 的旧行（uid=500），远端 MOVE 后的新 UID 也是 500
+    other = ingest_message(
+        svc.db, svc.data_dir, aid, "项目",
+        make_raw("占位邮件", "z", date_ts=1700000002), uid=500, uidvalidity=100,
+    )
+    svc.bulk_action([other], "add_label", label_id=l2["id"])
+    m1_path = svc.data_dir / svc.db.scalar("SELECT raw_path FROM messages WHERE id=?", (m1,))
+    state.folders["项目"]["next_uid"] = 500
+
+    res = svc.bulk_action([m1], "move", folder="项目")
+    assert res == {"ok": True, "updated": 1}
+    rows = svc.db.query("SELECT id, uid FROM messages WHERE folder='项目' ORDER BY id")
+    assert [(r["id"], r["uid"]) for r in rows] == [(other, 500)]
+    labels = {r["label_id"] for r in svc.db.query("SELECT label_id FROM message_labels WHERE message_id=?", (other,))}
+    assert labels == {l1["id"], l2["id"]}
+    assert not m1_path.exists()
+
+
+def test_move_uid_conflict_old_uidvalidity_detaches_stale_row(service, fake_imap):
+    svc, state = service, fake_imap.state
+    _add_org_folders(state)
+    state.add_message("INBOX", make_raw("待移动", "x", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    aid = acc["id"]
+    assert svc.sync.sync_account(aid)["ok"]
+    m1 = svc.db.scalar("SELECT id FROM messages WHERE folder='INBOX'")
+    # 冲突行属于旧 UIDVALIDITY 代次：其 UID 已失效，清掉后让本行占用新 UID
+    other = ingest_message(
+        svc.db, svc.data_dir, aid, "项目",
+        make_raw("旧代占位", "z", date_ts=1700000002), uid=500, uidvalidity=99,
+    )
+    state.folders["项目"]["next_uid"] = 500
+
+    assert svc.bulk_action([m1], "move", folder="项目") == {"ok": True, "updated": 1}
+    rows = {r["id"]: r for r in svc.db.query("SELECT id, uid, uidvalidity FROM messages WHERE folder='项目'")}
+    assert rows[m1]["uid"] == 500 and rows[m1]["uidvalidity"] == 100
+    assert rows[other]["uid"] is None and rows[other]["uidvalidity"] == 0

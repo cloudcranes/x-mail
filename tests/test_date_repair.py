@@ -357,3 +357,177 @@ def test_ingest_rollback_keeps_existing_raw_file(service, monkeypatch):
         ingest_message(db, service.data_dir, int(aid), "INBOX", raw + b"\nX-New: 1\n", uid=5)
     assert store_mod.raw_abs(service.data_dir, before_path).is_file()
     assert store_mod.raw_abs(service.data_dir, before_path).read_bytes() == before_bytes
+
+
+# ---------------- P2-1 暂停账户 / FETCH NO 不能当完成 ----------------
+
+
+def test_repair_records_disabled_accounts_and_rechecks_after_enable(service):
+    db = service.db
+    aid = int(
+        db.execute(
+            "INSERT INTO accounts(email,display_name,provider,imap_host,created_at,enabled) "
+            "VALUES('paused@139.com','paused','custom','127.0.0.1',1,0)"
+        ).lastrowid
+    )
+    mid = _insert_raw_message(
+        db, service.data_dir, aid,
+        _strip_date(make_raw("暂停账户邮件", date_ts=1500000000)), uid=5,
+    )
+    calls: list[tuple[int, str, list[int]]] = []
+
+    def fetcher(a, f, u):
+        calls.append((a, f, u))
+        return {5: 1496322348}
+
+    stats = date_repair.repair_missing_dates(db, service.data_dir, fetch_internaldates=fetcher)
+    assert calls == []  # 暂停账户不发起查询
+    assert stats["remaining"] == 1
+    assert db.get_meta(date_repair.REPAIR_META_KEY, "") == "1"
+    assert db.get_meta(date_repair.UNCHECKED_META_KEY, None) == f"[{aid}]"
+
+    # 仍暂停：每轮都会重新看一眼，但依旧不能查，也不当作完成
+    stats2 = date_repair.repair_missing_dates(db, service.data_dir, fetch_internaldates=fetcher)
+    assert calls == [] and stats2["skipped"] == 0
+    assert db.get_meta(date_repair.UNCHECKED_META_KEY, None) == f"[{aid}]"
+
+    # 启用后自动补查（无需 force）
+    db.execute("UPDATE accounts SET enabled=1 WHERE id=?", (aid,))
+    stats3 = date_repair.repair_missing_dates(db, service.data_dir, fetch_internaldates=fetcher)
+    assert calls == [(aid, "INBOX", [5])]
+    assert stats3["repaired_remote"] == 1 and stats3["remaining"] == 0
+    assert db.get_meta(date_repair.UNCHECKED_META_KEY, None) == "[]"
+    assert int(db.query_one("SELECT date_ts FROM messages WHERE id=?", (mid,))["date_ts"]) == 1496322348
+
+    # 待查列表清空后才真正跳过
+    stats4 = date_repair.repair_missing_dates(
+        db, service.data_dir, fetch_internaldates=lambda a, f, u: pytest.fail("不应再次拉取远端")
+    )
+    assert stats4["skipped"] == 1
+
+
+def test_repair_legacy_completion_marker_without_unchecked_key_reruns_once(service):
+    db = service.db
+    aid = int(
+        db.execute(
+            "INSERT INTO accounts(email,display_name,provider,imap_host,created_at) "
+            "VALUES('legacy@139.com','legacy','custom','127.0.0.1',1)"
+        ).lastrowid
+    )
+    mid = _insert_raw_message(
+        db, service.data_dir, aid,
+        _strip_date(make_raw("旧版本完成标记", date_ts=1500000000)), uid=8,
+    )
+    # 旧版本只写完成标记，没有 UNCHECKED 键 → 自动重扫一次并补写待查列表
+    db.set_meta(date_repair.REPAIR_META_KEY, "1")
+    db.delete_meta(date_repair.UNCHECKED_META_KEY)
+    calls: list[list[int]] = []
+    stats = date_repair.repair_missing_dates(
+        db, service.data_dir,
+        fetch_internaldates=lambda a, f, u: calls.append(u) or {8: 1496322348},
+    )
+    assert stats["skipped"] == 0 and stats["repaired_remote"] == 1
+    assert calls == [[8]]
+    assert db.get_meta(date_repair.UNCHECKED_META_KEY, None) == "[]"
+    assert int(db.query_one("SELECT date_ts FROM messages WHERE id=?", (mid,))["date_ts"]) == 1496322348
+
+
+class _NoFetchImap:
+    """select/response 正常、但 UID FETCH 一律 NO 的假连接。"""
+
+    def __init__(self) -> None:
+        self.logged_out = False
+        self.selects: list[str] = []
+
+    def select(self, mailbox: str, readonly: bool = False):
+        self.selects.append(str(mailbox))
+        return "OK", [b"1"]
+
+    def response(self, key: str):
+        return key, [b"1"]
+
+    def uid(self, command: str, *args: object):
+        if command == "FETCH":
+            return "NO", [b"temporary failure"]
+        return "OK", [b""]
+
+    def logout(self) -> None:
+        self.logged_out = True
+
+
+def test_imap_internaldate_fetcher_fetch_no_keeps_connection_and_retries(service, monkeypatch):
+    db = service.db
+    aid = int(
+        db.execute(
+            "INSERT INTO accounts(email,display_name,provider,imap_host,created_at) "
+            "VALUES('nofetch@139.com','nofetch','custom','127.0.0.1',1)"
+        ).lastrowid
+    )
+    _insert_raw_message(
+        db, service.data_dir, aid,
+        _strip_date(make_raw("FETCH NO", date_ts=1500000000)), uid=11,
+    )
+    fake = _NoFetchImap()
+    monkeypatch.setattr(service.sync, "_connect", lambda account: fake)
+    fetcher = date_repair.IMAPInternaldateFetcher(db, service.sync)
+    try:
+        assert fetcher(aid, "INBOX", [11]) == {}
+        assert fetcher.last_error is True
+        assert fake.logged_out is False  # FETCH NO 不丢弃连接
+        assert aid in fetcher._conns
+    finally:
+        fetcher.close()
+    assert fake.logged_out is True
+
+    fake2 = _NoFetchImap()
+    monkeypatch.setattr(service.sync, "_connect", lambda account: fake2)
+    stats = date_repair.repair_missing_dates(db, service.data_dir, sync_manager=service.sync)
+    assert stats["retryable"] == 1
+    assert db.get_meta(date_repair.REPAIR_META_KEY, "") != "1"
+
+
+# ---------------- P2-2 literal 之后的 trailer 解析 ----------------
+
+
+def test_fetch_messages_reads_uid_flags_internaldate_from_literal_trailer():
+    raw = b"Subject: trailer\r\n\r\nbody\r\n"
+
+    class TrailerImap:
+        def uid(self, command: str, *args: object):
+            assert command == "FETCH"
+            return "OK", [
+                (b"* 1 FETCH (BODY[] {%d}\r\n" % len(raw), raw),
+                b' UID 42 FLAGS (\\Seen \\Flagged) INTERNALDATE "01-Jun-2017 21:05:48 +0800")\r\n',
+            ]
+
+    items = imap_client.fetch_messages(TrailerImap(), [42])
+    assert len(items) == 1
+    assert items[0]["uid"] == 42
+    assert items[0]["raw"] == raw
+    assert items[0]["flags"] == {"\\seen", "\\flagged"}
+    assert items[0]["internaldate"] == "01-Jun-2017 21:05:48 +0800"
+
+
+def test_bare_message_without_date_keeps_date_raw_empty_for_later_repair(service):
+    raw = _strip_date(make_raw("无任何日期头", date_ts=1500000000))
+    p = parser.parse_raw_message(raw)
+    assert p["date_raw"] == ""
+    before = int(time.time())
+    assert before - 5 <= p["date_ts"] <= int(time.time()) + 5
+
+    aid = int(
+        service.db.execute(
+            "INSERT INTO accounts(email,display_name,provider,imap_host,created_at) "
+            "VALUES('bare@139.com','bare','custom','127.0.0.1',1)"
+        ).lastrowid
+    )
+    mid = ingest_message(service.db, service.data_dir, aid, "INBOX", raw, uid=3)
+    row = service.db.query_one("SELECT date_raw FROM messages WHERE id=?", (mid,))
+    assert row["date_raw"] == ""
+    stats = date_repair.repair_missing_dates(
+        service.db, service.data_dir,
+        fetch_internaldates=lambda a, f, u: {3: 1496322348},
+    )
+    assert stats["repaired_remote"] == 1
+    row2 = service.db.query_one("SELECT date_ts, date_raw FROM messages WHERE id=?", (mid,))
+    assert int(row2["date_ts"]) == 1496322348 and row2["date_raw"]

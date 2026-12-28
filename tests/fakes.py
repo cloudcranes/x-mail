@@ -26,12 +26,22 @@ class FakeIMAPState:
         self.password = "app-secret"
         self.uidvalidity = 100
         self.list_fail = False
+        self.hidden_from_list: set[str] = set()
+        # 故障注入（供 P1-2 / P1-3 / P1-4 / P1-5 回归测试使用）
+        self.fail_select_at: dict[str, set[int]] = {}   # {folder: {第 N 次 SELECT 失败（1 起）}}
+        self.select_counts: dict[str, int] = {}
+        self.fail_move_uids: set[int] = set()           # 这些 UID 的 MOVE/COPY 一律 NO
+        self.fail_expunge = False                       # UID EXPUNGE 与 EXPUNGE 一律 NO
+        self.no_copyuid = False                         # MOVE/COPY 成功但不返回 COPYUID
         self.add_folder("INBOX")
         self.add_folder("已发送", special="\\Sent")
         self.add_folder("垃圾箱", special="\\Trash")
 
-    def add_folder(self, name: str, special: str = "") -> None:
-        self.folders[name] = {"uidvalidity": self.uidvalidity, "next_uid": 1, "messages": {}, "special": special}
+    def add_folder(self, name: str, special: str = "", noselect: bool = False) -> None:
+        self.folders[name] = {
+            "uidvalidity": self.uidvalidity, "next_uid": 1, "messages": {}, "special": special,
+            "noselect": bool(noselect),
+        }
 
     def add_message(self, folder: str, raw: bytes, flags: set[str] | None = None, internaldate: int | None = None) -> int:
         f = self.folders[folder]
@@ -88,7 +98,7 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
                     if state.list_fail:
                         self._send(f"{tag} NO LIST temporarily unavailable")
                     else:
-                        self._list(tag, state)
+                        self._list(tag, state, rest)
                 elif cmd == "CREATE":
                     name = self._mailbox(rest.strip())
                     if not name or name in state.folders:
@@ -100,6 +110,11 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
                     name = self._mailbox(rest.strip())
                     if name not in state.folders:
                         self._send(f"{tag} NO Mailbox does not exist")
+                        continue
+                    count = state.select_counts.get(name, 0) + 1
+                    state.select_counts[name] = count
+                    if count in state.fail_select_at.get(name, set()):
+                        self._send(f"{tag} NO SELECT failed (injected)")
                         continue
                     selected = name
                     f = state.folders[name]
@@ -114,6 +129,18 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
                     self._ok(tag, "NOOP completed")
                 elif cmd == "UID":
                     self._uid(tag, rest, state, selected)
+                elif cmd == "EXPUNGE":
+                    if state.fail_expunge:
+                        self._send(f"{tag} NO EXPUNGE failed (injected)")
+                        continue
+                    f = state.folders.get(selected)
+                    if f is None:
+                        self._send(f"{tag} NO No mailbox selected")
+                        continue
+                    for uid in list(f["messages"].keys()):
+                        if "\\Deleted" in f["messages"][uid]["flags"]:
+                            f["messages"].pop(uid, None)
+                    self._ok(tag, "EXPUNGE completed")
                 elif cmd == "LOGOUT":
                     self._send("* BYE Fake IMAP logging out")
                     self._ok(tag, "LOGOUT completed")
@@ -145,9 +172,26 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
         token = token.split(" ", 1)[0] if token else token
         return decode_mutf7(self._unquote(token))
 
-    def _list(self, tag: str, state: FakeIMAPState) -> None:
+    def _list(self, tag: str, state: FakeIMAPState, rest: str = "") -> None:
+        pattern = ""
+        parts = rest.strip().split(None, 1)
+        if len(parts) > 1:
+            pattern = self._unquote(parts[1].strip())
+            if pattern and not pattern.endswith("*"):
+                pattern = decode_mutf7(pattern)
+        wildcard = pattern in ("", "*", "%")
         for name, f in state.folders.items():
+            if not wildcard:
+                if pattern.endswith("*"):
+                    if not name.startswith(pattern[:-1]):
+                        continue
+                elif name != pattern:
+                    continue
+            if wildcard and name in state.hidden_from_list:
+                continue
             flags = "\\HasNoChildren" + (" " + f["special"] if f["special"] else "")
+            if f.get("noselect"):
+                flags = "\\Noselect " + flags
             encoded = encode_mutf7(name)
             token = encoded if re.fullmatch(r"[A-Za-z0-9._\-\[\]/]+", encoded) else '"' + encoded + '"'
             self._send(f'* LIST ({flags}) "/" {token}')
@@ -226,6 +270,9 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
             if target not in state.folders:
                 self._send(f"{tag} NO [TRYCREATE] No such mailbox")
                 return
+            if any(self._in_set(uid, uid_set) for uid in state.fail_move_uids):
+                self._send(f"{tag} NO move failed (injected)")
+                return
             moved = []
             for uid in sorted(msgs.keys()):
                 if not self._in_set(uid, uid_set):
@@ -236,13 +283,16 @@ class _IMAPHandler(socketserver.StreamRequestHandler):
             if op == "MOVE":
                 for uid, _ in moved:
                     msgs.pop(uid, None)
-            if moved:
+            if moved and not state.no_copyuid:
                 src = ",".join(str(u) for u, _ in moved)
                 dst = ",".join(str(n) for _, n in moved)
                 self._send(f"* OK [COPYUID {state.folders[target]['uidvalidity']} {src} {dst}] Moved")
             self._ok(tag, f"{op} completed")
             return
         if op == "EXPUNGE":
+            if state.fail_expunge:
+                self._send(f"{tag} NO EXPUNGE failed (injected)")
+                return
             for uid in list(msgs.keys()):
                 if "\\Deleted" in msgs[uid]["flags"] and self._in_set(uid, args.strip()):
                     msgs.pop(uid, None)

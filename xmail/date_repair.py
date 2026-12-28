@@ -4,6 +4,7 @@ from __future__ import annotations
 import email
 import email.policy
 import email.utils
+import json
 import logging
 import re
 from pathlib import Path
@@ -17,8 +18,30 @@ from .store import raw_abs
 log = logging.getLogger("xmail.date_repair")
 
 REPAIR_META_KEY = "repair_missing_dates.v1"
+# 上次因账户暂停/未启用而无法查询 INTERNALDATE 的账户 id 列表（JSON）；启用后可自动补查。
+UNCHECKED_META_KEY = "date_repair.unchecked_accounts"
 # (account_id, folder, uids) -> {uid: unix_ts}
 FetchInternaldates = Callable[[int, str, list[int]], dict[int, int]]
+
+
+def _load_unchecked_accounts(db: Database) -> list[int] | None:
+    """读取待补查账户列表；键不存在或格式异常时返回 None（旧版本完成标记，需要重扫一次）。"""
+    raw = db.get_meta(UNCHECKED_META_KEY, None)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(str(raw))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, list):
+        return None
+    out: list[int] = []
+    for item in data:
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 class IMAPInternaldateFetcher:
@@ -69,6 +92,8 @@ class IMAPInternaldateFetcher:
                 part = uids[i:i + 100]
                 typ, data = imap.uid("FETCH", ",".join(str(int(u)) for u in part), "(UID INTERNALDATE)")
                 if typ != "OK":
+                    # 服务端明确拒绝该批：本轮不能视为完成，后续启动继续补查。
+                    self.last_error = True
                     continue
                 for item in data or []:
                     head = item[0] if isinstance(item, tuple) and item else item
@@ -108,13 +133,30 @@ def repair_missing_dates(
 
     优先读本地 .eml 的 Received 头；读不到的按账户拉取 IMAP INTERNALDATE（只读，不改正文/已读状态）。
     """
-    if not force and str(db.get_meta(REPAIR_META_KEY, "") or "") == "1":
-        return {"skipped": 1, "scanned": 0, "repaired_local": 0, "repaired_remote": 0, "remaining": 0}
+    meta_done = str(db.get_meta(REPAIR_META_KEY, "") or "") == "1"
+    unchecked_prev = _load_unchecked_accounts(db)
+    pending: list[int] | None = None
+    if not force and meta_done:
+        if unchecked_prev is not None and not unchecked_prev:
+            return {"skipped": 1, "scanned": 0, "repaired_local": 0, "repaired_remote": 0, "remaining": 0}
+        if unchecked_prev:
+            # 上一轮有账户因暂停未查：只补查这些账户的残留邮件。
+            pending = unchecked_prev
+        # unchecked_prev 为 None（旧版本只写了完成标记）→ 全量重扫一次，补写待查列表后即可正常跳过。
 
-    rows = db.query(
-        "SELECT id, account_id, folder, uid, raw_path FROM messages "
-        "WHERE date_raw IS NULL OR date_raw='' ORDER BY account_id, folder, uid, id"
-    )
+    if pending:
+        marks = ",".join("?" for _ in pending)
+        rows = db.query(
+            "SELECT id, account_id, folder, uid, raw_path FROM messages "
+            f"WHERE (date_raw IS NULL OR date_raw='') AND account_id IN ({marks}) "
+            "ORDER BY account_id, folder, uid, id",
+            tuple(pending),
+        )
+    else:
+        rows = db.query(
+            "SELECT id, account_id, folder, uid, raw_path FROM messages "
+            "WHERE date_raw IS NULL OR date_raw='' ORDER BY account_id, folder, uid, id"
+        )
     scanned = len(rows)
     local_fixes: dict[int, int] = {}
     unresolved: list[Any] = []
@@ -147,11 +189,22 @@ def repair_missing_dates(
             if cur.rowcount:
                 local_applied += 1
 
+    active_accounts = {
+        int(r["id"])
+        for r in db.query("SELECT id FROM accounts WHERE enabled=1 AND provider<>'demo'")
+    }
+    unqueried_aids: list[int] = []
     groups: dict[tuple[int, str], dict[int, list[int]]] = {}
     for r in unresolved:
         if r["uid"] is None:
             continue
-        groups.setdefault((int(r["account_id"]), str(r["folder"])), {}).setdefault(int(r["uid"]), []).append(int(r["id"]))
+        aid = int(r["account_id"])
+        if aid not in active_accounts:
+            # 暂停/演示账户本轮无法查询：记下来，启用后自动补查，不当作「已完成」。
+            if aid not in unqueried_aids:
+                unqueried_aids.append(aid)
+            continue
+        groups.setdefault((aid, str(r["folder"])), {}).setdefault(int(r["uid"]), []).append(int(r["id"]))
 
     fetcher = fetch_internaldates
     own_fetcher = False
@@ -202,6 +255,7 @@ def repair_missing_dates(
     retryable = 1 if (lookup_failed and not force) else 0
     if not lookup_failed:
         db.set_meta(REPAIR_META_KEY, "1")
+        db.set_meta(UNCHECKED_META_KEY, json.dumps(unqueried_aids, separators=(",", ":")))
     stats = {
         "skipped": 0,
         "scanned": scanned,

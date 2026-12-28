@@ -912,3 +912,28 @@ def test_imap_ssl_context_supports_139_static_rsa_cipher():
 
     names = {c["name"] for c in _ssl_context().get_ciphers()}
     assert "AES256-GCM-SHA384" in names
+
+
+def test_delete_message_rows_keeps_shared_raw_file(service):
+    svc = service
+    acc = add_account(svc)
+    m1 = store.ingest_message(
+        svc.db, svc.data_dir, acc["id"], "INBOX", make_raw("共享一", "x", date_ts=1700000001), uid=1, uidvalidity=100,
+    )
+    m2 = store.ingest_message(
+        svc.db, svc.data_dir, acc["id"], "INBOX", make_raw("共享二", "y", date_ts=1700000002), uid=2, uidvalidity=100,
+    )
+    p1 = svc.db.query_one("SELECT raw_path FROM messages WHERE id=?", (m1,))["raw_path"]
+    # 两行共用同一份 .eml（移动认领/去重合并后的形态）
+    svc.db.execute("UPDATE messages SET raw_path=? WHERE id=?", (p1, m2))
+    path = svc.data_dir / p1
+    assert path.is_file()
+
+    row1 = svc.db.query_one("SELECT * FROM messages WHERE id=?", (m1,))
+    store.delete_message_rows(svc.db, svc.data_dir, [row1])
+    assert path.is_file()  # 另一行仍引用，不删文件
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE id=?", (m2,)) == 1
+
+    row2 = svc.db.query_one("SELECT * FROM messages WHERE id=?", (m2,))
+    store.delete_message_rows(svc.db, svc.data_dir, [row2])
+    assert not path.exists()

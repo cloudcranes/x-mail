@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 import time
 from typing import Any, Iterator
 
@@ -818,10 +819,17 @@ class RuleEngine:
                         located = imap_client.move_selected(imap, int(row["uid"]), dest)
                         if located is not None:
                             validity, uid = located
-                            self.db.execute(
-                                "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=? WHERE id=?",
-                                (dest, dest_role, int(uid), int(validity), now, row["id"]),
-                            )
+                            try:
+                                self.db.execute(
+                                    "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=? WHERE id=?",
+                                    (dest, dest_role, int(uid), int(validity), now, row["id"]),
+                                )
+                            except sqlite3.IntegrityError:
+                                log.warning("block move: uid %s already exists in %s, detaching", uid, dest)
+                                self.db.execute(
+                                    "UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=? WHERE id=?",
+                                    (dest, dest_role, now, row["id"]),
+                                )
                         else:
                             self.db.execute(
                                 "UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=? WHERE id=?",
@@ -869,7 +877,7 @@ class RuleEngine:
                     try:
                         imap_client.select_folder(imap, row["folder"])
                         imap_selected = row["folder"]
-                    except MailError:
+                    except Exception:
                         log.warning("rule %s: select folder %s failed", rule["id"], row["folder"])
                         imap_selected = ""
                 _changed, _failed = self._apply_rule_result(
@@ -879,11 +887,11 @@ class RuleEngine:
                 if bool(rule["stop_processing"] if "stop_processing" in rule.keys() else 1):
                     break
         finally:
-            if imap is not None and imap_selected and imap_selected != folder:
+            if imap is not None and imap_selected != folder:
                 try:
                     imap_client.select_folder(imap, folder)
-                except MailError:
-                    log.warning("rule apply: restore folder %s failed", folder)
+                except Exception as exc:
+                    raise MailError(f"rule apply: restore folder {folder} failed: {exc}") from exc
         return matched_any
 
     def _apply_rule_result(
@@ -954,11 +962,19 @@ class RuleEngine:
                         located = imap_client.move_selected(imap, int(row["uid"]), dest) if remote else None
                         if located is not None:
                             validity, uid = located
-                            self.db.execute(
-                                "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=?, "
-                                "snoozed_until=NULL WHERE id=?",
-                                (dest, dest_role, int(uid), int(validity), now, row["id"]),
-                            )
+                            try:
+                                self.db.execute(
+                                    "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=?, "
+                                    "snoozed_until=NULL WHERE id=?",
+                                    (dest, dest_role, int(uid), int(validity), now, row["id"]),
+                                )
+                            except sqlite3.IntegrityError:
+                                log.warning("rule %s: uid %s already exists in %s, detaching", rule["id"], uid, dest)
+                                self.db.execute(
+                                    "UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=?, "
+                                    "snoozed_until=NULL WHERE id=?",
+                                    (dest, dest_role, now, row["id"]),
+                                )
                         else:
                             self.db.execute(
                                 "UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=?, "

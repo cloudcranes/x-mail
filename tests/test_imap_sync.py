@@ -1,6 +1,7 @@
 """IMAP 同步与远端操作测试（基于本机假 IMAP 服务器）。"""
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -11,6 +12,8 @@ from fakes import FakeIMAPServer, FakeSMTPServer
 from helpers import add_account, make_raw
 from xmail import imap_client, sync as sync_module
 from xmail.imap_client import MailError
+from xmail.imap_utf7 import encode_mutf7
+from xmail.service import ApiError
 
 
 @pytest.fixture
@@ -368,6 +371,55 @@ def test_idle_wait_returns_on_push_and_stop():
         server_sock.close()
 
 
+def test_idle_wait_accepts_exists_pushed_before_continuation():
+    client_sock, server_sock = socket.socketpair()
+    sent = []
+
+    class FakeImap:
+        def socket(self):
+            return client_sock
+
+        def _new_tag(self):
+            return b"T1"
+
+        def send(self, data):
+            sent.append(data)
+            if b"IDLE" in data:
+                # 先推 EXISTS 再回 "+ idling"，不能因为还没 started 就丢掉推送
+                server_sock.sendall(b"* 5 EXISTS\r\n+ idling\r\n")
+
+    try:
+        assert imap_client.idle_wait(FakeImap(), None, max_wait=2, poll=0.05) is True
+        assert any(b"DONE" in s for s in sent)
+    finally:
+        client_sock.close()
+        server_sock.close()
+
+
+def test_idle_wait_ok_termination_returns_false_without_raising():
+    client_sock, server_sock = socket.socketpair()
+    sent = []
+
+    class FakeImap:
+        def socket(self):
+            return client_sock
+
+        def _new_tag(self):
+            return b"T1"
+
+        def send(self, data):
+            sent.append(data)
+            if b"IDLE" in data:
+                server_sock.sendall(b"+ idling\r\nT1 OK IDLE terminated\r\n")
+
+    try:
+        assert imap_client.idle_wait(FakeImap(), None, max_wait=2, poll=0.05) is False
+        assert any(b"DONE" in s for s in sent)
+    finally:
+        client_sock.close()
+        server_sock.close()
+
+
 def test_idle_watcher_triggers_sync_on_push(service, fake_imap, monkeypatch):
     acc = _account(service, fake_imap)
     events = []
@@ -398,6 +450,41 @@ def test_idle_watcher_triggers_sync_on_push(service, fake_imap, monkeypatch):
     )
     service.sync._idle_account(int(acc["id"]), stop_ev)
     assert ("select", "INBOX", True) in events
+    assert ("sync", int(acc["id"]), "inbox") in events
+    assert calls["idle"] == 2
+
+
+def test_idle_watcher_resyncs_after_timeout_without_push(service, fake_imap, monkeypatch):
+    acc = _account(service, fake_imap)
+    events = []
+    calls = {"idle": 0}
+
+    class FakeIdleImap:
+        capabilities = ("IMAP4REV1", "IDLE")
+
+        def logout(self):
+            events.append("logout")
+
+    monkeypatch.setattr(service.sync, "_connect", lambda account: FakeIdleImap())
+    monkeypatch.setattr(imap_client, "select_folder", lambda imap, name, readonly=False: events.append(("select", name, readonly)) or 1)
+
+    stop_ev = threading.Event()
+
+    def fake_idle(imap, stop=None, max_wait=0):
+        calls["idle"] += 1
+        if calls["idle"] == 1:
+            return False  # IDLE 超时/服务器正常结束，没有收到推送
+        stop_ev.set()
+        return False
+
+    monkeypatch.setattr(imap_client, "idle_wait", fake_idle)
+    # 跳过 tight-loop 保护里的 1s 等待
+    monkeypatch.setattr(stop_ev, "wait", lambda timeout=None: False)
+    monkeypatch.setattr(
+        service.sync, "request_sync",
+        lambda aid, **kw: events.append(("sync", aid, kw.get("scope"))) or {"started": [aid]},
+    )
+    service.sync._idle_account(int(acc["id"]), stop_ev)
     assert ("sync", int(acc["id"]), "inbox") in events
     assert calls["idle"] == 2
 
@@ -536,9 +623,12 @@ def test_inbox_quick_sync_backlog_advances_without_skipping(service, fake_imap, 
     assert seen[0] == list(range(2, 502))
     folder = svc.db.query_one("SELECT last_uid FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
     assert folder["last_uid"] == 501
+    # 500 封整批拉取失败也要进入重试表（旧实现因 len(to_fetch)==500 不收集失败项）
+    assert svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "") != ""
 
+    base = len(seen)
     assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
-    assert seen[1] == list(range(502, 507))
+    assert seen[base] == list(range(502, 507))
     folder = svc.db.query_one("SELECT last_uid FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
     assert folder["last_uid"] == 506
 
@@ -836,3 +926,252 @@ def test_pending_followup_cleared_when_stopping(service, fake_imap):
     assert svc.sync.sync_account(aid, scope="inbox")["ok"]
     st = svc.sync.status()
     assert st["syncing"] == [] and st["pending"] == []
+
+
+# ============================================================
+# 代码审查修复回归（批 C：P1-2 / P1-3 / P1-4 / P1-5 / P1-6 / P1-7 / P2-10）
+# ============================================================
+def test_rule_restore_folder_failure_aborts_sync_round(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_folder("归档", special="\\Archive")
+    state.add_message("INBOX", make_raw("第一封", "a", date_ts=1700000001))
+    state.add_message("INBOX", make_raw("第二封", "b", date_ts=1700000002))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    # 同一封邮件连续命中两条规则：规则 1 移出 INBOX，规则 2 需要远端标星 → 选中归档夹后恢复 INBOX 失败
+    svc.create_rule({
+        "name": "先归档", "priority": 1, "match_subject": "第一封",
+        "action_move": "archive", "stop_processing": 0,
+    })
+    svc.create_rule({
+        "name": "再标星", "priority": 2, "match_subject": "第一封",
+        "action_star": 1,
+    })
+    state.fail_select_at["INBOX"] = {2}  # 第 2 次 SELECT INBOX（规则 finally 恢复选中夹）注入失败
+
+    res = svc.sync.sync_account(aid, scope="inbox")
+    assert res["ok"] is False and "restore folder" in res["error"]
+    # 恢复选中夹失败即中止本轮：第二封不入库（不会在错误选中的文件夹上按 INBOX UID 执行 STORE/MOVE）
+    rows = svc.db.query("SELECT subject, folder, folder_role FROM messages ORDER BY id")
+    assert [(r["subject"], r["folder"], r["folder_role"]) for r in rows] == [("第一封", "归档", "archive")]
+    assert state.select_counts["INBOX"] == 2
+    assert state.select_counts["归档"] == 1
+    assert not any("UID STORE" in c.upper() and " 2 " in c for c in state.commands)
+
+
+def test_fetch_ignores_unexpected_uids_in_main_and_backfill(service, fake_imap, monkeypatch):
+    svc, state = service, fake_imap.state
+    for i in range(3):
+        state.add_message("INBOX", make_raw(f"旧{i}", "x", date_ts=1700000000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 1
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 1}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 1
+
+    # 回填：请求的是旧 UID（1、2），服务端却返回 uid 999 → 白名单丢弃，不入库
+    calls: list[list[int]] = []
+
+    def stray(imap, uids, chunk=8):
+        calls.append(list(uids))
+        return [{"uid": 999, "flags": set(), "raw": make_raw("错夹报文", "y", date_ts=1700000005), "internaldate": ""}]
+
+    monkeypatch.setattr(imap_client, "fetch_messages", stray)
+    assert svc.sync.sync_account(aid, scope="inbox", _force_reconcile=True) == {"ok": True, "fetched": 0}
+    assert calls and 1 in calls[0] and 2 in calls[0]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE uid=999") == 0
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages") == 1
+
+    # 主拉：新增 uid 4，服务端只返回 uid 999 → 同样不入库，uid 4 进入重试表
+    state.add_message("INBOX", make_raw("新邮件", "z", date_ts=1700000006))
+    calls.clear()
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+    assert calls and 4 in calls[0]
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE uid=999") == 0
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE uid=4") == 0
+    retry = json.loads(svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "{}"))
+    assert retry.get("4") == 1
+
+
+def test_bulk_move_partial_success_keeps_failed_row_state(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_folder("归档", special="\\Archive")
+    for i in range(3):
+        state.add_message("INBOX", make_raw(f"移动{i}", "x", date_ts=1700000001 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    assert svc.sync.sync_account(aid)["ok"]
+    m1, m2, m3 = [r["id"] for r in svc.db.query("SELECT id FROM messages WHERE folder='INBOX' ORDER BY uid")]
+    label = svc.create_label({"name": "保留标签"})
+    assert svc.bulk_action([m1, m2, m3], "add_label", label_id=label["id"])["updated"] == 3
+    until = svc._now() + 3600
+    assert svc.snooze_messages([m2], until)["updated"] == 1
+
+    state.fail_move_uids.add(2)  # uid=2 的 MOVE 与回退 COPY 都被拒
+    res = svc.bulk_action([m1, m2, m3], "archive")
+    assert res == {"ok": True, "updated": 2, "skipped": 1}
+    rows = {r["id"]: r for r in svc.db.query("SELECT * FROM messages WHERE id IN (?,?,?)", (m1, m2, m3))}
+    assert rows[m1]["folder"] == "归档" and rows[m1]["folder_role"] == "archive" and rows[m1]["uid"] is not None
+    assert rows[m3]["folder"] == "归档" and rows[m3]["uid"] is not None
+    # 失败的那封保持原文件夹 / 标签 / 稍后提醒
+    assert rows[m2]["folder"] == "INBOX" and rows[m2]["uid"] == 2
+    assert svc.db.scalar(
+        "SELECT COUNT(*) FROM message_labels WHERE message_id=? AND label_id=?", (m2, label["id"])
+    ) == 1
+    assert rows[m2]["snoozed_until"] == until
+    assert svc.db.scalar("SELECT COUNT(*) FROM jobs WHERE dedupe_key=?", (f"snooze:{m2}",)) == 1
+    assert state.count("INBOX") == 1 and state.count("归档") == 2
+
+    # 强制对账不会把失败的 INBOX 行当「远端已删」清理
+    svc.db.execute("UPDATE folders SET last_reconcile_at=0 WHERE account_id=? AND name='INBOX'", (aid,))
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE id=?", (m2,)) == 1
+    assert svc.db.scalar(
+        "SELECT COUNT(*) FROM message_labels WHERE message_id=? AND label_id=?", (m2, label["id"])
+    ) == 1
+    assert svc.db.scalar("SELECT snoozed_until FROM messages WHERE id=?", (m2,)) == until
+
+
+def test_permanent_delete_expunge_failure_returns_502_and_keeps_local(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("垃圾箱", make_raw("废纸篓邮件", "x", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"])["ok"]
+    mid = svc.db.scalar("SELECT id FROM messages WHERE folder='垃圾箱'")
+    assert svc.db.scalar("SELECT folder_role FROM messages WHERE id=?", (mid,)) == "trash"
+
+    state.fail_expunge = True  # UID EXPUNGE 与普通 EXPUNGE 都返回 NO
+    with pytest.raises(ApiError) as excinfo:
+        svc.bulk_action([mid], "delete")
+    assert excinfo.value.status == 502 and "永久删除邮件失败" in str(excinfo.value)
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE id=?", (mid,)) == 1
+    assert state.count("垃圾箱") == 1
+
+    state.fail_expunge = False
+    assert svc.bulk_action([mid], "delete") == {"ok": True, "updated": 1}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE id=?", (mid,)) == 0
+    assert state.count("垃圾箱") == 0
+
+
+def test_move_without_copyuid_claims_uid_inline(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_folder("归档", special="\\Archive")
+    state.add_folder("所有邮件", special="\\All")
+    state.add_message("INBOX", make_raw("归档邮件", "a", date_ts=1700000001))
+    noid = make_raw("无ID邮件", "b", date_ts=1700000002).replace(b"Message-ID:", b"X-Removed-Message-ID:")
+    state.add_message("INBOX", noid)
+    acc = _account(svc, fake_imap)
+    assert svc.sync.sync_account(acc["id"])["ok"]
+    rows = {r["subject"]: r["id"] for r in svc.db.query("SELECT id, subject FROM messages WHERE folder='INBOX'")}
+    label = svc.create_label({"name": "保留标签"})
+    svc.bulk_action(list(rows.values()), "add_label", label_id=label["id"])
+
+    state.no_copyuid = True  # MOVE 成功但不返回 COPYUID
+    # 普通归档：本地 uid=NULL 后当场内联同步目标文件夹，认领新 UID
+    assert svc.bulk_action([rows["归档邮件"]], "archive") == {"ok": True, "updated": 1}
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (rows["归档邮件"],))
+    assert row["folder"] == "归档" and row["folder_role"] == "archive" and row["uid"] is not None
+    assert svc.db.scalar(
+        "SELECT COUNT(*) FROM message_labels WHERE message_id=? AND label_id=?", (row["id"], label["id"])
+    ) == 1
+    assert state.count("归档") == 1
+
+    # 移到 role='all' 的文件夹：无 Message-ID 邮件走 claim_null_uid 认领，不产生重复行
+    assert svc.bulk_action([rows["无ID邮件"]], "move", folder="所有邮件") == {"ok": True, "updated": 1}
+    row = svc.db.query_one("SELECT * FROM messages WHERE id=?", (rows["无ID邮件"],))
+    assert row["folder"] == "所有邮件" and row["folder_role"] == "all" and row["uid"] is not None
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='所有邮件'") == 1
+    assert svc.db.scalar(
+        "SELECT COUNT(*) FROM message_labels WHERE message_id=? AND label_id=?", (row["id"], label["id"])
+    ) == 1
+    assert state.count("所有邮件") == 1
+
+
+def test_to_fetch_500_partial_failure_collects_retry_without_overwriting_old(service, fake_imap, monkeypatch):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("起点", "a", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 1
+    assert svc.sync.sync_account(aid) == {"ok": True, "fetched": 1}
+    # 预置一条旧重试记录：uid=2 已失败 1 次
+    svc.db.set_meta(svc.sync._backfill_retry_key(aid, "INBOX"), json.dumps({"2": 1}))
+    for i in range(500):
+        state.add_message("INBOX", make_raw(f"积压{i}", "x", date_ts=1700000002 + i))
+
+    orig = imap_client.fetch_messages
+
+    def drop_two(imap, uids, chunk=8):
+        return [it for it in orig(imap, uids, chunk) if int(it["uid"]) not in (2, 3)]
+
+    monkeypatch.setattr(imap_client, "fetch_messages", drop_two)
+    assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 498}
+    retry = json.loads(svc.db.get_meta(svc.sync._backfill_retry_key(aid, "INBOX"), "{}"))
+    # 整批 500 封时失败项照常进入重试表；旧条目次数累加而不是被清零/丢弃
+    assert retry == {"2": 2, "3": 1}
+    folder = svc.db.query_one("SELECT last_uid FROM folders WHERE account_id=? AND name='INBOX'", (aid,))
+    assert folder["last_uid"] == 501
+
+
+def test_background_sync_force_reconcile_only_touches_inbox(service, fake_imap):
+    svc, state = service, fake_imap.state
+    for i in range(3):
+        state.add_message("INBOX", make_raw(f"收件{i}", "x", date_ts=1700000000 + i))
+        state.add_message("已发送", make_raw(f"已发{i}", "y", sender_email="user@example.com", date_ts=1700001000 + i))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    svc.config.initial_sync = 1
+    assert svc.sync.sync_account(aid, scope="full") == {"ok": True, "fetched": 2}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 1
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='已发送'") == 1
+    sent_before = svc.db.query_one(
+        "SELECT last_reconcile_at FROM folders WHERE account_id=? AND name='已发送'", (aid,)
+    )["last_reconcile_at"]
+    state.commands.clear()
+
+    # 排队合并为 background 后仍保留 force_reconcile：INBOX 强制对账并回填历史，已发送不强制对账
+    assert svc.sync.sync_account(aid, scope="background", _force_reconcile=True) == {"ok": True, "fetched": 2}
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='INBOX'") == 3
+    assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder='已发送'") == 1
+    sent_after = svc.db.query_one(
+        "SELECT last_reconcile_at FROM folders WHERE account_id=? AND name='已发送'", (aid,)
+    )["last_reconcile_at"]
+    assert sent_after == sent_before
+    # 强制对账只发生在 INBOX；已发送（以及空的垃圾箱等）没有 UID SEARCH ALL
+    selected = ""
+    search_folders: list[str] = []
+    for cmd in state.commands:
+        parts = cmd.split(" ", 2)
+        op = parts[1].upper() if len(parts) > 1 else ""
+        if op in ("SELECT", "EXAMINE"):
+            selected = parts[2] if len(parts) > 2 else ""
+        elif "UID SEARCH ALL" in cmd.upper():
+            search_folders.append(selected)
+    assert search_folders and "INBOX" in search_folders[0]
+    sent_encoded = encode_mutf7("已发送")
+    assert all("已发送" not in f and sent_encoded not in f for f in search_folders)
+
+
+def test_sync_flags_publishes_change_event(service, fake_imap):
+    svc, state = service, fake_imap.state
+    state.add_message("INBOX", make_raw("标记邮件", "x", date_ts=1700000001))
+    acc = _account(svc, fake_imap)
+    aid = int(acc["id"])
+    assert svc.sync.sync_account(aid)["ok"]
+    state.folders["INBOX"]["messages"][1]["flags"] |= {"\\Seen", "\\Flagged"}
+    svc.db.execute("UPDATE folders SET last_reconcile_at=0 WHERE account_id=? AND name='INBOX'", (aid,))
+    q = svc.events.subscribe()
+    try:
+        assert svc.sync.sync_account(aid, scope="inbox") == {"ok": True, "fetched": 0}
+        events = []
+        while not q.empty():
+            events.append(q.get_nowait())
+    finally:
+        svc.events.unsubscribe(q)
+    row = svc.db.query_one("SELECT seen, flagged FROM messages WHERE folder='INBOX'")
+    assert (row["seen"], row["flagged"]) == (1, 1)
+    assert any(
+        e["kind"] == "change" and e.get("scope") == "messages" and e.get("action") == "sync-flags"
+        and e.get("folder") == "INBOX"
+        for e in events
+    )

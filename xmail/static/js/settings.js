@@ -1208,33 +1208,74 @@
   }
 
   /* ---------- 邮件翻译 ---------- */
-  async function loadTranslation(force) {
+  function translationFormDirty() {
+    const data = S.settingsTranslation;
+    if (!data) return false;
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const b = providers.find((p) => p && p.id === 'baidu') || {};
+    const c = providers.find((p) => p && p.id === 'custom') || {};
+    const val = (id) => { const el = $id(id); return el ? String(el.value == null ? '' : el.value) : null; };
+    const providerEl = $id('translation-provider');
+    if (providerEl && providerEl.value !== (data.provider === 'custom' ? 'custom' : 'baidu')) return true;
+    const langVal = val('translation-target-lang');
+    if (langVal != null && langVal !== String(data.target_lang || '')) return true;
+    const protoVal = val('translation-protocol');
+    if (protoVal != null && protoVal !== String(data.protocol || 'openai')) return true;
+    const appVal = val('translation-app-id');
+    if (appVal != null && appVal.trim() !== String(b.app_id != null ? b.app_id : (data.app_id || ''))) return true;
+    const urlVal = val('translation-base-url');
+    if (urlVal != null && urlVal.trim() !== String(c.base_url != null ? c.base_url : (data.base_url || ''))) return true;
+    const modelVal = val('translation-model');
+    if (modelVal != null && modelVal.trim() !== String(c.model != null ? c.model : (data.model || ''))) return true;
+    for (const id of ['translation-key', 'translation-custom-key']) {
+      const el = $id(id);
+      if (el && String(el.value || '').trim()) return true;
+    }
+    for (const id of ['translation-clear-key', 'translation-clear-key-custom']) {
+      const el = $id(id);
+      if (el && el.checked) return true;
+    }
+    return false;
+  }
+
+  async function loadTranslation(force, opts) {
+    opts = opts || {};
+    const discardDirty = !!opts.discardDirty;
     if (!force && S.settingsTranslation && !S.settingsTranslationError) return;
     const seq = ++translationLoadSeq;
     S.settingsTranslationLoading = true;
     S.settingsTranslationError = '';
-    if (S.settingsOpen && S.settingsTab === 'translation') renderSettings();
+    let shouldRender = true;
+    if (S.settingsOpen && S.settingsTab === 'translation' && (!S.settingsTranslation || discardDirty)) renderSettings();
     try {
       const data = await api('/api/settings/translation');
       if (seq !== translationLoadSeq) return;
+      if (!discardDirty && translationFormDirty()) {
+        // 用户正在编辑表单：保留输入，不覆盖也不重绘
+        shouldRender = false;
+        return;
+      }
       S.settingsTranslation = data;
       S.settingsTranslationError = '';
     } catch (e) {
       if (seq !== translationLoadSeq) return;
       if (e.status !== 401) S.settingsTranslationError = e.message || '加载翻译配置失败';
+      if (!discardDirty && translationFormDirty()) shouldRender = false;
     } finally {
       if (seq !== translationLoadSeq) return;
       S.settingsTranslationLoading = false;
-      if (S.settingsOpen && S.settingsTab === 'translation') renderSettings();
+      if (shouldRender && S.settingsOpen && S.settingsTab === 'translation') renderSettings();
     }
   }
 
   function onTranslationEvent() {
     if (!S.settingsOpen || S.settingsTab !== 'translation') return;
     if (S.settingsTranslationLoading) return;
+    if (translationFormDirty()) return;
     loadTranslation(true);
   }
   XM.onTranslationEvent = onTranslationEvent;
+  XM.loadTranslation = loadTranslation;
 
   function renderTranslationPane() {
     const data = S.settingsTranslation;
@@ -1271,7 +1312,7 @@
         : (item.configured ? '<span class="pill-status ok">已配置</span>' : '<span class="pill-status">未配置</span>');
     };
     const clearFoot = (info, inputId) => {
-      if (!info || info.from_env) return '';
+      if (!info || info.key_from_env) return '';
       return '<div class="settings-actions-row" style="justify-content:flex-start;margin-top:10px">' +
         (info.has_key ? '<label class="check-line"><input type="checkbox" id="' + esc(inputId) + '"> 清除已保存的密钥</label>' : '') +
         '</div>';
@@ -1290,18 +1331,22 @@
     const b = providerById.baidu || {
       id: 'baidu', label: '百度翻译', configured: false, has_key: false, from_env: false, app_id: data.app_id || '',
     };
-    const bFromEnv = !!b.from_env;
-    const bDis = bFromEnv ? ' disabled' : '';
+    const bAppLocked = !!b.app_id_from_env;
+    const bKeyLocked = !!b.key_from_env;
+    const bEnvVars = [];
+    if (bAppLocked) bEnvVars.push('XMAIL_BAIDU_APP_ID');
+    if (bKeyLocked) bEnvVars.push('XMAIL_BAIDU_KEY');
     const baiduSection = '<div class="settings-oauth-section translation-provider-fields" data-provider="baidu"' + (activeProvider === 'baidu' ? '' : ' hidden') + '>' +
       '<h5>' + I('languages', 'ic-sm') + ' 百度翻译 ' + statusOf(b) + '</h5>' +
       '<p class="help">在百度翻译开放平台创建「通用文本翻译」应用后，填写 APPID 与密钥。密钥加密保存，保存后不再回显。</p>' +
       '<div class="form-grid-2">' +
-      '<label class="field-stack"><span>APPID</span><input class="input" id="translation-app-id" type="text" placeholder="例如 2026122600..." value="' + esc(b.app_id || '') + '" autocomplete="off" spellcheck="false"' + bDis + '></label>' +
-      '<label class="field-stack"><span>密钥</span><input class="input" id="translation-key" type="' + PW_TYPE + '" placeholder="' + (b.has_key ? '已保存 · 留空则保持不变' : '填写百度翻译密钥') + '" value="" autocomplete="new-' + PW_TYPE + '"' + bDis + '></label>' +
+      '<label class="field-stack"><span>APPID</span><input class="input" id="translation-app-id" type="text" placeholder="例如 2026122600..." value="' + esc(b.app_id || '') + '" autocomplete="off" spellcheck="false"' + (bAppLocked ? ' disabled' : '') + '></label>' +
+      '<label class="field-stack"><span>密钥</span><input class="input" id="translation-key" type="' + PW_TYPE + '" placeholder="' + (b.has_key ? '已保存 · 留空则保持不变' : '填写百度翻译密钥') + '" value="" autocomplete="new-' + PW_TYPE + '"' + (bKeyLocked ? ' disabled' : '') + '></label>' +
       '</div>' +
-      (bFromEnv
-        ? '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（XMAIL_BAIDU_APP_ID / XMAIL_BAIDU_KEY），界面中的凭据修改不会生效。</p>'
-        : clearFoot(b, 'translation-clear-key')) +
+      (bEnvVars.length
+        ? '<p class="help" style="margin:10px 0 0">' + esc(bEnvVars.join(' / ')) + ' 由服务器环境变量提供，对应输入框不可修改；其余字段仍可保存。</p>'
+        : '') +
+      clearFoot(b, 'translation-clear-key') +
       '</div>';
 
     const protocolFromEnv = !!data.protocol_from_env;
@@ -1322,23 +1367,33 @@
       id: 'custom', label: '自选平台', configured: false, has_key: false, from_env: false,
       base_url: data.base_url || '', model: data.model || '',
     };
-    const cFromEnv = !!c.from_env;
-    const cDis = cFromEnv ? ' disabled' : '';
+    const cUrlLocked = !!c.base_url_from_env;
+    const cModelLocked = !!c.model_from_env;
+    const cKeyLocked = !!c.key_from_env;
+    const cKeyDead = cUrlLocked && !cKeyLocked;
+    const cEnvVars = [];
+    if (cUrlLocked) cEnvVars.push('XMAIL_TRANSLATE_API_URL');
+    if (cModelLocked) cEnvVars.push('XMAIL_TRANSLATE_MODEL');
+    if (cKeyLocked) cEnvVars.push('XMAIL_TRANSLATE_API_KEY');
     const customSection = '<div class="settings-oauth-section translation-provider-fields" data-provider="custom"' + (activeProvider === 'custom' ? '' : ' hidden') + '>' +
       '<h5>' + I('languages', 'ic-sm') + ' 自选平台（OpenAI / Anthropic 兼容） ' + statusOf(c) + '</h5>' +
       '<p class="help">填写任意 OpenAI 或 Anthropic 兼容翻译接口，例如 DeepSeek、通义千问兼容模式、硅基流动、Anthropic 官方 API 或自建网关。OpenAI 兼容自动补全 /v1/chat/completions 并使用 Bearer 鉴权；Anthropic 兼容自动补全 /v1/messages 并使用 x-api-key 与 anthropic-version 请求头。公网接口建议使用 HTTPS 443；使用 HTTP 接口需由运维通过 XMAIL_NET_ALLOW_HOSTS / XMAIL_NET_ALLOW_CIDRS 显式放行并填写端口（API Key 将明文传输，仅建议可信内网）。密钥可留空用于无鉴权网关，加密保存且不再回显。</p>' +
       '<div class="form-grid-2">' +
       '<label class="field-stack"><span>接口协议</span><select class="input" id="translation-protocol"' + (protocolFromEnv ? ' disabled' : '') + '>' + protocolOpts + '</select></label>' +
-      '<label class="field-stack"><span>接口地址</span><input class="input" id="translation-base-url" type="text" placeholder="https://api.deepseek.com/v1 或 https://api.anthropic.com" value="' + esc(c.base_url || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
+      '<label class="field-stack"><span>接口地址</span><input class="input" id="translation-base-url" type="text" placeholder="https://api.deepseek.com/v1 或 https://api.anthropic.com" value="' + esc(c.base_url || '') + '" autocomplete="off" spellcheck="false"' + (cUrlLocked ? ' disabled' : '') + '></label>' +
       '</div>' +
       '<div class="form-grid-2">' +
-      '<label class="field-stack"><span>模型</span><input class="input" id="translation-model" type="text" placeholder="deepseek-chat / claude-opus-5-5" value="' + esc(c.model || '') + '" autocomplete="off" spellcheck="false"' + cDis + '></label>' +
-      '<label class="field-stack"><span>API Key</span><input class="input" id="translation-custom-key" type="' + PW_TYPE + '" placeholder="' + (c.has_key ? '已保存 · 留空则保持不变' : '可选 · 填写 API Key') + '" value="" autocomplete="new-' + PW_TYPE + '"' + cDis + '></label>' +
+      '<label class="field-stack"><span>模型</span><input class="input" id="translation-model" type="text" placeholder="deepseek-chat / claude-opus-5-5" value="' + esc(c.model || '') + '" autocomplete="off" spellcheck="false"' + (cModelLocked ? ' disabled' : '') + '></label>' +
+      '<label class="field-stack"><span>API Key</span><input class="input" id="translation-custom-key" type="' + PW_TYPE + '" placeholder="' + (c.has_key ? '已保存 · 留空则保持不变' : '可选 · 填写 API Key') + '" value="" autocomplete="new-' + PW_TYPE + '"' + ((cKeyLocked || cKeyDead) ? ' disabled' : '') + '></label>' +
       '</div>' +
       (protocolFromEnv ? '<p class="help" style="margin:10px 0 0">接口协议由环境变量 XMAIL_TRANSLATE_PROTOCOL 指定，不能在此修改。</p>' : '') +
-      (cFromEnv
-        ? '<p class="help" style="margin:10px 0 0">当前凭据来自服务器环境变量（XMAIL_TRANSLATE_API_URL / XMAIL_TRANSLATE_MODEL / XMAIL_TRANSLATE_API_KEY），界面中的凭据修改不会生效；接口协议仍可切换（除非由 XMAIL_TRANSLATE_PROTOCOL 指定）。</p>'
-        : clearFoot(c, 'translation-clear-key-custom')) +
+      (cEnvVars.length
+        ? '<p class="help" style="margin:10px 0 0">' + esc(cEnvVars.join(' / ')) + ' 由服务器环境变量提供，对应输入框不可修改；其余字段仍可保存。接口协议仍可切换（除非由 XMAIL_TRANSLATE_PROTOCOL 指定）。</p>'
+        : '') +
+      (cKeyDead
+        ? '<p class="help" style="margin:6px 0 0">接口地址由环境变量 XMAIL_TRANSLATE_API_URL 指定且未设置 XMAIL_TRANSLATE_API_KEY：本地保存的 API Key 不会发送到该地址。</p>'
+        : '') +
+      clearFoot(c, 'translation-clear-key-custom') +
       '</div>';
 
     let langOpts = '';
@@ -1430,30 +1485,32 @@
     const provider = providerEl && providerEl.value === 'custom' ? 'custom' : 'baidu';
     const providers = Array.isArray(data.providers) ? data.providers : [];
     const providerInfo = providers.find((p) => p && p.id === provider) || {};
-    const fromEnv = !!providerInfo.from_env;
-    const providerLocked = !!data.provider_from_env;
     const langEl = $id('translation-target-lang');
     const lang = langEl ? langEl.value : data.target_lang;
     const protocolEl = $id('translation-protocol');
     const protocol = protocolEl && protocolEl.value ? protocolEl.value : (data.protocol || 'openai');
     const payload = { provider, target_lang: lang };
     if (provider === 'custom') payload.protocol = protocol;
-    if (provider === 'baidu' && !fromEnv) {
+    if (provider === 'baidu') {
       const appEl = $id('translation-app-id');
       const keyEl = $id('translation-key');
       const clearEl = $id('translation-clear-key');
       const appId = appEl ? appEl.value.trim() : '';
       const key = keyEl ? keyEl.value.trim() : '';
       const clear = !!(clearEl && clearEl.checked);
-      const credTouched = clear || !!key || appId !== String(providerInfo.app_id || '');
-      if (!providerLocked || credTouched) {
-        if (clear && key) {
-          toast('不能同时填写新密钥和清除密钥', 'error', 3600);
-          return;
-        }
-        if (!clear && !appId) {
+      const appLocked = !!providerInfo.app_id_from_env;
+      const keyLocked = !!providerInfo.key_from_env;
+      if (!appLocked) {
+        if (!appId) {
           toast('请填写 APPID', 'error', 3600);
           if (appEl) appEl.focus();
+          return;
+        }
+        payload.app_id = appId;
+      }
+      if (!keyLocked) {
+        if (clear && key) {
+          toast('不能同时填写新密钥和清除密钥', 'error', 3600);
           return;
         }
         if (!clear && !key && !providerInfo.has_key) {
@@ -1461,11 +1518,10 @@
           if (keyEl) keyEl.focus();
           return;
         }
-        payload.app_id = appId;
         if (key) payload.key = key;
         if (clear) payload.clear_key = true;
       }
-    } else if (provider === 'custom' && !fromEnv) {
+    } else if (provider === 'custom') {
       const urlEl = $id('translation-base-url');
       const modelEl = $id('translation-model');
       const keyEl = $id('translation-custom-key');
@@ -1474,10 +1530,11 @@
       const model = modelEl ? modelEl.value.trim() : '';
       const key = keyEl ? keyEl.value.trim() : '';
       const clear = !!(clearEl && clearEl.checked);
-      const credTouched = clear || !!key ||
-        baseUrl !== String(providerInfo.base_url || '') ||
-        model !== String(providerInfo.model || '');
-      if (!providerLocked || credTouched) {
+      const urlLocked = !!providerInfo.base_url_from_env;
+      const modelLocked = !!providerInfo.model_from_env;
+      const keyLocked = !!providerInfo.key_from_env;
+      const keyDead = urlLocked && !keyLocked;
+      if (!urlLocked) {
         if (!baseUrl) {
           toast('请填写接口地址', 'error', 3600);
           if (urlEl) urlEl.focus();
@@ -1488,22 +1545,28 @@
           if (urlEl) urlEl.focus();
           return;
         }
+        payload.base_url = baseUrl;
+      }
+      if (!modelLocked) {
         if (!model) {
           toast('请填写模型名称', 'error', 3600);
           if (modelEl) modelEl.focus();
           return;
         }
+        payload.model = model;
+      }
+      if (!keyLocked && !keyDead) {
         if (clear && key) {
           toast('不能同时填写新密钥和清除密钥', 'error', 3600);
           return;
         }
-        payload.base_url = baseUrl;
-        payload.model = model;
         if (key) payload.key = key;
         if (clear) payload.clear_key = true;
       }
     }
     btn.disabled = true;
+    translationLoadSeq += 1;
+    S.settingsTranslationLoading = false;
     try {
       const st = await api('/api/settings/translation', { method: 'PUT', body: payload });
       S.settingsTranslation = st;
@@ -1516,6 +1579,7 @@
       if (e.status !== 401) toast(e.message || '保存失败', 'error', 4500);
     }
   }
+  XM.saveTranslationSettings = saveTranslationSettings;
 
   /* ---------- 外观与偏好 ---------- */
   function privacyPolicyLabel(policy) {
@@ -1970,7 +2034,7 @@
       if (action === 'privacy-reload') { reloadPrivacyCard(); return; }
       if (action === 'search-reload') { reloadSearchCard(); return; }
       if (action === 'search-rebuild') { rebuildIndex(btn); return; }
-      if (action === 'translation-reload') { loadTranslation(true); return; }
+      if (action === 'translation-reload') { loadTranslation(true, { discardDirty: true }); return; }
       if (action === 'save-translation') { saveTranslationSettings(btn); return; }
       if (action === 'close') { closeSettings(); return; }
       if (action === 'add') { S.settingsOpen = false; XM.openWizard(); return; }

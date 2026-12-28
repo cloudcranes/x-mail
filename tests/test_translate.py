@@ -1414,3 +1414,180 @@ def test_translation_http_custom_provider(tmp_path):
         assert usage["provider"] == "custom" and usage["month_requests"] == 2
     finally:
         _stop_web(env)
+
+
+# ---------------- P1-1 / P2-9：环境变量逐字段来源，不与数据库凭据混装 ----------------
+
+
+def test_custom_env_url_does_not_fall_back_to_db_key(tmp_path):
+    svc = MailService(make_config(tmp_path))
+    try:
+        saved = svc.save_translation_settings({
+            "provider": "custom", "base_url": "https://db.example.com/v1",
+            "model": "db-model", "key": "db-secret",
+        })
+        assert saved["has_key"] is True
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_SECRET_KEY, "") != ""
+    finally:
+        svc.db.close()
+
+    # 同一份数据库：env 指定了接口地址但未设置 XMAIL_TRANSLATE_API_KEY → 不得回落到数据库密钥
+    svc2 = MailService(make_config(tmp_path, translate_api_url="https://env.example.com/v1"))
+    try:
+        url, model, key, from_env = svc2._custom_translation_credentials()
+        assert url == "https://env.example.com/v1" and model == "db-model"
+        assert key == "" and from_env is True
+        st = svc2.translation_status()
+        custom = next(p for p in st["providers"] if p["id"] == "custom")
+        assert custom["has_key"] is False
+        assert custom["base_url_from_env"] is True and custom["model_from_env"] is False
+        assert custom["key_from_env"] is False
+
+        # env URL 且无 env key：本地密钥不会被使用，写密钥被拒
+        with pytest.raises(ApiError) as ei:
+            svc2.save_translation_settings({"provider": "custom", "key": "new-secret"})
+        assert "环境变量" in str(ei.value)
+        # 未锁定的模型仍可保存
+        assert svc2.save_translation_settings({"provider": "custom", "model": "new-model"})["model"] == "new-model"
+        assert svc2.db.get_meta(svc2.TRANSLATE_CUSTOM_MODEL_KEY, "") == "new-model"
+        # env URL 同值提交不报错，也不会改写数据库里的旧地址
+        before_url = svc2.db.get_meta(svc2.TRANSLATE_CUSTOM_URL_KEY, "")
+        ok = svc2.save_translation_settings({
+            "provider": "custom", "base_url": "https://env.example.com/v1/chat/completions",
+        })
+        assert ok["base_url"] == "https://env.example.com/v1/chat/completions"
+        assert svc2.db.get_meta(svc2.TRANSLATE_CUSTOM_URL_KEY, "") == before_url
+    finally:
+        svc2.db.close()
+
+
+def test_custom_env_url_and_key_override_db(tmp_path):
+    svc = MailService(make_config(
+        tmp_path, translate_api_url="https://env.example.com/v1",
+        translate_model="env-model", translate_api_key="env-secret",
+    ))
+    try:
+        url, model, key, from_env = svc._custom_translation_credentials()
+        assert (url, model, key) == ("https://env.example.com/v1", "env-model", "env-secret")
+        assert from_env is True
+        st = svc.translation_status()
+        custom = next(p for p in st["providers"] if p["id"] == "custom")
+        assert custom["base_url_from_env"] is True
+        assert custom["model_from_env"] is True
+        assert custom["key_from_env"] is True
+
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"provider": "custom", "key": "x"})
+        assert "环境变量" in str(ei.value)
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"provider": "custom", "clear_key": True})
+        assert "环境变量" in str(ei.value)
+        # 同值提交仍可保存（且不写库）
+        st2 = svc.save_translation_settings({
+            "provider": "custom", "base_url": "https://env.example.com/v1/chat/completions",
+            "model": "env-model", "target_lang": "jp",
+        })
+        assert st2["target_lang"] == "jp"
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_URL_KEY, "") == ""
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_MODEL_KEY, "") == ""
+    finally:
+        svc.db.close()
+
+
+def test_custom_env_key_only_allows_editing_url_and_model(tmp_path):
+    svc = MailService(make_config(tmp_path, translate_api_key="env-secret"))
+    try:
+        st = svc.translation_status()
+        custom = next(p for p in st["providers"] if p["id"] == "custom")
+        assert custom["key_from_env"] is True
+        assert custom["base_url_from_env"] is False and custom["model_from_env"] is False
+        assert custom["has_key"] is True and custom["from_env"] is True
+
+        saved = svc.save_translation_settings({
+            "provider": "custom", "base_url": "https://api.example.com/v1", "model": "m1",
+        })
+        assert saved["base_url"] == "https://api.example.com/v1/chat/completions"
+        assert saved["model"] == "m1" and saved["configured"] is True
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_URL_KEY, "").endswith("/v1/chat/completions")
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_MODEL_KEY, "") == "m1"
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_SECRET_KEY, "") == ""
+        # 密钥由 env 提供：改 key / clear_key 都拒
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"provider": "custom", "key": "new-key"})
+        assert "环境变量" in str(ei.value)
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"provider": "custom", "clear_key": True})
+        assert "环境变量" in str(ei.value)
+        url, model, key, _ = svc._custom_translation_credentials()
+        assert url.endswith("/v1/chat/completions") and model == "m1" and key == "env-secret"
+
+        # URL 未被 env 锁定：切换协议仍会改写数据库里的接口地址
+        switched = svc.save_translation_settings({"provider": "custom", "protocol": "anthropic"})
+        assert switched["protocol"] == "anthropic" and switched["base_url"].endswith("/v1/messages")
+        assert svc.db.get_meta(svc.TRANSLATE_CUSTOM_URL_KEY, "").endswith("/v1/messages")
+    finally:
+        svc.db.close()
+
+
+def test_baidu_env_app_id_only_allows_key_change(tmp_path):
+    svc = MailService(make_config(tmp_path, baidu_app_id="env-app"))
+    try:
+        st = svc.translation_status()
+        baidu = next(p for p in st["providers"] if p["id"] == "baidu")
+        assert baidu["app_id_from_env"] is True and baidu["key_from_env"] is False
+        assert baidu["from_env"] is True and baidu["has_key"] is False
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"app_id": "other"})
+        assert "环境变量" in str(ei.value)
+
+        saved = svc.save_translation_settings({"app_id": "env-app", "key": "db-key"})
+        assert saved["configured"] is True and saved["has_key"] is True
+        assert svc.db.get_meta(svc.TRANSLATE_SECRET_KEY, "") != ""
+        assert svc.db.get_meta(svc.TRANSLATE_APP_KEY, "") == ""
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"app_id": "changed", "key": "db-key2"})
+        assert "环境变量" in str(ei.value)
+    finally:
+        svc.db.close()
+
+
+def test_baidu_env_key_only_allows_editing_app_id(tmp_path):
+    svc = MailService(make_config(tmp_path, baidu_key="env-key"))
+    try:
+        st = svc.translation_status()
+        baidu = next(p for p in st["providers"] if p["id"] == "baidu")
+        assert baidu["key_from_env"] is True and baidu["app_id_from_env"] is False
+        saved = svc.save_translation_settings({"app_id": "db-app"})
+        assert saved["app_id"] == "db-app" and saved["configured"] is True
+        assert svc.db.get_meta(svc.TRANSLATE_APP_KEY, "") == "db-app"
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"key": "x"})
+        assert "环境变量" in str(ei.value)
+        with pytest.raises(ApiError) as ei:
+            svc.save_translation_settings({"clear_key": True})
+        assert "环境变量" in str(ei.value)
+    finally:
+        svc.db.close()
+
+
+def test_translation_status_exposes_per_field_env_flags(tmp_path):
+    svc = MailService(make_config(
+        tmp_path, translate_api_url="https://env.example.com/v1", translate_api_key="k",
+    ))
+    try:
+        svc.save_translation_settings({"provider": "custom"})
+        st = svc.translation_status()
+        custom = next(p for p in st["providers"] if p["id"] == "custom")
+        assert custom["base_url_from_env"] is True
+        assert custom["model_from_env"] is False
+        assert custom["key_from_env"] is True
+        assert custom["from_env"] is True and st["from_env"] is True
+
+        cap = svc.capabilities()["translation"]
+        cap_custom = next(p for p in cap["providers"] if p["id"] == "custom")
+        assert cap_custom["base_url_from_env"] is True and cap_custom["key_from_env"] is True
+        assert "base_url" not in cap_custom
+        cap_baidu = next(p for p in cap["providers"] if p["id"] == "baidu")
+        assert cap_baidu["app_id_from_env"] is False and cap_baidu["key_from_env"] is False
+    finally:
+        svc.db.close()

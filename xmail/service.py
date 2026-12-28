@@ -7,12 +7,14 @@ import hashlib
 import html as html_lib
 import io
 import json
+import logging
 import math
 import mimetypes
 import os
 import re
 import secrets
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
@@ -49,10 +51,13 @@ from .worker import JobRunner, cancel_job, cancel_jobs, enqueue as enqueue_job, 
 MAX_UPLOAD = 20 * 1024 * 1024
 MAX_TOTAL_ATTACHMENTS = 25 * 1024 * 1024
 MAX_ATTACHMENTS = 20
+ZIP_MAX_BYTES = 100 * 1024 * 1024
 EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$|^[^@\s<>]+@[^@\s<>]+$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 CTYPE_RE = re.compile(r"^[A-Za-z0-9][\w.+-]*/[\w.+-]+$")
 TRANSLATION_UTC_OFFSET = 8 * 3600
+
+log = logging.getLogger("xmail.service")
 
 
 def _translation_day(ts: int) -> str:
@@ -339,6 +344,17 @@ class MailService:
             return saved
         return translate_mod.DEFAULT_PROVIDER
 
+    def _baidu_translation_env_flags(self) -> tuple[bool, bool]:
+        env_app = str(getattr(self.config, "baidu_app_id", "") or "").strip()
+        env_key = str(getattr(self.config, "baidu_key", "") or "").strip()
+        return bool(env_app), bool(env_key)
+
+    def _custom_translation_env_flags(self) -> tuple[bool, bool, bool]:
+        env_url = str(getattr(self.config, "translate_api_url", "") or "").strip()
+        env_model = str(getattr(self.config, "translate_model", "") or "").strip()
+        env_key = str(getattr(self.config, "translate_api_key", "") or "").strip()
+        return bool(env_url), bool(env_model), bool(env_key)
+
     def _baidu_translation_credentials(self) -> tuple[str, str, bool]:
         env_app = str(getattr(self.config, "baidu_app_id", "") or "").strip()
         env_key = str(getattr(self.config, "baidu_key", "") or "").strip()
@@ -359,8 +375,14 @@ class MailService:
         env_key = str(getattr(self.config, "translate_api_key", "") or "").strip()
         url = env_url or str(self.db.get_meta(self.TRANSLATE_CUSTOM_URL_KEY, "") or "").strip()
         model = env_model or str(self.db.get_meta(self.TRANSLATE_CUSTOM_MODEL_KEY, "") or "").strip()
-        key = env_key
-        if not key:
+        if env_key:
+            key = env_key
+        elif env_url:
+            # 接口地址由环境变量指定但未提供 XMAIL_TRANSLATE_API_KEY：
+            # 不能回落到数据库里的密钥，否则会把本地保存的密钥发往 env 指定的另一个主机。
+            key = ""
+        else:
+            key = ""
             enc = self.db.get_meta(self.TRANSLATE_CUSTOM_SECRET_KEY, "")
             if enc:
                 try:
@@ -451,12 +473,16 @@ class MailService:
         }
         if provider == "custom":
             url, model, key, from_env = self._custom_translation_credentials()
+            url_env, model_env, key_env = self._custom_translation_env_flags()
             protocol = self._custom_translation_protocol()
             shown_url, usable = self._custom_url_for_status(url, protocol)
             entry.update({
                 "configured": bool(usable and model),
                 "has_key": bool(key),
                 "from_env": from_env,
+                "base_url_from_env": url_env,
+                "model_from_env": model_env,
+                "key_from_env": key_env,
                 "protocol": protocol,
                 "protocol_label": translate_mod.custom_protocol_label(protocol),
             })
@@ -465,10 +491,13 @@ class MailService:
                 entry["model"] = model
         else:
             app_id, key, from_env = self._baidu_translation_credentials()
+            app_env, key_env = self._baidu_translation_env_flags()
             entry.update({
                 "configured": bool(app_id and key),
                 "has_key": bool(key),
                 "from_env": from_env,
+                "app_id_from_env": app_env,
+                "key_from_env": key_env,
             })
             if include_app_id:
                 entry["app_id"] = app_id
@@ -532,50 +561,58 @@ class MailService:
         self.db.set_meta(self.TRANSLATE_CUSTOM_URL_KEY, normalized)
 
     def _save_baidu_translation_credentials(self, data: dict[str, Any]) -> None:
-        current_app, current_key, from_env = self._baidu_translation_credentials()
-        if from_env:
-            raise ApiError("当前翻译凭据由环境变量提供，不能在此修改")
+        current_app, current_key, _ = self._baidu_translation_credentials()
+        app_env, key_env = self._baidu_translation_env_flags()
         has_key = bool(current_key)
         clear = bool(data.get("clear_key"))
         raw_key = data.get("key")
         new_key = None if raw_key is None else str(raw_key).strip()
         if clear and new_key:
             raise ApiError("不能同时填写新密钥和清除密钥")
-        next_app = str(data.get("app_id") or "").strip() if "app_id" in data else current_app
+        app_given = "app_id" in data
+        next_app = str(data.get("app_id") or "").strip() if app_given else current_app
         if len(next_app) > 128:
             raise ApiError("APPID 过长")
         if new_key is not None and len(new_key) > 256:
             raise ApiError("密钥过长")
+        # 环境变量逐字段锁定：只拒绝与生效值不同的修改，同值提交与其它字段仍可保存。
+        if app_env and app_given and next_app != current_app:
+            raise ApiError("百度翻译 APPID 由环境变量 XMAIL_BAIDU_APP_ID 提供，不能在此修改")
+        if key_env and (clear or new_key):
+            raise ApiError("百度翻译密钥由环境变量 XMAIL_BAIDU_KEY 提供，不能在此修改")
         if clear:
-            self.db.set_meta(self.TRANSLATE_APP_KEY, next_app)
+            if app_given and not app_env:
+                self.db.set_meta(self.TRANSLATE_APP_KEY, next_app)
             self.db.delete_meta(self.TRANSLATE_SECRET_KEY)
             return
         if not next_app:
             raise ApiError("请填写 APPID")
         if not new_key and not has_key:
             raise ApiError("请填写密钥")
-        self.db.set_meta(self.TRANSLATE_APP_KEY, next_app)
+        if app_given and not app_env:
+            self.db.set_meta(self.TRANSLATE_APP_KEY, next_app)
         if new_key:
             self.db.set_meta(self.TRANSLATE_SECRET_KEY, self.crypto.encrypt(new_key))
 
     def _save_custom_translation_credentials(
         self, data: dict[str, Any], protocol: str | None = None
     ) -> None:
-        current_url, current_model, current_key, from_env = self._custom_translation_credentials()
-        if from_env:
-            raise ApiError("当前自选翻译平台配置由环境变量提供，不能在此修改")
+        current_url, current_model, _current_key, _ = self._custom_translation_credentials()
+        url_env, model_env, key_env = self._custom_translation_env_flags()
         protocol = translate_mod.normalize_custom_protocol(protocol)
         clear = bool(data.get("clear_key"))
         raw_key = data.get("key")
         new_key = None if raw_key is None else str(raw_key).strip()
         if clear and new_key:
             raise ApiError("不能同时填写新密钥和清除密钥")
-        raw_url = data.get("base_url") if "base_url" in data else current_url
+        url_given = "base_url" in data
+        raw_url = data.get("base_url") if url_given else current_url
         try:
             next_url = translate_mod.normalize_custom_endpoint(str(raw_url or ""), protocol)
         except translate_mod.TranslateError as exc:
             raise ApiError(exc.message, exc.status, exc.code) from None
-        next_model = str((data.get("model") or "") if "model" in data else (current_model or "")).strip()
+        model_given = "model" in data
+        next_model = str((data.get("model") or "") if model_given else (current_model or "")).strip()
         if not next_model:
             raise ApiError("请填写模型名称")
         if len(next_model) > 128:
@@ -587,8 +624,27 @@ class MailService:
                 new_key.encode("latin-1")
             except UnicodeEncodeError:
                 raise ApiError("API Key 包含无效字符") from None
-        self.db.set_meta(self.TRANSLATE_CUSTOM_URL_KEY, next_url)
-        self.db.set_meta(self.TRANSLATE_CUSTOM_MODEL_KEY, next_model)
+        # 环境变量逐字段锁定：只拒绝与生效值不同的修改，同值提交与其它字段仍可保存。
+        if url_env and url_given:
+            try:
+                env_norm = translate_mod.normalize_custom_endpoint(current_url, protocol)
+            except translate_mod.TranslateError:
+                env_norm = current_url
+            if next_url != env_norm:
+                raise ApiError("自选翻译平台接口地址由环境变量 XMAIL_TRANSLATE_API_URL 提供，不能在此修改")
+        if model_env and model_given and next_model != current_model:
+            raise ApiError("自选翻译平台模型由环境变量 XMAIL_TRANSLATE_MODEL 提供，不能在此修改")
+        if key_env and (clear or new_key):
+            raise ApiError("自选翻译平台 API Key 由环境变量 XMAIL_TRANSLATE_API_KEY 提供，不能在此修改")
+        if url_env and not key_env and (clear or new_key):
+            raise ApiError(
+                "接口地址由环境变量 XMAIL_TRANSLATE_API_URL 提供且未设置 XMAIL_TRANSLATE_API_KEY，"
+                "本地保存的 API Key 不会发送到该地址"
+            )
+        if url_given and not url_env:
+            self.db.set_meta(self.TRANSLATE_CUSTOM_URL_KEY, next_url)
+        if model_given and not model_env:
+            self.db.set_meta(self.TRANSLATE_CUSTOM_MODEL_KEY, next_model)
         if clear:
             self.db.delete_meta(self.TRANSLATE_CUSTOM_SECRET_KEY)
         elif new_key:
@@ -627,8 +683,8 @@ class MailService:
         if provider == "custom" and any(k in data for k in ("base_url", "model", "key", "clear_key")):
             self._save_custom_translation_credentials(data, protocol=protocol)
         elif provider == "custom" and protocol != current_protocol:
-            _, _, _, from_env = self._custom_translation_credentials()
-            if not from_env:
+            url_env, _, _ = self._custom_translation_env_flags()
+            if not url_env:
                 self._convert_custom_translation_url(protocol)
         if "provider" in data and provider != current_provider:
             self._set_preference_raw(self.TRANSLATE_PROVIDER_KEY, provider)
@@ -2247,38 +2303,121 @@ class MailService:
             )
             return int(cur.rowcount or 0), 0
 
-    def _move_local_row(self, m: Any, dest: str, dest_role: str, located: tuple[int, int] | None = None) -> None:
+    def _detach_raw_path(self, m: Any) -> str:
+        """把共享的原始邮件文件复制一份独立副本并指向它，避免删除本行时影响其他行。"""
+        rel = str(m["raw_path"] or "")
+        if not rel:
+            return ""
+        src = raw_abs(self.data_dir, rel)
+        if not src.is_file():
+            return ""
+        rel_dir = rel.rsplit("/", 1)[0] if "/" in rel else "mail"
+        name = f"local-{uuid.uuid4().hex}.eml"
+        tmp = src.parent / f".{name}.{uuid.uuid4().hex}.tmp"
+        dst = src.parent / name
+        try:
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return ""
+        new_rel = f"{rel_dir}/{name}"
+        self.db.execute("UPDATE messages SET raw_path=? WHERE id=?", (new_rel, int(m["id"])))
+        return new_rel
+
+    def _resolve_move_uid_conflict(
+        self, m: Any, dest: str, dest_role: str, validity: int, uid: int, now: int, *, clear_snooze: bool,
+    ) -> Any:
+        """移动 UPDATE 撞上 (account, folder, uid) 唯一索引时的收敛：返回被合并删除的行（无则 None）。"""
+        other = self.db.query_one(
+            "SELECT id, uidvalidity, snoozed_until FROM messages "
+            "WHERE account_id=? AND folder=? AND uid=? AND id<>?",
+            (int(m["account_id"]), dest, int(uid), int(m["id"])),
+        )
+        if other is None:
+            raise sqlite3.IntegrityError(f"uid conflict row not found for {dest} uid={uid}")
+        other_id = int(other["id"])
+        if int(other["uidvalidity"] or 0) != validity:
+            # 冲突行属于旧的 UIDVALIDITY 代次：它的 UID 已失效，清掉后让本行占用新 UID
+            self.db.execute(
+                "UPDATE messages SET uid=NULL, uidvalidity=0, updated_at=? WHERE id=?", (now, other_id),
+            )
+            self.db.execute(
+                "UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=? WHERE id=?",
+                (dest, dest_role, int(uid), int(validity), now, int(m["id"])),
+            )
+            return None
+        # 同一 UIDVALIDITY 下的同一条远程邮件：标签并入保留行、稍后提醒迁移后删除本行
+        self.db.execute(
+            "INSERT OR IGNORE INTO message_labels(message_id, label_id, created_at) "
+            "SELECT ?, label_id, created_at FROM message_labels WHERE message_id=?",
+            (other_id, int(m["id"])),
+        )
+        if not clear_snooze:
+            m_row = self.db.query_one("SELECT snoozed_until FROM messages WHERE id=?", (int(m["id"]),))
+            m_until = int(m_row["snoozed_until"]) if m_row is not None and m_row["snoozed_until"] is not None else 0
+            other_until = int(other["snoozed_until"]) if other["snoozed_until"] is not None else 0
+            if m_until > other_until:
+                self.db.execute(
+                    "UPDATE messages SET snoozed_until=?, updated_at=? WHERE id=?", (m_until, now, other_id),
+                )
+                enqueue_job(
+                    self.db, "snooze", {"message_id": other_id, "until": m_until},
+                    run_at=m_until, dedupe_key=f"snooze:{other_id}", now=now, conn=self.db.conn(),
+                )
+        cancel_job(self.db, f"snooze:{int(m['id'])}")
+        self.db.execute("DELETE FROM messages WHERE id=?", (int(m["id"]),))
+        return m
+
+    def _move_local_row(self, m: Any, dest: str, dest_role: str, located: tuple[int, int] | None = None) -> Any:
+        """移动本地行；返回因唯一索引冲突被合并删除的行（调用方在事务提交后清理其 raw 文件）。"""
         now = self.db.now()
         clear_snooze = dest_role != "inbox"
         snooze_sql = ", snoozed_until=NULL" if clear_snooze else ""
+        removed = None
         if located is not None:
             validity, uid = located
-            self.db.execute(
-                f"UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=?{snooze_sql} WHERE id=?",
-                (dest, dest_role, int(uid), int(validity), now, m["id"]),
-            )
+            try:
+                self.db.execute(
+                    f"UPDATE messages SET folder=?, folder_role=?, uid=?, uidvalidity=?, updated_at=?{snooze_sql} WHERE id=?",
+                    (dest, dest_role, int(uid), int(validity), now, m["id"]),
+                )
+            except sqlite3.IntegrityError:
+                removed = self._resolve_move_uid_conflict(
+                    m, dest, dest_role, int(validity), int(uid), now, clear_snooze=clear_snooze,
+                )
         elif (m["folder"] or "").lower() == dest.lower():
             self.db.execute(
                 f"UPDATE messages SET folder_role=?, updated_at=?{snooze_sql} WHERE id=?",
                 (dest_role, now, m["id"]),
             )
         else:
+            self._detach_raw_path(m)
             self.db.execute(
                 f"UPDATE messages SET folder=?, folder_role=?, uid=NULL, uidvalidity=0, updated_at=?{snooze_sql} WHERE id=?",
                 (dest, dest_role, now, m["id"]),
             )
         if clear_snooze:
             cancel_job(self.db, f"snooze:{int(m['id'])}")
+        return removed
 
     def _move_local_rows(
         self, msgs: list[Any], dest_name: str, dest_role: str,
         located_map: dict[int, tuple[int, int]] | None = None,
     ) -> None:
         located_map = located_map or {}
+        removed_rows: list[Any] = []
         with self.db.tx():
             for m in msgs:
                 located = located_map.get(int(m["uid"])) if m["uid"] is not None else None
-                self._move_local_row(m, dest_name, dest_role, located)
+                removed = self._move_local_row(m, dest_name, dest_role, located)
+                if removed is not None:
+                    removed_rows.append(removed)
+        for row in removed_rows:
+            _remove_raw(self.data_dir, row["raw_path"] or "", self.db)
 
     def _apply_action_rows(self, rows: list[Any], action: str, target_name: str = "") -> tuple[int, int]:
         accounts = {int(r["id"]): r for r in self.db.query("SELECT * FROM accounts")}
@@ -2341,6 +2480,9 @@ class MailService:
                             imap_client.delete_permanently_selected(imap, [int(m["uid"]) for m in permanent])
                         except (MailError, OAuthError, ValueError) as exc:
                             raise ApiError(str(exc), 502) from exc
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("permanent delete failed")
+                            raise ApiError(describe_error(exc, "永久删除"), 502) from exc
                         finally:
                             self._close_imap(imap)
                     delete_message_rows(self.db, self.data_dir, permanent)
@@ -2361,17 +2503,46 @@ class MailService:
                             move_msgs = [
                                 m for m in normal if (m["folder"] or "").lower() != trash_name.lower()
                             ]
+                            moved: set[int] = set()
                             located_map = imap_client.move_many_selected(
-                                imap, [int(m["uid"]) for m in move_msgs], trash_name
+                                imap, [int(m["uid"]) for m in move_msgs], trash_name, moved_uids=moved,
                             ) if move_msgs else {}
-                            self._move_local_rows(normal, trash_name, trash_role, located_map)
+                            move_ids = {int(m["id"]) for m in move_msgs}
+                            ok_msgs: list[Any] = []
+                            failed_msgs: list[Any] = []
+                            for m in normal:
+                                if int(m["id"]) not in move_ids:
+                                    ok_msgs.append(m)
+                                    continue
+                                uid = int(m["uid"])
+                                if uid in located_map or uid in moved:
+                                    ok_msgs.append(m)
+                                else:
+                                    failed_msgs.append(m)
+                            self._move_local_rows(ok_msgs, trash_name, trash_role, located_map)
+                            if any(
+                                m["uid"] is not None and int(m["uid"]) in moved and int(m["uid"]) not in located_map
+                                for m in ok_msgs
+                            ):
+                                try:
+                                    self.sync._sync_folder(
+                                        imap, account_id, trash_name, self.config.initial_sync, None,
+                                        role=trash_role, scope="background", claim_null_uid=True,
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    log.warning("inline claim sync failed for %s", trash_name, exc_info=True)
+                            updated += len(ok_msgs)
+                            skipped += len(failed_msgs)
                         except (MailError, OAuthError, ValueError) as exc:
                             raise ApiError(str(exc), 502) from exc
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("delete action failed")
+                            raise ApiError(describe_error(exc, "删除"), 502) from exc
                         finally:
                             self._close_imap(imap)
                     else:
                         self._move_local_rows(normal, trash_name, trash_role)
-                    updated += len(normal)
+                        updated += len(normal)
                 continue
             # 归档 / 垃圾邮件 / 非垃圾邮件 / 移动到指定文件夹
             if action == "notjunk":
@@ -2398,13 +2569,41 @@ class MailService:
                         continue
                     dest_name, dest_role = dest
                     move_msgs = [m for m in msgs if (m["folder"] or "").lower() != dest_name.lower()]
+                    moved: set[int] = set()
                     located_map = imap_client.move_many_selected(
-                        imap, [int(m["uid"]) for m in move_msgs], dest_name
+                        imap, [int(m["uid"]) for m in move_msgs], dest_name, moved_uids=moved,
                     ) if move_msgs else {}
-                    self._move_local_rows(msgs, dest_name, dest_role, located_map)
-                    updated += len(msgs)
+                    move_ids = {int(m["id"]) for m in move_msgs}
+                    ok_msgs: list[Any] = []
+                    failed_msgs: list[Any] = []
+                    for m in msgs:
+                        if int(m["id"]) not in move_ids:
+                            ok_msgs.append(m)
+                            continue
+                        uid = int(m["uid"])
+                        if uid in located_map or uid in moved:
+                            ok_msgs.append(m)
+                        else:
+                            failed_msgs.append(m)
+                    self._move_local_rows(ok_msgs, dest_name, dest_role, located_map)
+                    if any(
+                        m["uid"] is not None and int(m["uid"]) in moved and int(m["uid"]) not in located_map
+                        for m in ok_msgs
+                    ):
+                        try:
+                            self.sync._sync_folder(
+                                imap, account_id, dest_name, self.config.initial_sync, None,
+                                role=dest_role, scope="background", claim_null_uid=True,
+                            )
+                        except Exception:  # noqa: BLE001
+                            log.warning("inline claim sync failed for %s", dest_name, exc_info=True)
+                    updated += len(ok_msgs)
+                    skipped += len(failed_msgs)
                 except (MailError, OAuthError, ValueError) as exc:
                     raise ApiError(str(exc), 502) from exc
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("move action failed")
+                    raise ApiError(describe_error(exc, "移动"), 502) from exc
                 finally:
                     self._close_imap(imap)
                 continue
@@ -2450,9 +2649,9 @@ class MailService:
             self._delete_local_message(m)
 
     def _delete_local_message(self, m: Any) -> None:
-        _remove_raw(self.data_dir, m["raw_path"] or "")
         cancel_job(self.db, f"snooze:{int(m['id'])}")
         self.db.execute("DELETE FROM messages WHERE id=?", (m["id"],))
+        _remove_raw(self.data_dir, m["raw_path"] or "", self.db)
 
     # ---------- 稍后提醒 ----------
     def _normalize_selected_ids(self, ids: Any) -> list[int]:
@@ -2745,12 +2944,26 @@ class MailService:
 
     def get_attachments_zip(self, message_id: int) -> tuple[str, bytes]:
         row = self._message_row(message_id)
+        # 先按索引表预估总大小，超限直接 413，避免把超大 .eml 全部解码进内存。
+        size_row = self.db.query_one(
+            "SELECT COALESCE(SUM(size), 0) AS total FROM message_attachments "
+            "WHERE message_id=? AND inline=0",
+            (message_id,),
+        )
+        if int(size_row["total"] or 0) > ZIP_MAX_BYTES:
+            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
         raw = self._raw_bytes(row)
-        files = [(a["filename"], a["data"]) for a in extract_attachments(raw) if not a["inline"]]
+        files: list[tuple[str, bytes]] = []
+        total_bytes = 0
+        for a in extract_attachments(raw):
+            if a["inline"]:
+                continue
+            total_bytes += len(a["data"])
+            if total_bytes > ZIP_MAX_BYTES:
+                raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
+            files.append((a["filename"], a["data"]))
         if not files:
             raise ApiError("该邮件没有可下载的附件", 404)
-        if sum(len(d) for _, d in files) > 100 * 1024 * 1024:
-            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
         stem = self._safe_download_stem(row["subject"] or "", "附件", 60)
         return f"{stem}.zip", self._build_attachment_zip(files)
 
@@ -2776,7 +2989,22 @@ class MailService:
                 continue
             seen.add(key)
             grouped.setdefault(message_id, []).append(idx)
+        # 先按索引表预估「真正选中」的附件总大小，超限直接 413，不读任何 .eml。
+        estimated = 0
+        if seen:
+            mids = sorted({mid for mid, _ in seen})
+            marks = ",".join("?" for _ in mids)
+            for r in self.db.query(
+                f"SELECT message_id, idx, size FROM message_attachments "
+                f"WHERE inline=0 AND message_id IN ({marks})",
+                tuple(mids),
+            ):
+                if (int(r["message_id"]), int(r["idx"])) in seen:
+                    estimated += int(r["size"] or 0)
+            if estimated > ZIP_MAX_BYTES:
+                raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
         files: list[tuple[str, bytes]] = []
+        total_bytes = 0
         for message_id, indexes in grouped.items():
             try:
                 row = self._message_row(message_id)
@@ -2788,11 +3016,12 @@ class MailService:
             for idx in indexes:
                 att = by_idx.get(idx)
                 if att is not None:
+                    total_bytes += len(att["data"])
+                    if total_bytes > ZIP_MAX_BYTES:
+                        raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
                     files.append((att["filename"], att["data"]))
         if not files:
             raise ApiError("所选附件不存在", 404)
-        if sum(len(d) for _, d in files) > 100 * 1024 * 1024:
-            raise ApiError("附件总大小超过 100 MB，无法打包下载", 413)
         name = f"附件-{time.strftime('%Y%m%d-%H%M')}.zip"
         return name, self._build_attachment_zip(files)
 

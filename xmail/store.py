@@ -135,10 +135,17 @@ def _write_raw(data_dir: Path, account_id: int, folder: str, raw: bytes, uid: in
     return tmp, f"mail/{account_id}/{name}"
 
 
-def _remove_raw(data_dir: Path, rel_path: str) -> None:
+def _remove_raw(data_dir: Path, rel_path: str, db: Database | None = None) -> None:
     if not rel_path:
         return
     try:
+        if db is not None and rel_path.startswith("mail/"):
+            try:
+                ref = db.query_one("SELECT 1 AS hit FROM messages WHERE raw_path=? LIMIT 1", (rel_path,))
+            except Exception:  # noqa: BLE001
+                ref = None
+            if ref is not None:
+                return
         p = raw_abs(data_dir, rel_path)
         if p.is_file():
             p.unlink()
@@ -156,7 +163,7 @@ def delete_folder_messages(db: Database, data_dir: Path, account_id: int, folder
             )
             db.execute("DELETE FROM messages WHERE account_id=? AND folder=?", (account_id, folder))
     for row in rows:
-        _remove_raw(data_dir, row["raw_path"])
+        _remove_raw(data_dir, row["raw_path"], db)
 
 
 def delete_message_rows(db: Database, data_dir: Path, rows: list[Any]) -> int:
@@ -165,7 +172,7 @@ def delete_message_rows(db: Database, data_dir: Path, rows: list[Any]) -> int:
             db.executemany("DELETE FROM jobs WHERE dedupe_key=?", [(f"snooze:{int(r['id'])}",) for r in rows])
             db.executemany("DELETE FROM messages WHERE id=?", [(int(r["id"]),) for r in rows])
     for row in rows:
-        _remove_raw(data_dir, row["raw_path"] or "")
+        _remove_raw(data_dir, row["raw_path"] or "", db)
     return len(rows)
 
 
@@ -226,6 +233,7 @@ def ingest_message(
     category_override: str | None = None,
     folder_role: str | None = None,
     internaldate: Any = None,
+    claim_null_uid: bool = False,
 ) -> int:
     parsed = parse_raw_message(raw, internaldate=internaldate)
     now = int(time.time())
@@ -252,6 +260,13 @@ def ingest_message(
                         "SELECT id, raw_path, uid, category, thread_key FROM messages "
                         "WHERE account_id=? AND folder=? AND uid IS NULL AND message_id=?",
                         (account_id, folder, parsed["message_id"]),
+                    ).fetchone()
+                if existing is None and claim_null_uid and not parsed["message_id"]:
+                    existing = conn.execute(
+                        "SELECT id, raw_path, uid, category, thread_key FROM messages "
+                        "WHERE account_id=? AND folder=? AND uid IS NULL AND COALESCE(message_id,'')='' "
+                        "AND subject=? AND sender_email=? AND size=?",
+                        (account_id, folder, parsed["subject"], parsed["sender_email"], parsed["size"]),
                     ).fetchone()
             thread_key = resolve_thread_key(
                 db,
@@ -330,5 +345,5 @@ def ingest_message(
         raise
     for p in old_paths:
         if p and p != new_path:
-            _remove_raw(data_dir, p)
+            _remove_raw(data_dir, p, db)
     return msg_id

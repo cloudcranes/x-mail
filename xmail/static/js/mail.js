@@ -49,6 +49,7 @@
   let swipeSuppressClickUntil = 0;
   let bulkMenuOutsideBound = false;
   let stateVersion = 0;
+  let attachPreviewSeq = 0;
 
   /* ---------- 插画 ---------- */
   /* 颜色走 --art-* 变量（styles.css 按主题定义），避免写死的奶油色在深色主题下刺眼。 */
@@ -1264,6 +1265,8 @@
       S.threadChildren = {};
       S.threadErrors = {};
       S.threadLoading = {};
+      S.threadTotals = {};
+      S.threadMoreLoading = {};
       renderListHeader();
       renderListSkeleton();
     }
@@ -1306,6 +1309,8 @@
       Object.keys(S.threadChildren).forEach((k) => {
         if (!keys.has(k)) { delete S.threadChildren[k]; delete S.threadErrors[k]; }
       });
+      Object.keys(S.threadTotals).forEach((k) => { if (!keys.has(k)) delete S.threadTotals[k]; });
+      Object.keys(S.threadMoreLoading).forEach((k) => { if (!keys.has(k)) delete S.threadMoreLoading[k]; });
       if (S.selectedId && !findRow(S.selectedId) && !opts.keepDetail) {
         closeReader({ skipHistory: true });
       }
@@ -1559,9 +1564,18 @@
       return '<div class="thread-error" data-thread-for="' + esc(key) + '">' + I('alert-circle', 'ic-sm') + '<span>' + esc(S.threadErrors[key] || '会话加载失败') + '</span><button type="button" class="btn-link" data-thread-retry="' + esc(key) + '">重试</button></div>';
     }
     const kids = (S.threadChildren[key] || []).filter((c) => Number(c.id) !== Number(item.id));
-    if (!kids.length) return '';
     let html = '';
     kids.forEach((c) => { html += rowHtml(c, true, key); });
+    const loaded = (S.threadChildren[key] || []).length;
+    const total = Number(S.threadTotals[key]) || 0;
+    if (total > loaded) {
+      const remaining = total - loaded;
+      html += '<div class="load-more" data-thread-for="' + esc(key) + '">' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-thread-more="' + esc(key) + '"' +
+        (S.threadMoreLoading[key] ? ' disabled' : '') + '>' +
+        (S.threadMoreLoading[key] ? '正在加载…' : ('加载更多（还有 ' + remaining + ' 封）')) +
+        '</button></div>';
+    }
     return html;
   }
 
@@ -1845,13 +1859,22 @@
     return JSON.stringify([S.view || 'inbox', S.view === 'folder' ? (S.folder || '') : '', S.category || '', S.accountId != null ? Number(S.accountId) : null, S.q || '', S.filters || [], S.filterMatch || 'all', S.filterSort || 'date']);
   }
 
-  async function loadThreadChildren(key) {
-    if (!key || S.threadLoading[key]) return;
+  async function loadThreadChildren(key, opts) {
+    opts = opts || {};
+    const append = !!opts.append;
+    if (!key) return;
+    if (append) {
+      if (S.threadMoreLoading[key]) return;
+      if (!Array.isArray(S.threadChildren[key])) return;
+    } else if (S.threadLoading[key]) {
+      return;
+    }
     const sig = threadFilterSig();
     const ver = stateVersion;
-    const loadingMap = S.threadLoading;
+    const loadingMap = append ? S.threadMoreLoading : S.threadLoading;
+    const prevCount = append ? (S.threadChildren[key] || []).length : 0;
     loadingMap[key] = true;
-    delete S.threadErrors[key];
+    if (!append) delete S.threadErrors[key];
     if (S.expandedThreads.has(key)) renderThreadBlock(key);
     let res = null;
     let err = null;
@@ -1859,6 +1882,7 @@
       const params = new URLSearchParams();
       params.set('thread', key);
       params.set('limit', '100');
+      if (append) params.set('offset', String(prevCount));
       params.set('view', S.view);
       if (S.view === 'folder' && S.folder) params.set('folder', S.folder);
       if (S.category) params.set('category', S.category);
@@ -1873,19 +1897,42 @@
     if (sig !== threadFilterSig()) return;
     if (err && err.status === 401) return;
     if (ver !== stateVersion) {
-      if (!err && S.expandedThreads.has(key) && S.threadChildren[key] === undefined) {
+      if (!append && !err && S.expandedThreads.has(key) && S.threadChildren[key] === undefined) {
         await loadThreadChildren(key);
       }
       return;
     }
     if (err) {
-      S.threadChildren[key] = null;
-      if (!err.canceled) S.threadErrors[key] = err.message || '会话加载失败';
+      if (!append) {
+        S.threadChildren[key] = null;
+        if (!err.canceled) S.threadErrors[key] = err.message || '会话加载失败';
+      } else if (!err.canceled) {
+        toast(err.message || '加载更多会话失败', 'error', 3200);
+      }
     } else {
-      S.threadChildren[key] = (res && res.items) || [];
+      const items = (res && res.items) || [];
+      if (res && res.total != null) S.threadTotals[key] = Number(res.total) || 0;
+      if (append) {
+        const base = Array.isArray(S.threadChildren[key]) ? S.threadChildren[key] : [];
+        const seen = new Set(base.map((c) => Number(c.id)));
+        S.threadChildren[key] = base.concat(items.filter((c) => !seen.has(Number(c.id))));
+      } else {
+        S.threadChildren[key] = items;
+      }
     }
     renderThreadBlock(key);
     if (S.detail) updateReaderToolbar();
+    if (!err && opts.minLoaded && Array.isArray(S.threadChildren[key])) {
+      let guard = 0;
+      while (S.threadChildren[key].length < opts.minLoaded && guard < 20) {
+        guard += 1;
+        const before = S.threadChildren[key].length;
+        const total = Number(S.threadTotals[key]) || 0;
+        if (total && before >= total) break;
+        await loadThreadChildren(key, { append: true });
+        if (!Array.isArray(S.threadChildren[key]) || S.threadChildren[key].length <= before) break;
+      }
+    }
   }
 
   async function toggleThread(key, forceExpand) {
@@ -2014,10 +2061,14 @@
     S.threadChildren = {};
     S.threadErrors = {};
     S.threadLoading = {};
+    S.threadTotals = {};
+    S.threadMoreLoading = {};
     loadMessages();
   }
   XM.applyThreadsPref = applyThreadsPref;
   XM.threadsEnabled = threadsEnabled;
+  XM.loadThreadChildren = loadThreadChildren;
+  XM.toggleThread = toggleThread;
 
   function toggleThreadsPref() {
     const next = !effectiveThreads();
@@ -3112,14 +3163,20 @@
         toast(skippedAny ? '未处理：目标文件夹不可用，部分邮件已跳过' : '没有可处理的邮件', skippedAny ? 'error' : 'info', 2800);
       }
       const refreshThreads = S.threaded;
+      const prevThreadCounts = {};
       if (refreshThreads) {
+        Object.keys(S.threadChildren).forEach((k) => {
+          if (Array.isArray(S.threadChildren[k])) prevThreadCounts[k] = S.threadChildren[k].length;
+        });
         S.threadChildren = {};
         S.threadErrors = {};
         S.threadLoading = {};
+        S.threadTotals = {};
+        S.threadMoreLoading = {};
       }
       const refreshOk = await refreshAfterMutation();
       if (refreshThreads && S.expandedThreads.size) {
-        await Promise.all(Array.from(S.expandedThreads).map((key) => loadThreadChildren(key)));
+        await Promise.all(Array.from(S.expandedThreads).map((key) => loadThreadChildren(key, { minLoaded: prevThreadCounts[key] || 100 })));
       }
       if (!refreshOk && updated > 0 && currentScopeMatches(scope)) {
         if (action === 'read') S.unreadTotal = (opts.markAll && complete) ? 0 : Math.max(0, (Number(S.unreadTotal) || 0) - updated);
@@ -3237,13 +3294,19 @@
   }
 
   function revokeAttViewerUrl(v) {
-    if (v && v.url && window.URL && URL.revokeObjectURL) {
+    if (!v) return;
+    if (v.url && window.URL && URL.revokeObjectURL) {
       try { URL.revokeObjectURL(v.url); } catch (e) { /* ignore */ }
     }
-    if (v) v.url = '';
+    if (v.probeUrl && window.URL && URL.revokeObjectURL) {
+      try { URL.revokeObjectURL(v.probeUrl); } catch (e) { /* ignore */ }
+    }
+    v.url = '';
+    v.probeUrl = '';
   }
 
   function clearAttachmentViewerState() {
+    attachPreviewSeq += 1;
     const v = S.attachViewer;
     if (!v) return;
     if (v.abort) {
@@ -3450,7 +3513,7 @@
       revokeAttViewerUrl(prev);
     }
     if (S.modalType) { try { closeModal(); } catch (e) { /* ignore */ } }
-    const seq = (prev ? prev.seq : 0) + 1;
+    const seq = ++attachPreviewSeq;
     const ctrl = new AbortController();
     const viewer = {
       key: attachmentPreviewKey(messageId, att),
@@ -3462,6 +3525,7 @@
       loading: true,
       error: '',
       url: '',
+      probeUrl: '',
       text: '',
       seq,
       zoom: 'contain',
@@ -3501,6 +3565,8 @@
             return;
           }
           const v = S.attachViewer;
+          if (v.probeUrl === url) v.probeUrl = '';
+          if (v.url && v.url !== url) revokeAttViewerUrl(v);
           v.url = url;
           v.naturalW = probe.naturalWidth;
           v.naturalH = probe.naturalHeight;
@@ -3514,11 +3580,13 @@
           try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
           if (!S.attachViewer || S.attachViewer.seq !== seq) return;
           const v = S.attachViewer;
+          if (v.probeUrl === url) v.probeUrl = '';
           v.loading = false;
           v.error = '图片无法显示，请下载后查看';
           v.abort = null;
           renderReader();
         };
+        viewer.probeUrl = url;
         probe.src = url;
       } else if (kind === 'pdf') {
         if (blob.size > 30 * 1024 * 1024) throw new Error('PDF 较大，请下载后查看');
@@ -4136,6 +4204,12 @@
         if (retry) {
           e.stopPropagation();
           loadThreadChildren(retry.dataset.threadRetry);
+          return;
+        }
+        const more = e.target.closest('[data-thread-more]');
+        if (more) {
+          e.stopPropagation();
+          loadThreadChildren(more.dataset.threadMore, { append: true });
           return;
         }
         const copyBtn = e.target.closest('[data-copy-code]');

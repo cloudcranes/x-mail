@@ -199,6 +199,33 @@ def list_folders(imap: imaplib.IMAP4) -> list[dict[str, Any]]:
     return folders
 
 
+def folder_listed(imap: imaplib.IMAP4, name: str) -> bool | None:
+    """定向 LIST 单个邮箱名，确认服务器上是否仍存在；无法确认时返回 None（调用方应保守处理）。"""
+    try:
+        typ, data = imap.list('""', quote_mailbox(name))
+    except Exception:  # noqa: BLE001
+        return None
+    if typ != "OK":
+        return None
+    for item in data or []:
+        if item is None:
+            continue
+        if isinstance(item, tuple) and len(item) >= 2:
+            header = item[0] if isinstance(item[0], bytes) else str(item[0]).encode("utf-8", "replace")
+            literal = item[1] if isinstance(item[1], bytes) else str(item[1]).encode("utf-8", "replace")
+            header_text = header.decode("utf-8", "replace").strip()
+            if not re.match(r'^\((?P<flags>[^)]*)\)\s+(?P<delim>"(?:[^"\\]|\\.)*"|NIL)\s+\{', header_text, re.I):
+                continue
+            if normalize_folder_name(decode_mutf7(literal.decode("utf-8", "replace"))) == name:
+                return True
+            continue
+        if isinstance(item, bytes):
+            parsed = _parse_list_line(item)
+            if parsed and normalize_folder_name(str(parsed.get("name") or "")) == name:
+                return True
+    return False
+
+
 _SENT_NAMES = {
     "sent", "sent messages", "sent items", "sent mail", "sent-mail", "[gmail]/sent mail",
     "已发送", "发件箱", "已发送邮件", "[gmail]/已发邮件",
@@ -340,7 +367,7 @@ def idle_wait(imap: imaplib.IMAP4, stop: threading.Event | None = None, max_wait
     imap.send(tag + b" IDLE\r\n")
     deadline = time.monotonic() + max_wait
     buf = b""
-    started = False
+    saw_push = False
     try:
         while time.monotonic() < deadline:
             if stop is not None and stop.is_set():
@@ -367,14 +394,19 @@ def idle_wait(imap: imaplib.IMAP4, stop: threading.Event | None = None, max_wait
                 line = line.strip()
                 upper = line.upper()
                 if line.startswith(b"+"):
-                    started = True
                     continue
                 if b" BYE" in upper:
                     raise MailError("IMAP IDLE 连接已被服务器关闭")
                 if line.startswith(tag):
                     detail = line[len(tag):].decode("utf-8", "replace").strip()
+                    verdict = detail.split(None, 1)[0].upper() if detail else ""
+                    if verdict == "OK":
+                        # 服务器正常结束 IDLE：不当作错误，返回本轮是否收到过推送。
+                        return saw_push
                     raise MailError(f"IMAP IDLE 被拒绝：{detail[:120]}")
-                if started and (b" EXISTS" in upper or b" RECENT" in upper):
+                if line.startswith(b"* ") and (b" EXISTS" in upper or b" RECENT" in upper):
+                    # 有些服务器会在发出 "+ idling" 之前就推送 EXISTS：不能要求 started 才认。
+                    saw_push = True
                     return True
         return False
     finally:
@@ -429,6 +461,9 @@ def _parse_fetch_header(header: bytes) -> tuple[int | None, set[str]]:
     return uid, flags
 
 
+_FETCH_RESPONSE_START = re.compile(rb"^\d+\s+\(")
+
+
 def fetch_messages(imap: imaplib.IMAP4, uids: list[int], chunk: int = 8) -> list[dict[str, Any]]:
     """拉取完整原始邮件（BODY.PEEK[] 不改变已读状态）与 FLAGS。"""
     results: list[dict[str, Any]] = []
@@ -438,20 +473,49 @@ def fetch_messages(imap: imaplib.IMAP4, uids: list[int], chunk: int = 8) -> list
         typ, data = imap.uid("FETCH", uid_set, "(INTERNALDATE UID FLAGS BODY.PEEK[])")
         if typ != "OK":
             raise MailError(f"拉取邮件失败：{uid_set}")
-        internaldates: dict[int, str] = {}
+        # imaplib 把 literal 之后的剩余响应（UID/FLAGS/INTERNALDATE 与右括号）作为独立的 bytes
+        # 元素追加在 tuple 之后；必须归到所属邮件，否则会丢失 UID/INTERNALDATE/FLAGS。
+        groups: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
         for item in data or []:
-            if not isinstance(item, tuple) or len(item) < 2:
+            if isinstance(item, tuple) and len(item) >= 2:
+                header = item[0] if isinstance(item[0], bytes) else str(item[0]).encode("utf-8", "replace")
+                raw = item[1] if isinstance(item[1], bytes) else b""
+                current = {"head": header, "raw": raw, "trailers": []}
+                groups.append(current)
                 continue
-            header = item[0] if isinstance(item[0], bytes) else str(item[0]).encode("utf-8", "replace")
-            raw = item[1] if isinstance(item[1], bytes) else b""
-            uid, flags = _parse_fetch_header(header)
+            if item is None:
+                continue
+            tail = item if isinstance(item, bytes) else str(item).encode("utf-8", "replace")
+            if _FETCH_RESPONSE_START.match(tail.lstrip()):
+                # 没有 literal 的独立 FETCH 响应（如仅 UID/FLAGS）：另起一组，raw 为空会被丢弃。
+                current = {"head": tail, "raw": b"", "trailers": []}
+                groups.append(current)
+            elif current is not None:
+                current["trailers"].append(tail)
+        for group in groups:
+            head = group["head"]
+            tail = b"\r\n".join(group["trailers"])
+            uid, flags = _parse_fetch_header(head)
+            if tail:
+                tail_uid, tail_flags = _parse_fetch_header(tail)
+                if uid is None:
+                    uid = tail_uid
+                if not flags:
+                    flags = tail_flags
             if uid is None:
                 continue
-            im = re.search(rb'\bINTERNALDATE\s+"([^"]+)"', header)
-            if im:
-                internaldates[uid] = im.group(1).decode("ascii", "replace")
-            if raw:
-                results.append({"uid": uid, "flags": flags, "raw": raw, "internaldate": internaldates.get(uid, "")})
+            im = re.search(rb'\bINTERNALDATE\s+"([^"]+)"', head)
+            if im is None and tail:
+                im = re.search(rb'\bINTERNALDATE\s+"([^"]+)"', tail)
+            if not group["raw"]:
+                continue
+            results.append({
+                "uid": uid,
+                "flags": flags,
+                "raw": group["raw"],
+                "internaldate": im.group(1).decode("ascii", "replace") if im else "",
+            })
     return results
 
 
@@ -569,9 +633,13 @@ def move_selected(imap: imaplib.IMAP4, uid: int, dest_folder: str) -> tuple[int,
     typ, data = imap.uid("STORE", str(uid), "+FLAGS.SILENT", "(\\Deleted)")
     if typ != "OK":
         raise MailError("已复制到目标文件夹，但标记原邮件删除失败")
+    # UID EXPUNGE 在部分服务器返回 NO（不抛异常）：此时退回全量 EXPUNGE（只会清掉已标记 \Deleted 的邮件）。
+    # 原邮件删除失败不影响「已复制成功」的事实，仍返回 located。
     try:
-        imap.uid("EXPUNGE", str(uid))
+        typ, _ = imap.uid("EXPUNGE", str(uid))
     except Exception:  # noqa: BLE001
+        typ = "BAD"
+    if typ != "OK":
         try:
             imap.expunge()
         except Exception:  # noqa: BLE001
@@ -579,19 +647,34 @@ def move_selected(imap: imaplib.IMAP4, uid: int, dest_folder: str) -> tuple[int,
     return located
 
 
-def move_many_selected(imap: imaplib.IMAP4, uids: list[int], dest_folder: str) -> dict[int, tuple[int, int]]:
-    """批量移动当前文件夹中的多封邮件；返回 {源 UID: (uidvalidity, 新 UID)}。"""
+def move_many_selected(
+    imap: imaplib.IMAP4, uids: list[int], dest_folder: str, *, moved_uids: set[int] | None = None,
+) -> dict[int, tuple[int, int]]:
+    """批量移动当前文件夹中的多封邮件；返回 {源 UID: (uidvalidity, 新 UID)}。
+
+    moved_uids（可选）收集「服务器已确认移动」的源 UID：含无 COPYUID 响应的情况，
+    供调用方区分「已移动但无新 UID」与「移动失败」。
+    """
     clean = sorted({int(u) for u in uids})
     if not clean:
         return {}
     uid_set = ",".join(str(u) for u in clean)
     typ, _data = imap.uid("MOVE", uid_set, quote_mailbox(dest_folder))
     if typ == "OK":
+        if moved_uids is not None:
+            moved_uids.update(clean)
         return _read_copyuid_many(imap)
-    # 服务器不支持批量 MOVE 或拒绝命令：回退到逐封 MOVE/COPY 路径。
+    # 服务器不支持批量 MOVE 或拒绝命令：回退到逐封 MOVE/COPY 路径（单封失败不拖累其余邮件）。
     located: dict[int, tuple[int, int]] = {}
     for uid in clean:
-        item = move_selected(imap, uid, dest_folder)
+        try:
+            item = move_selected(imap, uid, dest_folder)
+        except MailError:
+            continue
+        except Exception:  # noqa: BLE001
+            break
+        if moved_uids is not None:
+            moved_uids.add(uid)
         if item is not None:
             located[uid] = item
     return located
@@ -619,9 +702,12 @@ def delete_permanently_selected(imap: imaplib.IMAP4, uids: list[int]) -> None:
     except Exception:  # noqa: BLE001
         pass
     try:
-        imap.expunge()
+        typ, data = imap.expunge()
     except Exception as exc:  # noqa: BLE001
         raise MailError(f"永久删除邮件失败：{exc}") from exc
+    if typ != "OK":
+        detail = data[0].decode("utf-8", "replace") if data and isinstance(data[0], bytes) else ""
+        raise MailError(f"永久删除邮件失败：{detail[:120]}" if detail else "永久删除邮件失败")
 
 
 def create_folder(imap: imaplib.IMAP4, name: str) -> None:
