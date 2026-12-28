@@ -170,7 +170,7 @@
   let ptrUiState = 'idle';
 
   function canCollapseListHeader() {
-    if (S.view === 'files') return false;
+    if (S.view === 'files' || S.view === 'dashboard') return false;
     if (window.innerWidth > 760) return false;
     if (document.body.classList.contains('reading')) return false;
     if (S.sidebarOpen) return false;
@@ -213,7 +213,7 @@
     const btn = $id('scroll-top-btn');
     const listEl = $id('message-list');
     if (!btn || !listEl) return;
-    if (S.view === 'files') { btn.hidden = true; return; }
+    if (S.view === 'files' || S.view === 'dashboard') { btn.hidden = true; return; }
     const show = window.innerWidth <= 760 && listEl.scrollTop > 620 && !document.body.classList.contains('reading');
     if (btn.hidden === !show) return;
     btn.hidden = !show;
@@ -366,7 +366,7 @@
   }
 
   function triggerPullRefresh() {
-    if (S.view === 'files' || ptrBusy) return false;
+    if (S.view === 'files' || S.view === 'dashboard' || ptrBusy) return false;
     void doPullRefresh();
     return true;
   }
@@ -422,15 +422,17 @@
     html += '<button type="button" class="compose-btn" data-side-action="compose">' + I('compose') + '<span>写邮件</span></button>';
 
     html += '<nav class="side-nav" aria-label="邮件视图">';
-    ['inbox', 'unread', 'starred', 'attachments', 'files', 'snoozed'].forEach((key) => {
+    ['dashboard', 'inbox', 'unread', 'starred', 'attachments', 'files', 'snoozed'].forEach((key) => {
       const v = VIEWS[key];
       const n = key === 'snoozed'
         ? Number((ov.snoozed && ov.snoozed.count) || 0)
         : (key === 'files' ? Number(ov.attachment_total || 0) : (counts[key] || 0));
       const active = S.view === key && !S.viewId;
       const snoozeTitle = key === 'snoozed' && ov.snoozed && ov.snoozed.unread ? ' title="' + esc(ov.snoozed.unread + ' 封未读') + '"' : '';
+      const countHtml = key === 'dashboard' ? '' : '<span class="count' + (n ? '' : ' zero') + '">' + n + '</span>';
       html += '<button type="button" class="side-item' + (active ? ' active' : '') + '" data-side-action="view" data-view="' + key + '"' + (active ? ' aria-current="page"' : '') + snoozeTitle + '>' +
-        I(v.icon) + '<span>' + v.label + '</span><span class="count' + (n ? '' : ' zero') + '">' + n + '</span></button>';
+        I(v.icon) + '<span>' + v.label + '</span>' + countHtml + '</button>';
+      if (key === 'dashboard') html += '<div class="side-divider" aria-hidden="true"></div>';
     });
     html += '</nav>';
 
@@ -612,6 +614,7 @@
       S.view = el.dataset.view || 'inbox';
       S.folder = '';
       S.category = '';
+      if (S.view === 'dashboard') S.accountId = null;
       resetSelection();
       clearSearchSilent();
       loadMessages();
@@ -687,6 +690,7 @@
       const id = Number(el.dataset.id);
       const wasFolder = S.view === 'folder';
       if (wasFolder) { S.view = 'inbox'; S.folder = ''; S.category = ''; }
+      if (S.view === 'dashboard') { S.view = 'inbox'; S.folder = ''; S.category = ''; }
       S.accountId = wasFolder ? id : ((Number(S.accountId) === id) ? null : id);
       if (S.view === 'files' && S.attachCenter) { S.attachCenter.year = 0; S.attachCenter.month = 0; }
       resetSelection();
@@ -706,6 +710,32 @@
       })();
     }
   }
+
+  /* 看板等外部入口切换视图：与侧栏「视图」点击同口径（清空筛选 / 账户 / 搜索） */
+  function openView(key, opts) {
+    opts = opts || {};
+    if (!key || !VIEWS[key]) return false;
+    if (XM.resetFilterState) XM.resetFilterState();
+    S.view = key;
+    S.folder = '';
+    S.category = (opts.category && CAT_MAP[opts.category] && INBOX_VIEWS.has(key)) ? opts.category : '';
+    S.accountId = (opts.accountId != null && Number.isFinite(Number(opts.accountId))) ? Number(opts.accountId) : null;
+    if (Array.isArray(opts.filters) && opts.filters.length) {
+      S.filters = opts.filters.map((f) => Object.assign({}, f));
+      S.filterMatch = opts.filterMatch === 'any' ? 'any' : 'all';
+    }
+    if (opts.q != null) {
+      S.q = String(opts.q).slice(0, 200);
+      const inp = $id('search-input');
+      if (inp) inp.value = S.q;
+    } else {
+      clearSearchSilent();
+    }
+    resetSelection();
+    loadMessages();
+    return true;
+  }
+  XM.openView = openView;
 
   /* ---------- 列表头部 ---------- */
   function updateSyncBtn() {
@@ -994,13 +1024,19 @@
 
   function applyListPaneMode() {
     const files = S.view === 'files';
+    const dash = S.view === 'dashboard';
     const pane = document.querySelector('.list-pane');
     if (pane) {
       pane.classList.toggle('files-mode', files);
-      pane.setAttribute('aria-label', files ? '附件中心' : '邮件列表');
+      pane.classList.toggle('dashboard-mode', dash);
+      pane.setAttribute('aria-label', files ? '附件中心' : (dash ? '看板' : '邮件列表'));
     }
     const center = $id('attachment-center');
     if (center) center.hidden = !files;
+    const dashCenter = $id('dashboard-center');
+    if (dashCenter) dashCenter.hidden = !dash;
+    const app = $id('app');
+    if (app) app.classList.toggle('dashboard-mode', dash);
   }
   XM.applyListPaneMode = applyListPaneMode;
 
@@ -1009,6 +1045,11 @@
     applyListPaneMode();
     if (S.view === 'files') {
       if (XM.renderAttachmentCenterHeader) XM.renderAttachmentCenterHeader();
+      updateSyncBtn();
+      return;
+    }
+    if (S.view === 'dashboard') {
+      if (XM.renderDashboardHeader) XM.renderDashboardHeader();
       updateSyncBtn();
       return;
     }
@@ -1110,7 +1151,7 @@
   }
 
   function renderListSkeleton() {
-    if (S.view === 'files') return;
+    if (S.view === 'files' || S.view === 'dashboard') return;
     const listEl = $id('message-list');
     if (!listEl) return;
     listEl.removeAttribute('role');
@@ -1184,9 +1225,17 @@
   async function loadMessages(opts) {
     opts = opts || {};
     renderSidebar();
-    if (S.view === 'files') {
+    if (S.view === 'files' || S.view === 'dashboard') {
+      const dash = S.view === 'dashboard';
+      if (S.attachViewer && S.attachViewer.key) {
+        closeAttachmentPreview({ skipHistory: true, keepReading: true, skipRender: true });
+      }
       applyListPaneMode();
-      if (S.detail) closeReader({ skipHistory: true });
+      closeReader({ skipHistory: true });
+      if (dash) {
+        if (XM.loadDashboard) return XM.loadDashboard(opts);
+        return false;
+      }
       if (XM.loadAttachmentCenter) return XM.loadAttachmentCenter(opts);
       return false;
     }
@@ -1345,7 +1394,7 @@
   XM.loadMessages = loadMessages;
 
   async function loadMore() {
-    if (S.view === 'files') return;
+    if (S.view === 'files' || S.view === 'dashboard') return;
     if (S.appending || S.listLoading || S.items.length >= S.total) return;
     await loadMessages({ append: true });
   }
@@ -1357,7 +1406,7 @@
   XM.refreshLoaded = refreshLoaded;
 
   function renderListError(msg) {
-    if (S.view === 'files') return;
+    if (S.view === 'files' || S.view === 'dashboard') return;
     const listEl = $id('message-list');
     if (!listEl) return;
     listEl.removeAttribute('role');
@@ -1639,7 +1688,7 @@
   }
 
   function renderList() {
-    if (S.view === 'files') return;
+    if (S.view === 'files' || S.view === 'dashboard') return;
     const listEl = $id('message-list');
     if (!listEl) return;
     const accounts = S.overview.accounts || [];
@@ -2005,6 +2054,23 @@
 
   async function openMessageById(id) {
     id = Number(id);
+    if (S.view === 'dashboard' || S.view === 'files') {
+      if (!id) return;
+      // 从通知点击或非阅读视图打开邮件：先切到全部邮件，解除看板/附件中心对阅读窗的隐藏
+      if (XM.resetFilterState) XM.resetFilterState();
+      resetSelection();
+      clearSearchSilent();
+      closeReader({ skipHistory: true });
+      S.view = 'all';
+      S.folder = '';
+      S.category = '';
+      S.labelId = null;
+      S.viewId = null;
+      S.accountId = null;
+      await loadMessages({ keepDetail: true });
+      if (S.view === 'all') await openMessageById(id);
+      return;
+    }
     if (!findRow(id)) {
       for (const it of S.items) {
         if (isThreadItem(it) && it.thread_key && summaryIds(it).includes(id)) {
@@ -2810,7 +2876,7 @@
     S.readerLoading = false;
     S.readerError = '';
     S.detailSeq++;
-    document.body.classList.remove('reading');
+    if (!opts.keepReading) document.body.classList.remove('reading');
     setActiveRow(null);
     renderReader();
     updateScrollTopBtn();
@@ -2846,6 +2912,7 @@
       const detail = await api(detailFetchUrl(id, theme), { signal: ctrl.signal });
       if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
+      if (S.view === 'dashboard') return;
       if (theme !== XM.effectiveTheme()) {
         loadDetail(id, opts);
         return;
@@ -2865,6 +2932,7 @@
     } catch (e) {
       if (S.detailAbort === ctrl) S.detailAbort = null;
       if (seq !== S.detailSeq || Number(S.selectedId) !== Number(id)) return;
+      if (S.view === 'dashboard') return;
       if (silent) {
         if (e.status !== 401 && !e.canceled) toast(e.message || '刷新邮件失败', 'error', 3500);
         return;
@@ -4283,7 +4351,7 @@
       });
       let scrollLoadTimer = 0;
       listEl.addEventListener('scroll', () => {
-        if (S.view === 'files') return;
+        if (S.view === 'files' || S.view === 'dashboard') return;
         if (scrollLoadTimer) clearTimeout(scrollLoadTimer);
         scrollLoadTimer = 0;
         if (S.listLoading || S.appending || S.items.length >= S.total) return;
@@ -4301,7 +4369,7 @@
       resetListScrollTracking(listEl);
       const updateListScrollChrome = () => {
         headerScrollRaf = 0;
-        if (S.view === 'files') return;
+        if (S.view === 'files' || S.view === 'dashboard') return;
         const top = listEl.scrollTop;
         const delta = top - lastListScrollTop;
         if (top <= 28) {
@@ -4547,6 +4615,7 @@
       });
     }
     if (XM.bindAttachmentCenter) XM.bindAttachmentCenter();
+    if (XM.bindDashboard) XM.bindDashboard();
   }
   XM.bindApp = bindApp;
 
@@ -4606,7 +4675,7 @@
     } else {
       S.folder = '';
       const a = p.get('account');
-      if (a && /^\d+$/.test(a) && accounts.some((x) => Number(x.id) === Number(a))) S.accountId = Number(a);
+      if (S.view !== 'dashboard' && a && /^\d+$/.test(a) && accounts.some((x) => Number(x.id) === Number(a))) S.accountId = Number(a);
     }
     if (INBOX_VIEWS.has(S.view)) {
       const c = p.get('category') || '';
@@ -4615,7 +4684,7 @@
       S.category = '';
     }
     const q = p.get('q');
-    if (q && S.view !== 'files') {
+    if (q && S.view !== 'files' && S.view !== 'dashboard') {
       S.q = q.slice(0, 200);
       const inp = $id('search-input');
       if (inp) inp.value = S.q;
@@ -4654,7 +4723,15 @@
       }
     }
     const m = p.get('m');
-    if (m && /^\d+$/.test(m)) S.initialMessageId = Number(m);
+    if (m && /^\d+$/.test(m)) {
+      if (S.view === 'dashboard') {
+        S.view = 'all';
+        S.folder = '';
+        S.category = '';
+        S.accountId = null;
+      }
+      S.initialMessageId = Number(m);
+    }
   }
   XM.applyUrlState = applyUrlState;
 
@@ -4677,7 +4754,7 @@
       }
       if (S.viewId) p.set('vid', String(S.viewId));
       else if (S.labelId) p.set('label', String(S.labelId));
-      if (S.selectedId != null && !mobileReading()) p.set('m', String(S.selectedId));
+      if (S.selectedId != null && !mobileReading() && S.view !== 'dashboard') p.set('m', String(S.selectedId));
       const qs = p.toString();
       const next = window.location.pathname + (qs ? '?' + qs : '') + window.location.hash;
       const cur = window.location.pathname + window.location.search + window.location.hash;

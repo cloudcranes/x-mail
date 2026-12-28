@@ -49,7 +49,7 @@
       XM.stepAttachmentPreview(delta);
       return;
     }
-    if (S.view === 'files') return;
+    if (S.view === 'files' || S.view === 'dashboard') return;
     if (XM.stepMessage) { XM.stepMessage(delta); return; }
     if (!S.items.length) return;
     const cur = selectedIndex();
@@ -134,6 +134,12 @@
     const key = e.key;
     const onControl = e.target && e.target.closest && e.target.closest('button, a, [role="button"], [role="tab"]');
     if (onControl && (key === 'Enter' || key === ' ')) return;
+
+    if (S.view === 'dashboard' || S.view === 'files') {
+      if (key === '?') { e.preventDefault(); if (XM.openHelp) XM.openHelp(); }
+      else if (key === 'c') { e.preventDefault(); XM.openCompose('new'); }
+      return;
+    }
 
     if (key === 'j') { e.preventDefault(); moveSelection(1); return; }
     if (key === 'k') { e.preventDefault(); moveSelection(-1); return; }

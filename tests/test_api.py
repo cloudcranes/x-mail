@@ -787,6 +787,7 @@ def test_auth_required_flow(secure_web):
     assert st["required"] is True and st["authenticated"] is False
     assert s.get(base + "/api/overview").status_code == 401
     assert s.get(base + "/api/overview").json()["code"] == "unauthorized"
+    assert s.get(base + "/api/dashboard").status_code == 401
     assert s.get(base + "/api/messages").status_code == 401
     assert s.get(base + "/").status_code == 200
     assert s.get(base + "/api/health").status_code == 200
@@ -818,6 +819,7 @@ def test_auth_required_flow(secure_web):
 
     s.cookies.set("xmail_session", token)
     assert s.get(base + "/api/overview").status_code == 200
+    assert s.get(base + "/api/dashboard").status_code == 200
     assert s.get(base + "/api/providers").status_code == 200
     assert s.post(base + "/api/sync", json={}).json()["started"] == []
     # 已登录的写请求也校验来源
@@ -1162,3 +1164,27 @@ def test_attachment_center_api_filters_zip_and_inline(web):
     assert r.headers["Content-Disposition"].startswith("attachment;")
     assert r.headers["Cache-Control"] == "private, no-store"
     assert "Content-Security-Policy" not in r.headers
+
+
+def test_dashboard_api_and_validation(web):
+    svc = web.service
+    s = _session(web.base)
+    acc = add_account(svc)
+    ingest_message(
+        svc.db, svc.data_dir, acc["id"], "INBOX",
+        make_raw("看板", "正文", date_ts=1700000100,
+                 attachments=[("图.png", "image/png", b"\x89PNG\r\n\x1a\nx")]),
+        uid=1,
+    )
+    r = s.get(web.base + "/api/dashboard", params={"tz": 480})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["tz"] == 480
+    assert d["totals"]["messages"] == 1 and d["totals"]["inbox"] == 1
+    assert d["totals"]["attachments"] == 1
+    assert len(d["daily"]) == 30 and len(d["monthly"]) == 12
+    assert d["attachment_kinds"][0]["kind"] == "image" and d["attachment_kinds"][0]["count"] == 1
+    assert d["accounts"][0]["id"] == acc["id"]
+    assert d["top_senders"][0]["email"] == "sender@example.com"
+    assert s.get(web.base + "/api/dashboard", params={"tz": "abc"}).status_code == 400
+    assert s.get(web.base + "/api/dashboard", params={"tz": "9999"}).status_code == 400

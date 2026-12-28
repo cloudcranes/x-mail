@@ -595,6 +595,10 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/overview":
             self._send_json(200, svc.overview())
             return
+        if method == "GET" and path == "/api/dashboard":
+            params = {k: v[0] for k, v in qs.items() if v}
+            self._send_json(200, svc.dashboard(params))
+            return
         if method == "GET" and path == "/api/capabilities":
             self._send_json(200, svc.capabilities())
             return

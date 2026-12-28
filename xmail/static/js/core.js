@@ -28,6 +28,7 @@
   const ATTACHMENT_KIND_KEYS = new Set(ATTACHMENT_KINDS.map((k) => k.key));
 
   const VIEWS = {
+    dashboard: { label: '看板', icon: 'chart' },
     inbox: { label: '统一收件箱', icon: 'inbox' },
     unread: { label: '未读', icon: 'mail' },
     starred: { label: '星标', icon: 'star' },
@@ -183,6 +184,14 @@
       expanded: new Set(),
       scrollTop: 0,
       scrollNode: '',
+    },
+    dashboard: {
+      data: null,
+      loading: false,
+      loaded: false,
+      error: '',
+      seq: 0,
+      abort: null,
     },
   });
 
