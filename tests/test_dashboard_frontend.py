@@ -262,7 +262,9 @@ async function test(name, fn) {
     assert.strictEqual(calls.length, 1);
     assert.ok(calls[0].startsWith('/api/dashboard?tz='), calls[0]);
     const tz = Number(decodeURIComponent(calls[0].split('tz=')[1]));
-    assert.strictEqual(tz, -new Date().getTimezoneOffset());
+    const expectedTz = -new Date().getTimezoneOffset();
+    // 严格相等区分 +0/-0：UTC 下 expectedTz 为 -0，而 URL 里是 "0"，按数值比较
+    assert.ok(tz === expectedTz, `tz=${tz} expected=${expectedTz}`);
     assert.strictEqual(S.dashboard.loaded, true);
     assert.strictEqual(S.dashboard.loading, false);
     assert.strictEqual(S.dashboard.error, '');
