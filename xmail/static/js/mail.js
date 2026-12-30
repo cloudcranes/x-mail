@@ -2914,14 +2914,15 @@
     }
     html += '</div>';
 
+    // sandbox 必须带 allow-downloads：邮件内的下载外链（如电子发票 PDF，Content-Disposition: attachment）在缺少该 token 时会被 Chromium 静默拦截
     const trHasHtml = !!(trView.tr && (trView.tr.html || trView.tr.htmlImages));
     if (trView.showing && trHasHtml) {
-      html += '<div class="reader-body translation-body"><iframe class="email-frame translation-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件译文"></iframe></div>';
+      html += '<div class="reader-body translation-body"><iframe class="email-frame translation-frame" sandbox="allow-popups allow-popups-to-escape-sandbox allow-downloads" referrerpolicy="no-referrer" title="邮件译文"></iframe></div>';
     } else if (trView.showing) {
       html += '<div class="reader-body translation-body plain"><div class="translated-content">' + esc(trView.tr.bodyText || '（无正文）') + '</div>' +
         (trView.tr.truncated ? '<p class="translation-note">' + I('info', 'ic-sm') + '正文较长，仅翻译了前部内容。</p>' : '') + '</div>';
     } else {
-      html += '<div class="reader-body"><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文"></iframe></div>';
+      html += '<div class="reader-body"><iframe class="email-frame" sandbox="allow-popups allow-popups-to-escape-sandbox allow-downloads" referrerpolicy="no-referrer" title="邮件正文"></iframe></div>';
     }
     html += '</div>';
     pane.innerHTML = html;
