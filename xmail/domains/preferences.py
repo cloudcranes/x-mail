@@ -10,7 +10,10 @@ from typing import Any
 
 
 class PreferencesMixin:
-    FEATURE_KEYS = ("labels", "views", "rules_v2", "sender_blocks", "unsubscribe", "snooze", "privacy_images", "translation")
+    FEATURE_KEYS = (
+        "labels", "views", "rules_v2", "sender_blocks", "unsubscribe", "snooze",
+        "privacy_images", "translation", "temp_mail",
+    )
 
     def _setting_row(self, key: str) -> Any:
         return self.db.query_one("SELECT value_json FROM settings WHERE key=?", (key,))
@@ -98,7 +101,7 @@ class PreferencesMixin:
         return {part.strip() for part in raw.split(",") if part.strip()}
 
     def feature_flags(self) -> dict[str, bool]:
-        """返回 8 个可开关功能的生效状态（固定顺序）；环境变量禁用的项强制关闭。"""
+        """返回 9 个可开关功能的生效状态（固定顺序）；环境变量禁用的项强制关闭。"""
         stored = self.get_preference("feature_flags", {})
         if not isinstance(stored, dict):
             stored = {}

@@ -17,6 +17,7 @@
 - **安全渲染**：HTML 邮件经白名单清洗后在沙箱 iframe 中展示；远程图片默认加载并支持 `cid:` 内嵌图片；附件支持图片 / PDF / 文本在线预览、多附件打包 ZIP 下载、导出 `.eml` 与按当前主题打印；正文按需加载，纯文本或无自带配色的正文随当前主题渲染，自带配色/背景的 HTML 邮件在深色主题下保持原设计。
 - **邮件翻译**：支持百度翻译 API 与自选 OpenAI / Anthropic 兼容翻译平台，在「设置 → 邮件翻译」切换平台并配置凭据与目标语言（简体中文、繁体中文、英语、日语、韩语、法语、德语、西班牙语、俄语）。自选平台可选择接口协议（OpenAI 兼容 / Anthropic 兼容）、填写 HTTPS 接口地址（内网 HTTP 需显式放行）、模型与 API Key（也可用环境变量配置）。阅读器按需点击「翻译」后展示译文主题与译文正文（HTML 邮件保留原排版、图片与链接，仅替换文本节点），可一键在原文 / 译文间切换；译文与本地字符用量按平台分别缓存、分别统计，缓存随「邮件 + 平台 + 目标语言 + 源内容哈希」失效，正文超过 20,000 字时只翻译前部并明确提示。设置页展示当前平台的本月用量进度条（按北京时间统计成功请求的源字符数与请求次数，缓存命中不计；百度默认按标准版 5 万字符/月估算，自选平台默认未设额度，可用环境变量指定，仅供参考而不代表平台官方余额）。
 - **远程图片隐私**：在「设置 → 外观与偏好」选择始终加载、询问或全部阻止，并按发件地址维护白名单；隐私模式下阅读器显示被阻止的远程资源数量，可选择本次显示或始终允许该发件地址；服务端在详情与打印输出中一并改写图片、响应式图片、视频封面、样式背景与外链 SVG 引用。
+- **临时邮箱**：侧栏「临时邮箱」视图接入 Cloudflare 上的 temp-mail 服务（默认 `api.mail.mintmac.com`），在 X-Mail 内直接新建 / 备注 / 删除一次性或长期邮箱、查看收件与验证码、下载附件；访问密码与令牌只保存在服务端（AES-256-GCM 加密存数据库，或用环境变量提供），浏览器不直连上游；邮件列表每 10 秒静默轮询，打开邮件自动标为已读，正文沿用 X-Mail 的 HTML 清洗、远程图片策略与主题渲染（「显示本次图片」只对本次生效）；默认上游请求沿用出站网络护栏。关闭 `temp_mail` 功能开关后入口与 API 一并隐藏。
 - **智能分类**：启发式识别验证码（并提取验证码）、账单、通知、推广、社交、重要，共六类；推广识别需出现明确营销文案或来自群发营销发件人，退订链接与 List-Unsubscribe 等群发头本身不视为推广；标记为「推广」的邮件不显示在收件箱 / 未读 / 星标 / 有附件等主视图（侧栏计数、账户计数、会话与新邮件提醒同样排除），仍可在「推广」分类中查看与整理。
 - **多账户发信**：富文本/纯文本撰写、回复/全部回复/转发（带引用，可勾选附带原邮件附件）、抄送密送、附件上传（并发 2）、SMTP 发送并保存本地已发送副本（下次同步按 Message-ID 去重合并）；发送前 5 秒可撤销，草稿自动保存在本机浏览器，支持签名与收件人自动补全。
 - **性能与迁移**：静态资源 ETag / 304 / gzip 与 `HEAD`；列表静默刷新保留已加载页数并做行级更新，单封操作乐观更新；数据库为常用筛选与线程键建立索引。结构版本记录在 `schema_migrations`，升级前通过 SQLite backup API 在数据目录 `backups/` 生成快照（保留最近 3 份），迁移以新增表 / 列 / 索引为主，必要时重建派生表并回填旧数据；用量表按翻译平台重建时先备份旧表，完成后删除旧表；FTS 索引、后台任务等派生数据可重建。
@@ -73,10 +74,12 @@ python app.py
 | `XMAIL_TRANSLATE_PROTOCOL` | 空 | 自选平台接口协议：`openai` 或 `anthropic`；留空则使用设置页中选择的协议。设置后锁定协议切换 |
 | `XMAIL_TRANSLATE_API_URL` / `XMAIL_TRANSLATE_MODEL` / `XMAIL_TRANSLATE_API_KEY` | 空 | 自选翻译平台的接口地址、模型与 API Key；环境变量优先于设置页，任一变量设置后页面不再允许修改该平台凭据与地址（未设置 `XMAIL_TRANSLATE_PROTOCOL` 时仍可在设置页切换协议） |
 | `XMAIL_TRANSLATE_MONTHLY_QUOTA` | `0` | 自选翻译平台本地本月用量进度条的每月字符额度；`0` 表示未设置额度（页面不显示进度条） |
+| `XMAIL_TEMPMAIL_API_BASE` | 空 | 临时邮箱上游接口地址；留空使用默认 `https://api.mail.mintmac.com`（仅自建同款服务时填写，必须 HTTPS 443 端口、不带路径）。设置后设置页不可修改 |
+| `XMAIL_TEMPMAIL_PASSWORD` | 空 | 临时邮箱服务的访问密码（也可在「设置 → 临时邮箱」中填写并加密保存）；设置后设置页不可修改或清除 |
 | `XMAIL_LOG_LEVEL` | `INFO` | 日志级别 |
 | `XMAIL_NET_ALLOW_HOSTS` | 空 | 出站网络护栏显式放行内网的精确域名列表（逗号分隔，以 `.` 开头表示后缀），仅由运维配置 |
 | `XMAIL_NET_ALLOW_CIDRS` | 空 | 出站网络护栏显式放行内网的 CIDR 网段列表（逗号分隔），仅由运维配置 |
-| `XMAIL_FEATURES_DISABLED` | 空 | 强制关闭的功能开关（逗号分隔）：`labels`、`views`、`rules_v2`、`sender_blocks`、`unsubscribe`、`snooze`、`privacy_images`、`translation`。关闭后对应 API 返回 403 `feature_disabled`、前端入口隐藏；环境变量禁用的项优先于数据库中的功能开关 |
+| `XMAIL_FEATURES_DISABLED` | 空 | 强制关闭的功能开关（逗号分隔）：`labels`、`views`、`rules_v2`、`sender_blocks`、`unsubscribe`、`snooze`、`privacy_images`、`translation`、`temp_mail`。关闭后对应 API 返回 403 `feature_disabled`、前端入口隐藏；环境变量禁用的项优先于数据库中的功能开关 |
 
 ## Docker 部署
 
@@ -149,6 +152,14 @@ docker compose up -d
 5. 自选平台的本地用量独立统计，默认未设额度、不显示月度进度条；设置 `XMAIL_TRANSLATE_MONTHLY_QUOTA` 后按该字符数额度展示进度条。切换平台或协议不会复用另一平台 / 协议的译文缓存。若接口位于内网或使用 HTTP，需要运维通过 `XMAIL_NET_ALLOW_HOSTS` 或 `XMAIL_NET_ALLOW_CIDRS` 显式放行；HTTPS 仍仅允许 443 端口，HTTP 仅允许访问显式放行列表内的主机/CIDR，API Key 会以明文经该链路发送，请仅在可信网络使用。
 6. 出错时页面会显示对应原因：401/403 为密钥无效，429 为频率或额度受限，404/400 多与接口地址、模型名或额度有关；请核对平台控制台与接口兼容性。
 
+### 配置临时邮箱
+
+1. 临时邮箱来自 Cloudflare 上的 temp-mail 服务（默认接口 `https://api.mail.mintmac.com`，对应站点 `mail.mintmac.com`）。在「设置 → 临时邮箱」填写该服务的访问密码并保存；也可用环境变量 `XMAIL_TEMPMAIL_PASSWORD` 提供（设置后设置页不再允许修改或清除）。
+2. 保存后侧栏出现「临时邮箱」视图：左侧管理邮箱（新建、备注、删除、复制地址），中间列出邮件，右侧阅读正文（验证码可一键复制，附件直接下载）。页面每 10 秒静默轮询邮箱与邮件列表；打开邮件会自动调用已读接口。
+3. 接口地址默认 `https://api.mail.mintmac.com`，只有自建同款服务时才需要修改：必须 HTTPS 443 端口、不带路径与查询；也可用 `XMAIL_TEMPMAIL_API_BASE` 指定并锁定。
+4. 临时邮箱正文同样走 X-Mail 的 HTML 清洗、远程图片策略与主题渲染；被阻止时可点「显示本次图片」仅对本次生效，或到「设置 → 外观与偏好」调整策略与白名单。
+5. 访问密码与上游会话令牌都只保存在服务端（密码 AES-256-GCM 加密存数据库，令牌只在内存缓存并自动重登）；浏览器只与 X-Mail 通信，不直连上游。上游请求统一走出站网络护栏（HTTPS 443），并限制响应大小（附件 20 MB、邮件正文 4 MB）。
+
 ## 安全说明
 
 - **凭据加密**：邮箱授权码/密码、OAuth 刷新令牌、OAuth 客户端密钥、百度翻译密钥与自选翻译平台 API Key 均以 AES-256-GCM 加密后存入 SQLite；主密钥位于 `data/master.key`（或 `XMAIL_MASTER_KEY`），请妥善备份并限制数据目录访问权限。
@@ -157,6 +168,7 @@ docker compose up -d
 - **出站请求护栏**：退订接口只接收邮件 ID 与方式，由服务端从已保存邮件头取目标地址，不接收客户端 URL；一键退订仅允许 HTTPS 443、无凭据、固定 POST 体，禁用代理与重定向，先解析校验目标 IP 再固定连接到已校验地址（防 DNS 重绑定），默认拒绝私网、回环、链路本地、组播与保留地址（仅运维可通过 `XMAIL_NET_ALLOW_HOSTS` / `XMAIL_NET_ALLOW_CIDRS` 显式放行），按邮件与全局限速，审计只记录目标主机、方式、状态与时间而不保存可能含令牌的完整地址。
 - **邮件内容隔离**：邮件 HTML 经白名单清洗（移除脚本、事件属性、iframe、表单、危险 URL 与 CSS），在 `sandbox` iframe 的 `srcdoc` 中渲染并附带严格 CSP；远程图片按隐私策略加载（默认加载，带 `referrerpolicy="no-referrer"`），隐私模式阻止未授权远程资源，详情与打印接口传 `images=0` 仍可返回占位图版本。
 - **第三方翻译边界**：翻译默认不联网，仅在用户点击阅读器的「翻译」按钮时，服务端才把邮件主题与正文文本（HTML 邮件仅发送文本节点，最多 20,000 字）发送到用户选择的翻译平台：百度固定接口走 HTTPS 443，或用户配置的自选平台接口（OpenAI 兼容附 Bearer API Key，Anthropic 兼容附 `x-api-key` 与 `anthropic-version`）；公网地址建议使用 HTTPS 443，任何 HTTP 地址都必须由运维显式放行主机/CIDR（仅建议可信内网），且 API Key 会明文传输；不发送发件人、收件人、附件或登录凭据，不跟随重定向、不使用代理，且复用统一出站护栏（解析校验并固定公网 IP，自选内网接口需运维显式放行）。译文缓存保存在本机 SQLite，按平台与目标语言隔离，删除邮件时随外键级联清理。
+- **临时邮箱边界**：浏览器只调用 X-Mail 的 `/api/temp-mail/*`，不直连上游；访问密码加密保存于服务端，上游会话令牌只在内存中缓存；正文 HTML 经同一白名单清洗后以 `sandbox` iframe 渲染，附件按上游文件名做安全转义后下载；所有上游请求走统一出站护栏（HTTPS 443）并限制响应大小（附件 20 MB、正文 4 MB）。
 - **上传与路径**：附件上传限制单个 20 MB、总计 25 MB、最多 20 个，24 小时后自动清理；静态文件与原始邮件路径均做目录穿越校验。
 - **部署建议**：对外提供服务时请置于 HTTPS 反向代理之后，设置强 `XMAIL_PASSWORD` 与 `XMAIL_PUBLIC_URL`，并确保代理转发 `Host` 与 `X-Forwarded-Proto`。本应用为单用户设计，请勿作为多租户服务公开给不可信用户。
 
@@ -212,14 +224,14 @@ xmail/
   sync.py               后台同步引擎
   service.py            MailService 组合入口（仅 __init__ 与 _now），re-export ApiError、上传/压缩包上限与 patch 兼容符号
   domains/              业务域 Mixin（accounts、overview、preferences、translation、labels_views、search_filter、
-                        messages、unsubscribe、actions、snooze、attachments、rules_blocks、uploads、compose、contacts；
-                        各 Mixin 共用同一 self，不写 __init__）
+                        messages、unsubscribe、actions、snooze、attachments、rules_blocks、uploads、compose、contacts、
+                        temp_mail；各 Mixin 共用同一 self，不写 __init__）
   errors.py             ApiError(message, status=400, code='')
   limits.py             上传、附件与 ZIP 大小上限常量
   patch_compat.py       svc_global(name, fallback)：兼容测试对 xmail.service 模块级符号的 monkeypatch
   router.py             声明式路由表 Route / Router / Ctx（公开白名单硬编码、统一鉴权与 Origin 校验、feature 开关守卫）
-  api/                  按域拆分的 HTTP 路由（core、rules、organize、accounts、messages、attachments、compose、settings），
-                        build_router() 组装默认 Router
+  api/                  按域拆分的 HTTP 路由（core、rules、organize、accounts、messages、attachments、compose、settings、
+                        temp_mail），build_router() 组装默认 Router
   auth.py               访问密码会话与限速
   server.py             HTTP 服务、Handler 基础能力（响应头/Cookie/静态文件/SSE）与 XMailApp（挂载 self.router）
   demo.py               演示数据
@@ -231,6 +243,7 @@ xmail/
                         js/mail.js      邮件主视图族 manifest、侧栏/列表/阅读器与弹窗外壳
                         js/dashboard.js 数据看板（顶层 XM.views.register('dashboard') 自注册）
                         js/attachments.js 附件中心（顶层 XM.views.register('files') 自注册）
+                        js/temp-mail.js 临时邮箱（顶层 XM.views.register('temp-mail') 与 temp-mail 设置 Tab 自注册）
                         js/labels.js    标签与智能视图（注册 organize 设置 Tab）
                         js/search.js / governance.js / compose.js / settings.js
 tests/                  离线测试与假 IMAP/SMTP 服务器
@@ -367,9 +380,9 @@ XM.views.register({
 
 ### 6. 功能启停开关（零 DB 迁移）
 
-- 8 个内建可开关键：`labels`、`views`、`rules_v2`、`sender_blocks`、`unsubscribe`、`snooze`、`privacy_images`、`translation`。
+- 9 个内建可开关键：`labels`、`views`、`rules_v2`、`sender_blocks`、`unsubscribe`、`snooze`、`privacy_images`、`translation`、`temp_mail`。
 - 运行时存于 `settings` 表 JSON 键 `feature_flags`（不新增列、不改 `SCHEMA_VERSION`/`user_version`），环境变量 `XMAIL_FEATURES_DISABLED`（逗号分隔）优先级最高且不可在页面覆盖。
-- HTTP：`GET /api/settings/features` 与 `PUT /api/settings/features` 返回 `{"features": {…8 键布尔…}}`；`PUT` 接受部分键更新（原子校验：含未知键或非布尔值整体 400，不落库），也兼容 `{"features": {...}}` 包装。状态变化经 `preferences` SSE 触发其它已打开页面调用 `loadCapabilities()` 并广播 `capabilities:changed`。
+- HTTP：`GET /api/settings/features` 与 `PUT /api/settings/features` 返回 `{"features": {…9 键布尔…}}`；`PUT` 接受部分键更新（原子校验：含未知键或非布尔值整体 400，不落库），也兼容 `{"features": {...}}` 包装。状态变化经 `preferences` SSE 触发其它已打开页面调用 `loadCapabilities()` 并广播 `capabilities:changed`。
 - 关闭语义：对应后端 API 返回 403 `feature_disabled`；前端隐藏入口并回退非法 URL 视图/Tab；**`snooze` 关闭时已入队的到期提醒任务照常执行**；`privacy_images` 关闭只关掉发件人白名单管理，**远程图片拦截策略绝不因此放开**；后台存量规则 ingest 不受 `rules_v2` 开关影响。
 
 ## 已知限制

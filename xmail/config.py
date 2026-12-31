@@ -78,6 +78,8 @@ class Config:
     translate_monthly_quota: int = 0
     root: Path = ROOT
     features_disabled: str = ""
+    tempmail_api_base: str = ""
+    tempmail_password: str = ""
 
     @property
     def auth_required(self) -> bool:
@@ -148,6 +150,8 @@ class Config:
             translate_monthly_quota=max(0, _int_env("XMAIL_TRANSLATE_MONTHLY_QUOTA", 0)),
             root=root,
             features_disabled=os.environ.get("XMAIL_FEATURES_DISABLED", "").strip(),
+            tempmail_api_base=os.environ.get("XMAIL_TEMPMAIL_API_BASE", "").strip(),
+            tempmail_password=os.environ.get("XMAIL_TEMPMAIL_PASSWORD", "").strip(),
         )
         from .oauth import OAUTH_META as _OAUTH_META
 

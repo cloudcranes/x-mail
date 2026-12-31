@@ -3948,6 +3948,7 @@
     const style = '<style data-xmail-variant="' + variant + '">' + css + '</style>';
     return html.indexOf('</head>') >= 0 ? html.replace('</head>', style + '</head>') : style + html;
   }
+  XM.frameDocForTheme = frameDocForTheme;
   function applyFrameTheme() {
     const d = S.detail;
     const frame = document.querySelector('#reader-pane iframe.email-frame');

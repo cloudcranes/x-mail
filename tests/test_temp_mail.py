@@ -1,0 +1,710 @@
+"""临时邮箱（Cloudflare temp-mail 代理）测试：配置、令牌、邮箱/邮件/附件与 HTTP 路由（全离线）。"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs
+
+import pytest
+import requests
+
+from helpers import make_config
+from xmail.errors import ApiError
+from xmail.service import MailService
+from xmail.server import create_server
+
+ROOT = Path(__file__).resolve().parent.parent
+NODE = shutil.which("node")
+API_BASE = "https://api.mail.mintmac.com"
+JSON_HEADERS = {"Content-Type": "application/json"}
+
+
+# ---------------- 离线 temp-mail Worker 仿真 ----------------
+class FakeWorker:
+    """模拟 api.mail.mintmac.com 的 Cloudflare Worker，不联网。"""
+
+    def __init__(self, password: str = "pw-123"):
+        self.password = password
+        self.logins = 0
+        self.calls: list[dict] = []
+        self.token_rejects = 0
+        self.created_seq = 0
+        self.attachment = ("report.pdf", "application/pdf", b"%PDF-1.4 hello")
+        self.mailboxes = [
+            {
+                "mailboxId": "mb1", "id": "mb1", "address": "alpha@mail.test", "localPart": "alpha",
+                "label": "测试", "mode": "persistent", "createdAt": 1700000000, "expiresAt": None,
+                "lastUsedAt": 1700000100, "messageCount": 2, "unreadCount": 1, "codeCount": 1,
+            },
+        ]
+        self.messages = [
+            {
+                "id": "m1", "from_addr": "Shop <no-reply@shop.example>", "subject": "您的验证码",
+                "received_at": 1700000200, "verification_code": "123456", "read_at": None,
+                "has_html": True, "attachment_count": 1,
+            },
+            {
+                "id": "m2", "from_addr": "billing@shop.example", "subject": "账单",
+                "received_at": 1700000100, "verification_code": "", "read_at": 1700000150,
+                "has_html": False, "attachment_count": 0,
+            },
+        ]
+        self.detail = {
+            "id": "m1", "from_addr": "Shop <no-reply@shop.example>", "to_addr": "alpha@mail.test",
+            "subject": "您的验证码", "received_at": 1700000200,
+            "text_body": "您的验证码是 123456",
+            "html_body": '<p>您的验证码是 <b>123456</b></p><img src="https://img.example.com/pixel.png">'
+                         '<script>alert(1)</script>',
+            "verification_code": "123456", "read_at": None, "raw_size": 1024,
+            "attachments": [
+                {"id": "a1", "filename": "report.pdf", "mime_type": "application/pdf",
+                 "size": len(self.attachment[2])},
+            ],
+        }
+
+    def connector(self, target, method, headers, body, timeout):
+        path = target.path
+        route, _, query = path.partition("?")
+        auth = headers.get("Authorization", "")
+        parsed = json.loads(body.decode("utf-8")) if body else None
+        self.calls.append({"method": method, "path": path, "auth": auth, "body": parsed})
+        assert target.host == "api.mail.mintmac.com"
+
+        if method == "POST" and route == "/api/session":
+            self.logins += 1
+            if not isinstance(parsed, dict) or parsed.get("password") != self.password:
+                return 401, json.dumps({"error": "invalid password"}).encode(), JSON_HEADERS
+            return 200, json.dumps(
+                {"token": f"tok-{self.logins}", "expiresAt": 4_000_000_000}
+            ).encode(), JSON_HEADERS
+        if method == "GET" and route == "/api/domains":
+            return 200, json.dumps({"domains": ["mail.test", "mail.test2"]}).encode(), JSON_HEADERS
+
+        if not auth.startswith("Bearer tok-"):
+            return 401, json.dumps({"error": "session expired"}).encode(), JSON_HEADERS
+        if self.token_rejects > 0:
+            self.token_rejects -= 1
+            return 401, json.dumps({"error": "session expired"}).encode(), JSON_HEADERS
+
+        if route == "/api/mailboxes" and method == "GET":
+            return 200, json.dumps({"mailboxes": self.mailboxes}).encode(), JSON_HEADERS
+        if route == "/api/mailboxes" and method == "POST":
+            self.created_seq += 1
+            mb_id = f"mbc{self.created_seq}"
+            local = (parsed or {}).get("localPart") or f"rand{self.created_seq}"
+            domain = (parsed or {}).get("domain") or "mail.test"
+            mb = {
+                "mailboxId": mb_id, "id": mb_id, "address": f"{local}@{domain}", "localPart": local,
+                "label": (parsed or {}).get("label") or "", "mode": (parsed or {}).get("mode") or "persistent",
+                "createdAt": 1700000300, "expiresAt": None, "lastUsedAt": None,
+                "messageCount": 0, "unreadCount": 0, "codeCount": 0,
+            }
+            self.mailboxes.insert(0, mb)
+            return 200, json.dumps(mb).encode(), JSON_HEADERS
+
+        if route.startswith("/api/mailboxes/"):
+            rest = route[len("/api/mailboxes/"):]
+            parts = rest.split("/")
+            if len(parts) == 1 and method == "PATCH":
+                return 200, json.dumps(
+                    {"ok": True, "id": parts[0], "label": (parsed or {}).get("label") or ""}
+                ).encode(), JSON_HEADERS
+            if len(parts) == 1 and method == "DELETE":
+                return 200, json.dumps({"ok": True, "deletedAt": 1700000400}).encode(), JSON_HEADERS
+            if len(parts) == 2 and parts[1] == "messages" and method == "GET":
+                qs = parse_qs(query)
+                if "before" in qs:
+                    return 200, json.dumps({
+                        "messages": [], "total": 2, "unreadCount": 1, "codeCount": 1,
+                        "expiresAt": None, "hasMore": False, "nextBefore": None,
+                    }).encode(), JSON_HEADERS
+                return 200, json.dumps({
+                    "messages": self.messages, "total": 2, "unreadCount": 1, "codeCount": 1,
+                    "expiresAt": None, "hasMore": True, "nextBefore": 1700000100,
+                }).encode(), JSON_HEADERS
+            if len(parts) == 3 and parts[1] == "messages" and method == "GET":
+                return 200, json.dumps(self.detail).encode(), JSON_HEADERS
+            if len(parts) == 4 and parts[1] == "messages" and parts[3] == "read" and method == "POST":
+                return 200, json.dumps({"ok": True, "readAt": 1700000500}).encode(), JSON_HEADERS
+            if len(parts) == 3 and parts[1] == "attachments" and method == "GET":
+                name, ctype, data = self.attachment
+                return 200, data, {
+                    "Content-Type": ctype,
+                    "Content-Disposition": f'attachment; filename="{name}"',
+                }
+        return 404, json.dumps({"error": "not found"}).encode(), JSON_HEADERS
+
+
+def _install(svc) -> FakeWorker:
+    w = FakeWorker()
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = w.connector
+    return w
+
+
+def _err_code(body) -> str:
+    if not isinstance(body, dict):
+        return ""
+    err = body.get("error")
+    if isinstance(err, dict):
+        return str(err.get("code") or "")
+    return str(body.get("code") or "")
+
+
+# ---------------- 配置与令牌 ----------------
+def test_status_defaults_and_settings_roundtrip(service):
+    svc = service
+    assert svc.tempmail_status() == {
+        "api_base": API_BASE,
+        "default_api_base": API_BASE,
+        "api_base_from_env": False,
+        "api_base_error": "",
+        "configured": False,
+        "has_password": False,
+        "password_from_env": False,
+    }
+    st = svc.tempmail_save_settings({"password": "pw-123"})
+    assert st["has_password"] is True and st["configured"] is True
+    enc = svc.db.get_meta(svc.TEMPMAIL_PASSWORD_KEY, "")
+    assert enc and "pw-123" not in enc
+    assert svc._tempmail_password() == "pw-123"
+
+    st = svc.tempmail_save_settings({"password": ""})
+    assert st["has_password"] is True, "空密码不覆盖已保存密码"
+    st = svc.tempmail_save_settings({"clear_password": True})
+    assert st["has_password"] is False and st["configured"] is False
+    assert svc.db.get_meta(svc.TEMPMAIL_PASSWORD_KEY, "") == ""
+
+
+@pytest.mark.parametrize("bad", [
+    "http://api.mail.mintmac.com", "https://api.mail.mintmac.com/path",
+    "https://api.mail.mintmac.com:8443", "https://user:pw@api.mail.mintmac.com",
+    "https://api.mail.mintmac.com?x=1",
+])
+def test_settings_rejects_bad_api_base(service, bad):
+    with pytest.raises(ApiError) as ei:
+        service.tempmail_save_settings({"api_base": bad})
+    assert ei.value.status == 400 and ei.value.code == "tempmail_bad_base"
+
+
+def test_settings_api_base_roundtrip_and_reset(service):
+    svc = service
+    st = svc.tempmail_save_settings({"api_base": "https://temp.example.com/"})
+    assert st["api_base"] == "https://temp.example.com"
+    assert svc.db.get_meta(svc.TEMPMAIL_API_BASE_KEY) == "https://temp.example.com"
+    st = svc.tempmail_save_settings({"api_base": ""})
+    assert st["api_base"] == API_BASE
+    assert svc.db.get_meta(svc.TEMPMAIL_API_BASE_KEY, "") == ""
+
+
+def test_env_config_locks_password_and_base(tmp_path):
+    cfg = make_config(
+        tmp_path, tempmail_password="env-pw", tempmail_api_base="https://api.mail.mintmac.com",
+    )
+    svc = MailService(cfg)
+    try:
+        st = svc.tempmail_status()
+        assert st["password_from_env"] is True and st["api_base_from_env"] is True
+        assert st["configured"] is True
+        for payload in ({"password": "other"}, {"clear_password": True},
+                        {"api_base": "https://other.example.com"}):
+            with pytest.raises(ApiError) as ei:
+                svc.tempmail_save_settings(payload)
+            assert ei.value.code == "tempmail_env_locked", payload
+        # 与 env 相同的地址允许提交（不改变）
+        assert svc.tempmail_save_settings({"api_base": API_BASE + "/"})["api_base"] == API_BASE
+    finally:
+        svc.db.close()
+
+
+def test_config_env_reads_tempmail(tmp_path, monkeypatch):
+    from xmail.config import Config
+
+    monkeypatch.setenv("XMAIL_TEMPMAIL_API_BASE", "https://temp.example.com")
+    monkeypatch.setenv("XMAIL_TEMPMAIL_PASSWORD", "env-pw")
+    cfg = Config.from_env(tmp_path)
+    assert cfg.tempmail_api_base == "https://temp.example.com"
+    assert cfg.tempmail_password == "env-pw"
+
+
+def test_token_cached_refreshed_and_retried_on_401(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    mb = svc.tempmail_list_mailboxes()
+    assert [m["id"] for m in mb["mailboxes"]] == ["mb1"]
+    assert w.logins == 1
+    svc.tempmail_list_mailboxes()
+    assert w.logins == 1, "令牌在有效期内应复用"
+    assert w.calls[-1]["auth"] == "Bearer tok-1"
+
+    svc._tempmail_session["expires_at"] = svc._now() + 60  # 距过期 <120s → 重登
+    svc.tempmail_list_mailboxes()
+    assert w.logins == 2
+    assert w.calls[-1]["auth"] == "Bearer tok-2"
+
+    w.token_rejects = 1  # 上游 401 → 强制重登并重试一次
+    svc.tempmail_list_mailboxes()
+    assert w.logins == 3
+    assert w.calls[-1]["auth"] == "Bearer tok-3"
+
+
+def test_requires_password_first(service):
+    with pytest.raises(ApiError) as ei:
+        service.tempmail_list_mailboxes()
+    assert ei.value.status == 400 and ei.value.code == "tempmail_not_configured"
+
+
+def test_wrong_password_and_rate_limit(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "wrong-pw"})
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_list_mailboxes()
+    assert ei.value.status == 400 and ei.value.code == "tempmail_invalid_password"
+    assert w.logins == 1
+
+    svc.net_connector = lambda target, method, headers, body, timeout: (
+        429, json.dumps({"error": "too many", "retryAfter": 42}).encode(), JSON_HEADERS,
+    )
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_list_mailboxes()
+    assert ei.value.status == 429 and ei.value.code == "tempmail_rate_limited"
+    assert "42" in ei.value.message
+
+
+# ---------------- 邮箱 / 邮件 / 附件 ----------------
+def test_domains_and_mailbox_mutations(service):
+    svc = service
+    _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    assert svc.tempmail_domains() == {"domains": ["mail.test", "mail.test2"]}
+
+    created = svc.tempmail_create_mailbox(
+        {"local_part": "Beta.One", "domain": "mail.test", "mode": "temp", "label": "备注"}
+    )
+    assert created["address"] == "beta.one@mail.test"
+
+    upd = svc.tempmail_update_mailbox("mb1", {"label": " 新备注 "})
+    assert upd == {"ok": True, "id": "mb1", "label": "新备注"}
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_update_mailbox("mb1", {})
+    assert ei.value.code == "tempmail_bad_request"
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_update_mailbox("bad id!", {"label": "x"})
+    assert ei.value.code == "tempmail_bad_id"
+
+    dele = svc.tempmail_delete_mailbox("mb1")
+    assert dele == {"ok": True, "deleted_at": 1700000400}
+
+
+def test_create_mailbox_validation_and_payload(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    svc.tempmail_create_mailbox({"local_part": "Beta.One", "domain": "mail.test", "mode": "temp", "label": "备注"})
+    sent = [c for c in w.calls if c["method"] == "POST" and c["path"] == "/api/mailboxes"][-1]["body"]
+    assert sent == {"mode": "temp", "localPart": "beta.one", "domain": "mail.test", "label": "备注"}
+
+    for bad, code in [
+        ({"mode": "weird"}, "tempmail_bad_mode"),
+        ({"local_part": "-bad"}, "tempmail_bad_local_part"),
+        ({"local_part": "a" * 33}, "tempmail_bad_local_part"),
+        ({"local_part": "a..b"}, "tempmail_bad_local_part"),
+        ({"domain": "bad domain"}, "tempmail_bad_domain"),
+    ]:
+        with pytest.raises(ApiError) as ei:
+            svc.tempmail_create_mailbox(bad)
+        assert ei.value.code == code, bad
+
+
+def test_list_messages_normalizes_and_pages(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    res = svc.tempmail_list_messages("mb1", limit="9999")
+    assert "limit=200" in w.calls[-1]["path"]
+    assert res["total"] == 2 and res["unread_count"] == 1 and res["code_count"] == 1
+    assert res["has_more"] is True and res["next_before"] == 1700000100
+    assert res["messages"][0]["verification_code"] == "123456"
+
+    res2 = svc.tempmail_list_messages("mb1", before=1700000100)
+    assert res2["has_more"] is False
+    assert "before=1700000100" in w.calls[-1]["path"]
+
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_list_messages("mb1", before="abc")
+    assert ei.value.code == "tempmail_bad_before"
+
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_list_messages("bad id", limit=10)
+    assert ei.value.code == "tempmail_bad_id"
+
+
+def test_get_message_renders_html_and_image_policy(service):
+    svc = service
+    _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    # 默认策略 load → 直接加载远程图片
+    d = svc.tempmail_get_message("mb1", "m1")
+    assert d["subject"] == "您的验证码" and d["verification_code"] == "123456"
+    assert d["has_remote_images"] is True and d["remote_image_count"] >= 1
+    assert d["images_loaded"] is True and d["remote_images_blocked"] is False
+    assert "html_images" in d and "img.example.com" in d["html_images"]
+    assert "<script" not in d["html"].lower() and "alert(1)" not in d["html"]
+    assert d["attachments"] == [{
+        "id": "a1", "filename": "report.pdf", "mime_type": "application/pdf",
+        "size": len(b"%PDF-1.4 hello"),
+    }]
+
+    # block 策略 → 阻止远程图片
+    svc.update_preferences({"privacy_images": "block"})
+    d2 = svc.tempmail_get_message("mb1", "m1")
+    assert d2["images_loaded"] is False and d2["remote_images_blocked"] is True
+    assert "html_images" not in d2
+
+    # images=True 强制加载一次；images=False 强制阻止
+    d3 = svc.tempmail_get_message("mb1", "m1", images=True)
+    assert d3["images_loaded"] is True and d3["remote_images_blocked"] is False
+    assert "html_images" in d3
+    d4 = svc.tempmail_get_message("mb1", "m1", images=False)
+    assert d4["images_loaded"] is False and d4["remote_images_blocked"] is True
+
+    # prompt + 白名单发件人 → 放行
+    svc.update_preferences({"privacy_images": "prompt", "image_allowlist": ["no-reply@shop.example"]})
+    d5 = svc.tempmail_get_message("mb1", "m1")
+    assert d5["image_loading"]["sender_allowed"] is True
+    assert d5["images_loaded"] is True
+
+    # dark 主题
+    d6 = svc.tempmail_get_message("mb1", "m1", theme="dark")
+    assert d6["theme"] == "dark"
+    assert 'data-xmail-theme="dark"' in d6["html"]
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_get_message("mb1", "m1", theme="blue")
+    assert ei.value.status == 400
+
+
+def test_mark_read_and_attachment(service):
+    svc = service
+    _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    assert svc.tempmail_mark_read("mb1", "m1") == {"ok": True, "read_at": 1700000500}
+    name, ctype, data = svc.tempmail_get_attachment("mb1", "a1")
+    assert name == "report.pdf" and ctype == "application/pdf" and data == b"%PDF-1.4 hello"
+    assert svc._tempmail_filename_from_disposition(
+        "attachment; filename=\"x.txt\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.txt"
+    ) == "报告.txt"
+
+
+# ---------------- HTTP 路由 ----------------
+def _start_server(tmp_path):
+    cfg = make_config(tmp_path, host="127.0.0.1", port=0)
+    srv, app = create_server(cfg, start_sync=False)
+    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    return SimpleNamespace(
+        base=f"http://127.0.0.1:{srv.server_address[1]}", app=app, config=cfg,
+        service=app.service, server=srv, thread=thread,
+    )
+
+
+@pytest.fixture
+def web(tmp_path):
+    env = _start_server(tmp_path)
+    try:
+        yield env
+    finally:
+        env.server.shutdown()
+        env.server.server_close()
+        env.thread.join(timeout=3)
+        env.app.stop()
+        env.service.db.close()
+
+
+def _session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update({"Connection": "close"})
+    return s
+
+
+def test_http_routes_end_to_end(web):
+    svc = web.service
+    _install(svc)
+    base = web.base
+    s = _session()
+
+    r = s.get(base + "/api/temp-mail/status")
+    assert r.status_code == 200
+    st = r.json()
+    assert st["configured"] is False and st["has_password"] is False
+    assert st["api_base"] == API_BASE
+
+    r = s.get(base + "/api/temp-mail/mailboxes")
+    assert r.status_code == 400 and _err_code(r.json()) == "tempmail_not_configured"
+
+    r = s.put(base + "/api/temp-mail/settings", json={"password": "pw-123"})
+    assert r.status_code == 200 and r.json()["configured"] is True
+
+    r = s.post(base + "/api/temp-mail/test", json={})
+    assert r.status_code == 200
+    assert r.json()["ok"] is True and r.json()["mailbox_count"] == 1
+
+    assert s.get(base + "/api/temp-mail/domains").json() == {"domains": ["mail.test", "mail.test2"]}
+
+    r = s.get(base + "/api/temp-mail/mailboxes")
+    assert r.status_code == 200 and r.json()["mailboxes"][0]["id"] == "mb1"
+
+    r = s.post(base + "/api/temp-mail/mailboxes", json={"local_part": "beta"})
+    assert r.status_code == 200 and r.json()["address"] == "beta@mail.test"
+
+    r = s.patch(base + "/api/temp-mail/mailboxes/mb1", json={"label": "改名"})
+    assert r.status_code == 200 and r.json()["label"] == "改名"
+
+    r = s.delete(base + "/api/temp-mail/mailboxes/mbc1")
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+    r = s.get(base + "/api/temp-mail/mailboxes/mb1/messages?limit=50")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] == 2 and body["has_more"] is True
+    assert body["messages"][0]["id"] == "m1" and body["messages"][0]["verification_code"] == "123456"
+
+    r = s.get(base + "/api/temp-mail/mailboxes/mb1/messages/m1?theme=dark&images=1")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["images_loaded"] is True and "html_images" in d
+    assert d["theme"] == "dark" and 'data-xmail-theme="dark"' in d["html"]
+
+    r = s.get(base + "/api/temp-mail/mailboxes/mb1/messages/m1?images=0")
+    assert r.status_code == 200 and r.json()["images_loaded"] is False
+
+    r = s.post(base + "/api/temp-mail/mailboxes/mb1/messages/m1/read")
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+    r = s.get(base + "/api/temp-mail/mailboxes/mb1/attachments/a1")
+    assert r.status_code == 200
+    assert r.headers["Content-Type"].startswith("application/pdf")
+    assert "report.pdf" in r.headers["Content-Disposition"]
+    assert r.content == b"%PDF-1.4 hello"
+    assert r.headers["X-Content-Type-Options"].split(",")[0].strip() == "nosniff"
+
+
+def test_http_temp_mail_feature_flag(web):
+    svc = web.service
+    _install(svc)
+    base = web.base
+    s = _session()
+
+    r = s.put(base + "/api/settings/features", json={"temp_mail": False})
+    assert r.status_code == 200 and r.json()["features"]["temp_mail"] is False
+
+    for method, path in [
+        ("GET", "/api/temp-mail/status"),
+        ("GET", "/api/temp-mail/mailboxes"),
+        ("POST", "/api/temp-mail/test"),
+        ("PUT", "/api/temp-mail/settings"),
+    ]:
+        resp = s.request(method, base + path, json={})
+        assert resp.status_code == 403, (path, resp.text)
+        assert _err_code(resp.json()) == "feature_disabled"
+
+    caps = s.get(base + "/api/capabilities").json()
+    assert caps["features"]["temp_mail"] is False
+
+    assert s.put(base + "/api/settings/features", json={"temp_mail": True}).status_code == 200
+    assert s.get(base + "/api/temp-mail/status").status_code == 200
+
+
+# ---------------- 前端 vm 回归 ----------------
+FRONTEND_SCRIPT = r"""
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const root = process.argv[2];
+function createEnv() {
+  const elements = new Map();
+  function makeEl(id) {
+    return {
+      id, innerHTML: '', textContent: '', title: '', value: '', checked: false, disabled: false,
+      hidden: false, style: {}, dataset: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {}, removeAttribute() {}, getAttribute() { return null; },
+      addEventListener() {}, removeEventListener() {}, appendChild() {}, focus() {}, click() {},
+      querySelector() { return null; }, querySelectorAll() { return []; }, closest() { return null; },
+    };
+  }
+  ['temp-mail-center', 'tm-mailbox-list', 'tm-msg-head', 'tm-msg-list', 'tm-detail',
+   'list-title', 'list-subtitle'].forEach((id) => elements.set(id, makeEl(id)));
+  const doc = {
+    hidden: false, title: '',
+    addEventListener() {}, removeEventListener() {},
+    getElementById(id) { return elements.get(id) || null; },
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    createElement() { return makeEl(''); },
+    documentElement: makeEl('html'), body: makeEl('body'),
+  };
+  const urls = [];
+  const sandbox = {
+    console, JSON, Math, Date, Set, Map, Promise, Number, String, Array, Object, Boolean, RegExp, Error,
+    URLSearchParams, AbortController,
+    parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+    setTimeout: (fn) => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+    fetch: async (url) => {
+      const u = String(url);
+      urls.push(u);
+      let data = {};
+      if (u.indexOf('/messages') >= 0) {
+        data = {
+          messages: [{ id: 'm1', from_addr: 'Shop <no-reply@shop.example>', subject: '您的验证码',
+            received_at: 1700000200, verification_code: '123456', read_at: null, attachment_count: 1 }],
+          total: 1, unread_count: 1, code_count: 1, has_more: false, next_before: null,
+        };
+      } else if (u.indexOf('/api/temp-mail/mailboxes') === 0) {
+        data = { mailboxes: [{ id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent',
+          messageCount: 1, unreadCount: 1 }] };
+      } else if (u.indexOf('/api/temp-mail/status') === 0) {
+        data = { configured: true, has_password: true, api_base: 'https://api.mail.mintmac.com',
+          default_api_base: 'https://api.mail.mintmac.com', api_base_from_env: false,
+          password_from_env: false, api_base_error: '' };
+      }
+      return { ok: true, status: 200, headers: { get: () => 'application/json' },
+        async text() { return JSON.stringify(data); }, async json() { return data; } };
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    document: doc,
+    location: { href: 'http://127.0.0.1/', origin: 'http://127.0.0.1', search: '', pathname: '/', hash: '' },
+    history: { replaceState() {}, pushState() {} },
+    navigator: { userAgent: 'node' },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = () => {};
+  sandbox.window.removeEventListener = () => {};
+  sandbox.window.matchMedia = () => ({ matches: false, addEventListener() {}, addListener() {} });
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const iconsSrc = fs.readFileSync(path.join(root, 'xmail/static/icons.js'), 'utf8');
+  vm.runInContext(iconsSrc, sandbox);
+  for (const f of ['core.js', 'temp-mail.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/js', f), 'utf8'), sandbox);
+  }
+  return { sandbox, XM: sandbox.XM, S: sandbox.XM.S, elements, urls };
+}
+
+(async () => {
+  const env = createEnv();
+  const { XM, S, elements } = env;
+
+  // 视图 manifest
+  const def = XM.views.get('temp-mail');
+  assert(def, 'temp-mail 视图应已注册');
+  assert.strictEqual(def.feature, 'temp_mail');
+  assert.strictEqual(def.order, 55);
+  assert.strictEqual(def.sidebar.group, 'main');
+  assert.strictEqual(def.caps.listLoad, false);
+  assert.strictEqual(def.caps.readerPane, 'hidden');
+  assert.strictEqual(def.caps.listChrome, false);
+  assert.strictEqual(def.caps.keyboardMail, false);
+  assert.strictEqual(def.layout.appClass, 'temp-mail-mode');
+  assert.strictEqual(def.layout.containerId, 'temp-mail-center');
+
+  // 设置 tab
+  const tab = XM.settingsTabs.get('temp-mail');
+  assert(tab, 'temp-mail 设置 tab 应已注册');
+  assert.strictEqual(tab.order, 45);
+  assert.strictEqual(tab.feature, 'temp_mail');
+
+  // 功能开关关闭：视图与设置 tab 都不出现在列表/解析里
+  S.capabilities = { features: { temp_mail: false } };
+  assert.strictEqual(XM.views.resolve('temp-mail'), null);
+  assert(!XM.views.list().some((v) => v.key === 'temp-mail'));
+  assert(!XM.settingsTabs.list().some((t) => t.key === 'temp-mail'));
+  S.capabilities = { features: { temp_mail: true } };
+  assert(XM.views.resolve('temp-mail'));
+  assert(XM.settingsTabs.list().some((t) => t.key === 'temp-mail'));
+
+  // URL 参数：tmbox / tmsg（非法值丢弃）
+  const tm = XM.TempMail.state();
+  def.hooks.readUrl(new URLSearchParams('tmbox=mb1&tmsg=m1'));
+  assert.strictEqual(tm.mailboxId, 'mb1');
+  assert.strictEqual(tm.messageId, 'm1');
+  const out = new URLSearchParams();
+  def.hooks.writeUrl(out);
+  assert.strictEqual(out.get('tmbox'), 'mb1');
+  assert.strictEqual(out.get('tmsg'), 'm1');
+  def.hooks.readUrl(new URLSearchParams('tmbox=bad%20id&tmsg=%3Cscript%3E'));
+  assert.strictEqual(tm.mailboxId, '');
+  assert.strictEqual(tm.messageId, '');
+
+  // 未配置 → 引导页 + 设置入口
+  const rootEl = elements.get('temp-mail-center');
+  tm.status = { configured: false, has_password: false, api_base: 'https://api.mail.mintmac.com' };
+  XM.TempMail.render();
+  assert(rootEl.innerHTML.includes('临时邮箱尚未配置'));
+  assert(rootEl.innerHTML.includes('data-tm-action="open-settings"'));
+
+  // 已配置 → 三栏骨架 + 各栏渲染
+  S.view = 'temp-mail';
+  tm.status = null;
+  const ok = await XM.TempMail.load({});
+  assert.strictEqual(ok, true, 'load 应成功');
+  assert.strictEqual(tm.status.configured, true);
+  assert.strictEqual(tm.mailboxId, 'mb1', '自动选中第一个邮箱');
+  assert.strictEqual(tm.messages.length, 1);
+  assert.strictEqual(tm.messages[0].verification_code, '123456');
+  const mbHtml = elements.get('tm-mailbox-list').innerHTML;
+  assert(mbHtml.includes('alpha@mail.test') && mbHtml.includes('tm-mb active'));
+  const headHtml = elements.get('tm-msg-head').innerHTML;
+  assert(headHtml.includes('alpha@mail.test') && headHtml.includes('data-tm-action="copy-address"'));
+  const msgHtml = elements.get('tm-msg-list').innerHTML;
+  assert(msgHtml.includes('123456') && msgHtml.includes('tm-unread-dot'));
+  assert(rootEl.innerHTML.includes('tm-view'));
+
+  // 打开邮件 → 详情 + iframe 骨架
+  tm.messageId = 'm1';
+  tm.detail = {
+    id: 'm1', subject: '您的验证码', from_addr: 'Shop <no-reply@shop.example>',
+    received_at: 1700000200, size: 1024, verification_code: '123456',
+    html: '<!doctype html><html><body><p>x</p></body></html>',
+    remote_images_blocked: true, remote_image_count: 2, has_remote_images: true,
+    images_loaded: false, attachments: [{ id: 'a1', filename: 'report.pdf', mime_type: 'application/pdf', size: 13 }],
+  };
+  XM.TempMail.render();
+  const detailHtml = elements.get('tm-detail').innerHTML;
+  assert(detailHtml.includes('tm-email-frame'));
+  assert(detailHtml.includes('已阻止 2 个远程资源'));
+  assert(detailHtml.includes('data-tm-action="show-images"'));
+  assert(detailHtml.includes('report.pdf'));
+  assert(detailHtml.includes('data-tm-action="copy-code"'));
+
+  // 设置页（tab.load → tab.render）
+  await tab.load();
+  const pane = tab.render();
+  assert(pane.includes('tm-settings-base') && pane.includes('tm-settings-password'));
+  assert(pane.includes('data-settings-action="tm-settings-save"'));
+  assert(pane.includes('data-settings-action="tm-settings-test"'));
+  assert(pane.includes('已配置'));
+
+  process.stdout.write(JSON.stringify({ ok: true, urls: env.urls.length }));
+})().catch((e) => { process.stderr.write(String((e && e.stack) || e)); process.exit(1); });
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="需要 Node.js 运行前端 vm 测试")
+def test_temp_mail_frontend_view_and_settings(tmp_path):
+    script = tmp_path / "temp_mail_ui.js"
+    script.write_text(FRONTEND_SCRIPT, encoding="utf-8")
+    proc = subprocess.run([NODE, str(script), str(ROOT)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert json.loads(proc.stdout.splitlines()[-1])["ok"] is True

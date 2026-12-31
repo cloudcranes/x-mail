@@ -13,7 +13,7 @@ EXPECTED_MIXINS = (
     "AccountsMixin", "OverviewMixin", "PreferencesMixin", "TranslationMixin",
     "LabelsViewsMixin", "SearchFilterMixin", "MessagesMixin", "UnsubscribeMixin",
     "ActionsMixin", "SnoozeMixin", "AttachmentsMixin", "RulesBlocksMixin",
-    "UploadsMixin", "ComposeMixin", "ContactsMixin",
+    "UploadsMixin", "ComposeMixin", "ContactsMixin", "TempMailMixin",
 )
 
 CLASS_CONST_NAMES = {
@@ -31,7 +31,7 @@ def _ast(cls_or_mod):
 
 
 def test_mail_service_mixin_structure_and_completeness():
-    assert len(MailService.__mro__) == 1 + len(EXPECTED_MIXINS) + 1  # MailService + 15 Mixin + object
+    assert len(MailService.__mro__) == 1 + len(EXPECTED_MIXINS) + 1  # MailService + 16 Mixin + object
     base_names = [c.__name__ for c in MailService.__mro__[1:-1]]
     assert base_names == list(EXPECTED_MIXINS)
 

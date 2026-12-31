@@ -21,7 +21,7 @@ NODE = shutil.which("node")
 
 FEATURE_KEYS = (
     "labels", "views", "rules_v2", "sender_blocks",
-    "unsubscribe", "snooze", "privacy_images", "translation",
+    "unsubscribe", "snooze", "privacy_images", "translation", "temp_mail",
 )
 
 

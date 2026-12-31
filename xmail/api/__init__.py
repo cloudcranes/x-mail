@@ -6,11 +6,11 @@
 from __future__ import annotations
 
 from ..router import Router
-from . import accounts, attachments, compose, core, messages, organize, rules, settings
+from . import accounts, attachments, compose, core, messages, organize, rules, settings, temp_mail
 
 
 def build_router() -> Router:
     router = Router()
-    for mod in (core, rules, organize, accounts, messages, attachments, compose, settings):
+    for mod in (core, rules, organize, accounts, messages, attachments, compose, settings, temp_mail):
         mod.register(router)
     return router

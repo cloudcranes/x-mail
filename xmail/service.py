@@ -27,6 +27,7 @@ from .domains.preferences import PreferencesMixin
 from .domains.rules_blocks import RulesBlocksMixin
 from .domains.search_filter import SearchFilterMixin
 from .domains.snooze import SnoozeMixin
+from .domains.temp_mail import TempMailMixin
 from .domains.translation import TranslationMixin
 from .domains.unsubscribe import UnsubscribeMixin
 from .domains.uploads import UploadsMixin
@@ -62,6 +63,7 @@ class MailService(
     AccountsMixin, OverviewMixin, PreferencesMixin, TranslationMixin, LabelsViewsMixin,
     SearchFilterMixin, MessagesMixin, UnsubscribeMixin, ActionsMixin, SnoozeMixin,
     AttachmentsMixin, RulesBlocksMixin, UploadsMixin, ComposeMixin, ContactsMixin,
+    TempMailMixin,
 ):
     def __init__(self, config: Config):
         self.config = config
