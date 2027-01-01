@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -255,6 +256,56 @@ def test_token_cached_refreshed_and_retried_on_401(service):
     svc.tempmail_sync()
     assert w.logins == 3
     assert w.calls[-1]["auth"] == "Bearer tok-3"
+
+
+def test_token_login_serialized_across_threads(service):
+    """并发请求只触发一次上游登录（登录锁 + 令牌缓存二次检查）。"""
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    orig = w.connector
+
+    def slow_connector(target, method, headers, body, timeout):
+        if method == "POST" and target.path == "/api/session":
+            time.sleep(0.05)
+        return orig(target, method, headers, body, timeout)
+
+    svc.net_connector = slow_connector
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            results.append(svc.tempmail_sync("mb1"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors, errors
+    assert len(results) == 8
+    assert w.logins == 1, f"并发首登只应登录一次，实际 {w.logins}"
+    assert svc._tempmail_session["token"] == "tok-1"
+    assert all(r["mailboxes"][0]["id"] == "mb1" for r in results)
+
+
+def test_token_refresh_after_401_reused_by_stale_callers(service):
+    """并发 401 场景：拿到锁后若令牌已被别的线程换新，就不再重复登录。"""
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    assert svc._tempmail_token() == "tok-1"
+    assert w.logins == 1
+    # 模拟：调用方拿着旧令牌 tok-1 收到 401 来强制刷新；此时缓存里已被别的线程换成新令牌
+    svc._tempmail_session.update({"token": "tok-9", "expires_at": svc._now() + 3600})
+    assert svc._tempmail_token(force=True, stale="tok-1") == "tok-9"
+    assert w.logins == 1, "其它线程已换新令牌时不应重复登录"
+    # 缓存仍是自己用过的旧令牌 → 真的重新登录
+    assert svc._tempmail_token(force=True, stale="tok-9") == "tok-2"
+    assert w.logins == 2
 
 
 def test_requires_password_first(service):
@@ -581,60 +632,96 @@ function createEnv() {
   function makeEl(id) {
     return {
       id, innerHTML: '', textContent: '', title: '', value: '', checked: false, disabled: false,
-      hidden: false, style: {}, dataset: {},
+      hidden: false, style: {}, dataset: {}, listeners: {},
       classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
       setAttribute() {}, removeAttribute() {}, getAttribute() { return null; },
-      addEventListener() {}, removeEventListener() {}, appendChild() {}, focus() {}, click() {},
+      addEventListener(type, fn) { this.listeners[type] = fn; }, removeEventListener() {},
+      appendChild() {}, focus() {}, click() {},
       querySelector() { return null; }, querySelectorAll() { return []; }, closest() { return null; },
     };
   }
-  ['temp-mail-center', 'tm-mailbox-list', 'tm-msg-head', 'tm-msg-list', 'tm-detail',
-   'list-title', 'list-subtitle'].forEach((id) => elements.set(id, makeEl(id)));
+  ['temp-mail-center', 'tm-mailbox-list', 'tm-msg-head', 'tm-msg-tools', 'tm-msg-list', 'tm-detail',
+   'tm-qr-modal', 'tm-mailbox-search', 'list-title', 'list-subtitle'].forEach((id) => elements.set(id, makeEl(id)));
+  const docListeners = {};
   const doc = {
     hidden: false, title: '',
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(type, fn) { docListeners[type] = fn; },
+    removeEventListener() {},
     getElementById(id) { return elements.get(id) || null; },
     querySelector() { return null; }, querySelectorAll() { return []; },
     createElement() { return makeEl(''); },
     documentElement: makeEl('html'), body: makeEl('body'),
   };
   const urls = [];
+  const db = {
+    mailboxes: [
+      { id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent', messageCount: 1, unreadCount: 1 },
+      { id: 'mb2', address: 'beta@mail.test', label: '工作', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+    ],
+    messages: {
+      mb1: [{ id: 'm1', from_addr: 'Shop <no-reply@shop.example>', subject: '您的验证码',
+        received_at: 1700000200, verification_code: '123456', read_at: null, attachment_count: 1 }],
+      mb2: [
+        { id: 'm2', from_addr: 'billing@shop.example', subject: '账单', received_at: 1700000100,
+          verification_code: '', read_at: 1700000150, attachment_count: 0 },
+        { id: 'm3', from_addr: 'Shop <no-reply@shop.example>', subject: '找回密码', received_at: 1700000300,
+          verification_code: '654321', read_at: null, attachment_count: 0 },
+      ],
+    },
+  };
+  const state = { failSync: 0 };
+  function activeFor(mb) {
+    const msgs = db.messages[mb.id] || [];
+    const unread = msgs.filter((m) => !m.read_at).length;
+    const codes = msgs.filter((m) => m.verification_code).length;
+    return {
+      mailbox_id: mb.id, messages: msgs, total: msgs.length, unread_count: unread, code_count: codes,
+      has_more: false, next_before: null,
+    };
+  }
   const sandbox = {
     console, JSON, Math, Date, Set, Map, Promise, Number, String, Array, Object, Boolean, RegExp, Error,
     URLSearchParams, AbortController,
     parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
     setTimeout: (fn) => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       const u = String(url);
       urls.push(u);
-      let data = {};
-      if (u.indexOf('/api/temp-mail/bootstrap') === 0) {
-        data = {
-          domains: ['mail.test'],
-          mailboxes: [{ id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent',
-            messageCount: 1, unreadCount: 1 }],
-          active: {
-            mailbox_id: 'mb1',
-            messages: [{ id: 'm1', from_addr: 'Shop <no-reply@shop.example>', subject: '您的验证码',
-              received_at: 1700000200, verification_code: '123456', read_at: null, attachment_count: 1 }],
-            total: 1, unread_count: 1, code_count: 1, has_more: false, next_before: null,
-          },
-        };
-      } else if (u.indexOf('/api/temp-mail/sync') === 0) {
-        data = {
-          mailboxes: [{ id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent',
-            messageCount: 1, unreadCount: 1 }],
-          active: { mailbox_id: 'mb1', messages: [], total: 1, unread_count: 1, code_count: 1,
-            has_more: false, next_before: null },
-        };
-      } else if (u.indexOf('/api/temp-mail/status') === 0) {
-        data = { configured: true, has_password: true, api_base: 'https://api.mail.mintmac.com',
-          default_api_base: 'https://api.mail.mintmac.com', api_base_from_env: false,
-          password_from_env: false, api_base_error: '' };
+      const method = (init && init.method) || 'GET';
+      const reply = (data, status) => ({
+        ok: (status || 200) < 400, status: status || 200,
+        headers: { get: () => 'application/json' },
+        async text() { return JSON.stringify(data); }, async json() { return data; },
+      });
+      if (u.indexOf('/api/temp-mail/sync') === 0 && state.failSync > 0) {
+        state.failSync -= 1;
+        return reply({ error: 'upstream unavailable' }, 502);
       }
-      return { ok: true, status: 200, headers: { get: () => 'application/json' },
-        async text() { return JSON.stringify(data); }, async json() { return data; } };
+      if (u.indexOf('/api/temp-mail/bootstrap') === 0) {
+        const qs = new URLSearchParams(u.slice(u.indexOf('?') + 1));
+        const wanted = qs.get('mailbox_id') || (db.mailboxes[0] && db.mailboxes[0].id) || '';
+        const mb = db.mailboxes.find((x) => x.id === wanted);
+        return reply({ domains: ['mail.test'], mailboxes: db.mailboxes, active: mb ? activeFor(mb) : null });
+      }
+      if (u.indexOf('/api/temp-mail/sync') === 0) {
+        const qs = new URLSearchParams(u.slice(u.indexOf('?') + 1));
+        const wanted = qs.get('mailbox_id') || '';
+        const mb = db.mailboxes.find((x) => x.id === wanted);
+        return reply({ mailboxes: db.mailboxes, active: mb ? activeFor(mb) : null });
+      }
+      if (u.indexOf('/api/temp-mail/status') === 0) {
+        return reply({ configured: true, has_password: true, api_base: 'https://api.mail.mintmac.com',
+          default_api_base: 'https://api.mail.mintmac.com', api_base_from_env: false,
+          password_from_env: false, api_base_error: '' });
+      }
+      const del = u.match(/^\/api\/temp-mail\/mailboxes\/([^/?]+)$/);
+      if (del && method === 'DELETE') {
+        const id = decodeURIComponent(del[1]);
+        db.mailboxes = db.mailboxes.filter((x) => x.id !== id);
+        return reply({ ok: true, deletedAt: 1700000400 });
+      }
+      return reply({ error: 'not found' }, 404);
     },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     document: doc,
@@ -650,10 +737,11 @@ function createEnv() {
   vm.createContext(sandbox);
   const iconsSrc = fs.readFileSync(path.join(root, 'xmail/static/icons.js'), 'utf8');
   vm.runInContext(iconsSrc, sandbox);
+  vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/vendor/qrcode.js'), 'utf8'), sandbox);
   for (const f of ['core.js', 'temp-mail.js']) {
     vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/js', f), 'utf8'), sandbox);
   }
-  return { sandbox, XM: sandbox.XM, S: sandbox.XM.S, elements, urls };
+  return { sandbox, XM: sandbox.XM, S: sandbox.XM.S, elements, urls, db, state, docListeners };
 }
 
 (async () => {
@@ -672,6 +760,10 @@ function createEnv() {
   assert.strictEqual(def.caps.keyboardMail, false);
   assert.strictEqual(def.layout.appClass, 'temp-mail-mode');
   assert.strictEqual(def.layout.containerId, 'temp-mail-center');
+  assert.strictEqual(def.hooks.syncLabel(), '刷新临时邮箱');
+  assert.strictEqual(typeof def.hooks.onSync, 'function');
+  assert(env.sandbox.xmIcon.has('pin') && env.sandbox.xmIcon.has('pin-filled') && env.sandbox.xmIcon.has('qr'),
+    '临时邮箱新增图标应已注册');
 
   // 设置 tab
   const tab = XM.settingsTabs.get('temp-mail');
@@ -757,6 +849,165 @@ function createEnv() {
   assert(detailHtml.includes('data-tm-action="show-images"'));
   assert(detailHtml.includes('report.pdf'));
   assert(detailHtml.includes('data-tm-action="copy-code"'));
+
+  // —— 邮箱搜索 / 置顶 / 邮件筛选 / 紧凑列表 / 二维码 ——
+  tm.messageId = '';
+  tm.detail = null;
+  tm.mailboxes = [
+    { id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+    { id: 'mb2', address: 'beta@mail.test', label: '工作', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+  ];
+  tm.mailboxId = 'mb1';
+  tm.messages = [
+    { id: 'm1', from_addr: 'Shop <no-reply@shop.example>', subject: '您的验证码', received_at: 1700000200,
+      verification_code: '123456', read_at: null, attachment_count: 1 },
+    { id: 'm2', from_addr: 'billing@shop.example', subject: '账单', received_at: 1700000100,
+      verification_code: '', read_at: 1700000150, attachment_count: 0 },
+  ];
+  tm.msgQuery = '';
+  tm.msgFilter = 'all';
+  tm.mailboxQuery = '';
+  tm.pins = [];
+  tm.density = 'cozy';
+  XM.TempMail.render();
+  def.hooks.bind();
+  const rootListeners = rootEl.listeners || {};
+  assert(typeof rootListeners.input === 'function', 'bind 应绑定 input 事件');
+  const mbListEl = elements.get('tm-mailbox-list');
+  const msgListEl = elements.get('tm-msg-list');
+  const toolsEl = elements.get('tm-msg-tools');
+
+  // 邮箱搜索（按地址/备注）
+  rootListeners.input({ target: { id: 'tm-mailbox-search', value: 'beta' } });
+  assert.strictEqual(tm.mailboxQuery, 'beta');
+  assert(mbListEl.innerHTML.includes('beta@mail.test') && !mbListEl.innerHTML.includes('alpha@mail.test'));
+  rootListeners.input({ target: { id: 'tm-mailbox-search', value: '不存在的邮箱' } });
+  assert(mbListEl.innerHTML.includes('没有匹配的邮箱'));
+  XM.TempMail.handleAction('clear-mailbox-search', {});
+  assert(mbListEl.innerHTML.includes('alpha@mail.test') && mbListEl.innerHTML.includes('beta@mail.test'));
+
+  // 置顶：排到最前
+  XM.TempMail.handleAction('toggle-pin', { dataset: { id: 'mb2' } });
+  assert(tm.pins.includes('mb2'));
+  assert(mbListEl.innerHTML.indexOf('beta@mail.test') < mbListEl.innerHTML.indexOf('alpha@mail.test'), '置顶邮箱应排最前');
+  assert(mbListEl.innerHTML.includes('tm-pin-btn on') && mbListEl.innerHTML.includes('取消置顶'));
+  XM.TempMail.handleAction('toggle-pin', { dataset: { id: 'mb2' } });
+  assert(!tm.pins.includes('mb2'));
+
+  // 邮件搜索与筛选
+  rootListeners.input({ target: { id: 'tm-msg-search', value: '账单' } });
+  assert.strictEqual(tm.msgQuery, '账单');
+  assert(msgListEl.innerHTML.includes('账单') && !msgListEl.innerHTML.includes('您的验证码'));
+  assert(msgListEl.innerHTML.includes('筛选出 1 封'));
+  rootListeners.input({ target: { id: 'tm-msg-search', value: 'zzz-no-match' } });
+  assert(msgListEl.innerHTML.includes('没有匹配的邮件'));
+  XM.TempMail.handleAction('clear-msg-filter', {});
+  assert.strictEqual(tm.msgQuery, '');
+  assert(msgListEl.innerHTML.includes('您的验证码') && msgListEl.innerHTML.includes('账单'));
+  XM.TempMail.handleAction('filter-messages', { dataset: { filter: 'unread' } });
+  assert.strictEqual(tm.msgFilter, 'unread');
+  assert(msgListEl.innerHTML.includes('您的验证码') && !msgListEl.innerHTML.includes('账单'));
+  assert(toolsEl.innerHTML.includes('tm-chip active'), '筛选 chip 应高亮');
+  XM.TempMail.handleAction('filter-messages', { dataset: { filter: 'code' } });
+  assert(msgListEl.innerHTML.includes('您的验证码') && !msgListEl.innerHTML.includes('账单'));
+  XM.TempMail.handleAction('clear-msg-filter', {});
+
+  // 紧凑列表
+  XM.TempMail.handleAction('toggle-density', {});
+  assert.strictEqual(tm.density, 'compact');
+  assert(toolsEl.innerHTML.includes('title="舒适列表"'));
+  XM.TempMail.handleAction('toggle-density', {});
+  assert.strictEqual(tm.density, 'cozy');
+
+  // 验证码 chip 点击即复制，不打开邮件
+  let copied = '';
+  XM.copyText = (text) => { copied = String(text); return Promise.resolve(true); };
+  rootListeners.click({
+    target: {
+      closest(sel) {
+        if (sel === '[data-tm-copy-code]') return { getAttribute: (n) => (n === 'data-tm-copy-code' ? '123456' : null) };
+        return null;
+      },
+    },
+    preventDefault() {}, stopPropagation() {},
+  });
+  assert.strictEqual(copied, '123456');
+  assert.strictEqual(tm.messageId, '', '点验证码不应打开邮件');
+
+  // 二维码弹窗
+  XM.TempMail.handleAction('show-qr', {});
+  const qrEl = elements.get('tm-qr-modal');
+  assert.strictEqual(tm.qrOpen, true);
+  assert.strictEqual(qrEl.hidden, false);
+  assert(qrEl.innerHTML.includes('tm-qr-svg') && qrEl.innerHTML.includes('alpha@mail.test'), '二维码弹窗应渲染 SVG 与地址');
+  assert(typeof env.docListeners.keydown === 'function', 'Esc 关闭弹窗应挂在 document 上（焦点可能在页面别处）');
+  env.docListeners.keydown({ key: 'Escape' });
+  assert.strictEqual(tm.qrOpen, false, 'Esc 应关闭二维码弹窗');
+  assert.strictEqual(qrEl.hidden, true);
+
+  // 轮询失败退避 + 手动刷新重置
+  tm.pollBusy = false;
+  tm.pollFailures = 0;
+  tm.pollBackoffUntil = 0;
+  S.view = 'temp-mail';
+  env.state.failSync = 1;
+  await XM.TempMail.poll({ force: true });
+  assert.strictEqual(tm.pollFailures, 1);
+  assert.strictEqual(tm.pollBackoffUntil, 0);
+  env.state.failSync = 1;
+  await XM.TempMail.poll({ force: true });
+  assert.strictEqual(tm.pollFailures, 2);
+  assert(tm.pollBackoffUntil > Date.now(), '连续失败后应进入退避窗口');
+  env.urls.length = 0;
+  await XM.TempMail.poll({});
+  assert.strictEqual(env.urls.length, 0, '退避窗口内轮询不应发请求');
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.pollFailures, 0);
+  assert.strictEqual(tm.pollBackoffUntil, 0);
+  assert(env.urls.some((u) => u.indexOf('/api/temp-mail/sync') === 0), '手动刷新应直接刷新临时邮箱');
+
+  // 重复 sync 请求合并：并发刷新共用一次请求
+  env.urls.length = 0;
+  const rp1 = XM.TempMail.refresh();
+  const rp2 = XM.TempMail.refresh();
+  assert.strictEqual(rp1, rp2, '并发刷新应复用同一个 Promise');
+  await rp1;
+  assert.strictEqual(env.urls.filter((u) => u.indexOf('/api/temp-mail/sync') === 0).length, 1);
+  env.urls.length = 0;
+  XM.TempMail.selectMailbox('mb1', { force: true });
+  XM.TempMail.selectMailbox('mb1', { force: true });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.strictEqual(
+    env.urls.filter((u) => u.indexOf('/api/temp-mail/sync') === 0 && u.indexOf('mailbox_id=mb1') >= 0).length, 1,
+    '相同参数的并发 sync 应合并为一次'
+  );
+
+  // 页面恢复可见时立即刷新
+  env.urls.length = 0;
+  assert(typeof env.docListeners.visibilitychange === 'function', '应注册 visibilitychange 监听');
+  env.docListeners.visibilitychange();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert(env.urls.some((u) => u.indexOf('/api/temp-mail/sync') === 0), '页面恢复可见应触发刷新');
+
+  // 删除当前邮箱后自动选中下一个
+  XM.confirmDialog = async () => true;
+  env.db.mailboxes = [
+    { id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+    { id: 'mb2', address: 'beta@mail.test', label: '工作', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+  ];
+  tm.mailboxes = env.db.mailboxes.slice();
+  tm.mailboxId = 'mb1';
+  tm.messageId = '';
+  tm.detail = null;
+  tm.pins = ['mb1'];
+  tm.mailboxQuery = '';
+  XM.TempMail.render();
+  env.urls.length = 0;
+  XM.TempMail.handleAction('delete-mailbox', { dataset: {} });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert(env.urls.some((u) => u === '/api/temp-mail/mailboxes/mb1'), '应调用 DELETE 删除邮箱');
+  assert.strictEqual(tm.mailboxId, 'mb2', '删除后应自动选中下一个邮箱');
+  assert(!tm.pins.includes('mb1'), '删除的邮箱应同时移出置顶');
 
   // 设置页（tab.load → tab.render）
   await tab.load();

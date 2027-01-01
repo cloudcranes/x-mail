@@ -10,9 +10,54 @@
   const fmtSize = XM.fmtSize;
   const fmtTime = XM.fmtTime;
   const fmtFull = XM.fmtFull;
+  const toast = typeof XM.toast === 'function' ? XM.toast : function () {};
 
   const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
   const POLL_MS = 10000;
+  const STORE_PINS = 'xmail.tempMail.pins';
+  const STORE_DENSITY = 'xmail.tempMail.density';
+  const POLL_BACKOFF_STEPS = [0, 0, 15000, 35000, 65000]; // 连续失败 1/2/3/4 次后的等待（毫秒级只用于跳过后续轮询）
+
+  if (typeof XM.registerIcon === 'function') {
+    XM.registerIcon('pin', '<path d="M9 3h6l-1 6 4 3v2H6v-2l4-3-1-6Z"/><path d="M12 14v7"/>');
+    XM.registerIcon('pin-filled', '<path fill="currentColor" stroke="none" d="M9 3h6l-1 6 4 3v2H6v-2l4-3-1-6Z"/><path d="M12 14v7"/>');
+    XM.registerIcon('qr', '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20v.01M20 20v.01M17 18h.01M18 17h.01"/>');
+  }
+
+  /* ---------- 本地偏好（置顶 / 列表密度） ---------- */
+
+  function storageGet(key) {
+    try {
+      const ls = window.localStorage;
+      return ls ? ls.getItem(key) : null;
+    } catch (e) { return null; }
+  }
+
+  function storageSet(key, value) {
+    try {
+      const ls = window.localStorage;
+      if (ls) ls.setItem(key, value);
+    } catch (e) { /* ignore */ }
+  }
+
+  function loadPins() {
+    const raw = storageGet(STORE_PINS);
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return [];
+      return arr.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, 200);
+    } catch (e) { return []; }
+  }
+
+  function savePins() {
+    const tm = tmState();
+    storageSet(STORE_PINS, JSON.stringify(tm.pins || []));
+  }
+
+  function loadDensity() {
+    return storageGet(STORE_DENSITY) === 'compact' ? 'compact' : 'cozy';
+  }
 
   /* ---------- 状态 ---------- */
 
@@ -50,6 +95,15 @@
         detailSeq: 0,
         pollTimer: 0,
         pollBusy: false,
+        pollFailures: 0,
+        pollBackoffUntil: 0,
+        mailboxQuery: '',
+        msgQuery: '',
+        msgFilter: 'all',
+        pins: loadPins(),
+        density: loadDensity(),
+        qrOpen: false,
+        syncInflight: {},
       };
     }
     return S.tempMail;
@@ -73,6 +127,61 @@
 
   function enc(v) {
     return encodeURIComponent(String(v == null ? '' : v));
+  }
+
+  function idOf(mb) {
+    return String((mb && (mb.id || mb.mailboxId)) || '');
+  }
+
+  function isPinned(id) {
+    return tmState().pins.indexOf(String(id || '')) >= 0;
+  }
+
+  // 置顶的邮箱排在前面，其余保持上游返回顺序
+  function orderedMailboxes() {
+    const tm = tmState();
+    const pins = tm.pins || [];
+    const pinned = [];
+    const rest = [];
+    tm.mailboxes.forEach((mb) => {
+      if (pins.indexOf(idOf(mb)) >= 0) pinned.push(mb); else rest.push(mb);
+    });
+    return pinned.concat(rest);
+  }
+
+  function visibleMailboxes() {
+    const tm = tmState();
+    const q = String(tm.mailboxQuery || '').trim().toLowerCase();
+    const list = orderedMailboxes();
+    if (!q) return list;
+    return list.filter((mb) => {
+      const hay = (String(mb.address || '') + ' ' + String(mb.label || '')).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }
+
+  function messageMatches(m, q, f) {
+    if (!m) return false;
+    if (f === 'unread' && m.read_at) return false;
+    if (f === 'code' && !String(m.verification_code || '')) return false;
+    if (q) {
+      const hay = (String(m.subject || '') + ' ' + String(m.from_addr || '') + ' ' + String(m.verification_code || '')).toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  }
+
+  function filterMessages() {
+    const tm = tmState();
+    const q = String(tm.msgQuery || '').trim().toLowerCase();
+    const f = tm.msgFilter || 'all';
+    if (!q && f === 'all') return tm.messages.slice();
+    return tm.messages.filter((m) => messageMatches(m, q, f));
+  }
+
+  function hasActiveMsgFilter() {
+    const tm = tmState();
+    return !!(String(tm.msgQuery || '').trim() || (tm.msgFilter && tm.msgFilter !== 'all'));
   }
 
   /* ---------- 小工具 ---------- */
@@ -169,6 +278,19 @@
     return true;
   }
 
+  // /api/temp-mail/sync 请求去重：同一组参数并发时共用一次请求（轮询与手动刷新不重复发包）
+  function tempSyncRequest(params) {
+    const tm = tmState();
+    const key = params.toString();
+    const inflight = tm.syncInflight || (tm.syncInflight = {});
+    if (inflight[key]) return inflight[key];
+    const p = XM.api('/api/temp-mail/sync?' + key);
+    inflight[key] = p;
+    const done = () => { if (inflight[key] === p) delete inflight[key]; };
+    p.then(done, done);
+    return p;
+  }
+
   async function fetchMessages(mailboxId, opts) {
     opts = opts || {};
     const tm = tmState();
@@ -186,7 +308,7 @@
       params.set('mailbox_id', mailboxId);
       if (append && tm.nextBefore != null) params.set('before', String(tm.nextBefore));
       // 走聚合接口 /api/temp-mail/sync：一次请求同时刷新邮箱列表与当前邮箱邮件页
-      const res = await XM.api('/api/temp-mail/sync?' + params.toString());
+      const res = await tempSyncRequest(params);
       if (seq !== tm.seq) return;
       if (tm.mailboxId !== mailboxId) return;
       if (res && Array.isArray(res.mailboxes)) applyMailboxes(res.mailboxes);
@@ -239,7 +361,7 @@
     qs.set('limit', String(Math.min(200, Math.max(50, loaded))));
     if (mailboxId) qs.set('mailbox_id', mailboxId);
     try {
-      const res = await XM.api('/api/temp-mail/sync?' + qs.toString());
+      const res = await tempSyncRequest(qs);
       if (!res || !Array.isArray(res.mailboxes)) {
         tm.mailboxesError = '临时邮箱返回异常响应';
         return null;
@@ -257,6 +379,95 @@
     const tm = tmState();
     if (!res || !tm.mailboxId || !findMailbox(tm.mailboxId)) return false;
     return applyActiveIfMatch(res.active);
+  }
+
+  function notePollFailure() {
+    const tm = tmState();
+    tm.pollFailures = Math.min(POLL_BACKOFF_STEPS.length - 1, (Number(tm.pollFailures) || 0) + 1);
+    const wait = POLL_BACKOFF_STEPS[tm.pollFailures] || 0;
+    tm.pollBackoffUntil = wait > 0 ? Date.now() + wait : 0;
+  }
+
+  function resetPollBackoff() {
+    const tm = tmState();
+    tm.pollFailures = 0;
+    tm.pollBackoffUntil = 0;
+  }
+
+  // 当前邮箱已不在邮箱列表里（上游已删除/过期）：清空并自动切到下一个可用邮箱
+  function handleMissingMailbox() {
+    const tm = tmState();
+    tm.mailboxId = '';
+    tm.messageId = '';
+    tm.detail = null;
+    tm.detailError = '';
+    tm.detailLoading = false;
+    tm.messages = [];
+    tm.messagesLoaded = false;
+    tm.messagesMailbox = '';
+    tm.hasMore = false;
+    tm.nextBefore = null;
+    tm.messagesError = '';
+    tm.qrOpen = false;
+    tm.seq++;
+    tm.detailSeq++;
+    const first = tm.mailboxes.length ? idOf(tm.mailboxes[0]) : '';
+    if (first) {
+      selectMailbox(first, { force: true, silent: true });
+      return;
+    }
+    renderTempMail();
+    renderTempMailHeader();
+    if (XM.syncUrlState) XM.syncUrlState();
+  }
+
+  // 一次 sync 结果落到界面：命中当前邮箱就直接套用，不再补发第二次 sync
+  function applyPollResult(res) {
+    const tm = tmState();
+    if (!res || !tm.mailboxId) return false;
+    if (applySyncActive(res)) return true;
+    if (!findMailbox(tm.mailboxId)) {
+      handleMissingMailbox();
+      return false;
+    }
+    return false;
+  }
+
+  let refreshPending = null;
+
+  // 手动刷新（顶部同步按钮 / 邮箱头部刷新 / 页面恢复可见）：一次 sync 搞定
+  function refreshTempMail() {
+    const tm = tmState();
+    if (S.view !== 'temp-mail') return Promise.resolve(false);
+    if (refreshPending) return refreshPending;
+    refreshPending = (async () => {
+      if (!tm.status) {
+        await fetchStatus();
+        renderTempMail();
+        renderTempMailHeader();
+      }
+      if (!tm.status || !tm.status.configured) {
+        renderTempMail();
+        renderTempMailHeader();
+        return false;
+      }
+      resetPollBackoff();
+      const res = await syncTempMail(tm.mailboxId || '');
+      if (!res) {
+        notePollFailure();
+        renderTempMail();
+        renderTempMailHeader();
+        return false;
+      }
+      applyPollResult(res);
+      if (tm.mailboxId && tm.messageId) fetchDetail(tm.mailboxId, tm.messageId, { silent: true });
+      renderTempMail();
+      renderTempMailHeader();
+      return true;
+    })();
+    const clear = () => { refreshPending = null; };
+    refreshPending.then(clear, clear);
+    return refreshPending;
   }
 
   async function fetchDetail(mailboxId, messageId, opts) {
@@ -415,21 +626,24 @@
     if (tm.pollTimer) { clearInterval(tm.pollTimer); tm.pollTimer = 0; }
   }
 
-  async function pollTick() {
+  async function pollTick(opts) {
+    opts = opts || {};
     const tm = tmState();
     if (S.view !== 'temp-mail') { stopPolling(); return; }
     if (!tm.status || !tm.status.configured) return;
     if (tm.pollBusy) return;
     if (document.hidden) return;
     if (tm.creating || tm.renaming || S.modalType) return;
+    if (!opts.force && tm.pollBackoffUntil && Date.now() < tm.pollBackoffUntil) return;
     tm.pollBusy = true;
     try {
       // 一次 /api/temp-mail/sync 同时拿邮箱列表与当前邮箱邮件
       const res = await syncTempMail(tm.mailboxId || '');
-      if (res && tm.mailboxId && findMailbox(tm.mailboxId)) {
-        if (!applySyncActive(res)) {
-          await fetchMessages(tm.mailboxId, { silent: true });
-        }
+      if (res) {
+        resetPollBackoff();
+        applyPollResult(res);
+      } else {
+        notePollFailure();
       }
       renderTempMail();
       renderTempMailHeader();
@@ -458,6 +672,7 @@
           '<h2 class="tm-side-title">临时邮箱</h2>' +
           '<button type="button" class="btn btn-primary btn-sm" data-tm-action="toggle-create">' + I('plus', 'ic-sm') + '新建</button>' +
         '</div>' +
+        '<div class="tm-side-search"><input class="input tm-search" id="tm-mailbox-search" type="search" placeholder="搜索邮箱或备注" aria-label="搜索临时邮箱" autocomplete="off" spellcheck="false"></div>' +
         '<form class="tm-create" id="tm-create-form" autocomplete="off" hidden>' +
           '<label class="tm-field"><span>前缀（可选）</span><input class="input" id="tm-create-local" type="text" maxlength="32" placeholder="留空随机生成" autocomplete="off" spellcheck="false"></label>' +
           '<label class="tm-field"><span>域名</span><select class="input" id="tm-create-domain"><option value="">默认</option></select></label>' +
@@ -473,9 +688,11 @@
       '</aside>' +
       '<section class="tm-msgs" aria-label="邮件列表">' +
         '<div class="tm-msg-head" id="tm-msg-head"></div>' +
+        '<div class="tm-msg-tools" id="tm-msg-tools"></div>' +
         '<div class="tm-msg-list" id="tm-msg-list"></div>' +
       '</section>' +
       '<section class="tm-detail" id="tm-detail" aria-label="邮件内容"></section>' +
+      '<div class="tm-modal" id="tm-qr-modal" hidden></div>' +
       '</div>';
   }
 
@@ -509,34 +726,49 @@
     }
     setHtml(root, shellHtml());
     const viewEl = root.querySelector('.tm-view');
-    if (viewEl) viewEl.setAttribute('data-pane', paneOf(tm));
+    if (viewEl) {
+      viewEl.setAttribute('data-pane', paneOf(tm));
+      if (viewEl.classList && typeof viewEl.classList.toggle === 'function') {
+        viewEl.classList.toggle('compact', tm.density === 'compact');
+      }
+    }
     renderMailboxList();
     renderMsgHead();
+    renderMsgTools();
     renderMsgList();
     renderDetail();
+    renderQrModal();
   }
 
   function mailboxRowHtml(mb, active) {
-    const id = String(mb.id || mb.mailboxId || '');
+    const id = idOf(mb);
     const addr = String(mb.address || '');
     const unread = Number(mb.unreadCount) || 0;
     const total = Number(mb.messageCount) || 0;
     const mode = mb.mode === 'temp' ? 'temp' : 'persistent';
+    const pinned = isPinned(id);
     let badges = '<span class="tm-badge ' + mode + '">' + (mode === 'temp' ? '临时' : '长期') + '</span>';
     if (mb.expiresAt) badges += '<span class="tm-badge exp">' + esc(fmtTime(mb.expiresAt)) + ' 到期</span>';
-    return '<button type="button" class="tm-mb' + (active ? ' active' : '') + '" data-tm-action="select-mailbox" data-id="' + esc(id) + '"' + (active ? ' aria-current="true"' : '') + '>' +
+    return '<div class="tm-mb-item' + (pinned ? ' pinned' : '') + '">' +
+      '<button type="button" class="tm-mb' + (active ? ' active' : '') + '" data-tm-action="select-mailbox" data-id="' + esc(id) + '"' + (active ? ' aria-current="true"' : '') + '>' +
       '<span class="tm-mb-top"><span class="tm-mb-addr" title="' + esc(addr) + '">' + esc(addr) + '</span>' +
       (unread ? '<span class="tm-mb-unread">' + unread + '</span>' : '') +
       '</span>' +
       (mb.label ? '<span class="tm-mb-label">' + esc(mb.label) + '</span>' : '') +
       '<span class="tm-mb-meta">' + badges + '<span class="tm-mb-count">' + total + ' 封</span></span>' +
-      '</button>';
+      '</button>' +
+      '<button type="button" class="tm-pin-btn' + (pinned ? ' on' : '') + '" data-tm-action="toggle-pin" data-id="' + esc(id) + '" aria-pressed="' + (pinned ? 'true' : 'false') + '" title="' + (pinned ? '取消置顶' : '置顶') + '" aria-label="' + (pinned ? '取消置顶' : '置顶') + '">' + I(pinned ? 'pin-filled' : 'pin', 'ic-sm') + '</button>' +
+      '</div>';
   }
 
   function renderMailboxList() {
     const el = $id('tm-mailbox-list');
     if (!el) return;
     const tm = tmState();
+    const searchEl = $id('tm-mailbox-search');
+    if (searchEl && searchEl.value !== tm.mailboxQuery) searchEl.value = tm.mailboxQuery || '';
+    const list = visibleMailboxes();
+    const searching = !!String(tm.mailboxQuery || '').trim();
     let html = '';
     if (tm.mailboxesError) {
       html += '<div class="tm-error-box">' + I('alert-circle', 'ic-sm') + '<span>' + esc(tm.mailboxesError) + '</span>' +
@@ -546,11 +778,25 @@
       html += '<div class="tm-loading">' + I('loader', 'ic-sm spin') + '<span>加载中…</span></div>';
     } else if (!tm.mailboxes.length && !tm.mailboxesError) {
       html += '<div class="tm-placeholder"><p>还没有临时邮箱</p><p class="tm-placeholder-sub">点击「新建」创建一个。</p></div>';
+    } else if (!list.length && searching) {
+      html += '<div class="tm-placeholder"><p>没有匹配的邮箱</p>' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-tm-action="clear-mailbox-search">清除搜索</button></div>';
     }
-    tm.mailboxes.forEach((mb) => {
-      html += mailboxRowHtml(mb, String(mb.id || mb.mailboxId) === tm.mailboxId);
+    list.forEach((mb) => {
+      html += mailboxRowHtml(mb, idOf(mb) === tm.mailboxId);
     });
     setHtml(el, html);
+  }
+
+  function togglePin(id) {
+    const tm = tmState();
+    id = String(id || '');
+    if (!id) return;
+    const idx = tm.pins.indexOf(id);
+    if (idx >= 0) tm.pins.splice(idx, 1); else tm.pins.push(id);
+    savePins();
+    renderMailboxList();
+    toast(idx >= 0 ? '已取消置顶' : '已置顶', 'success', 1500);
   }
 
   function renderMsgHead() {
@@ -570,6 +816,7 @@
     let html = '<div class="tm-mh-top">' +
       '<button type="button" class="tm-back btn btn-ghost btn-sm" data-tm-action="back-to-mailboxes" aria-label="返回邮箱列表">' + I('arrow-left', 'ic-sm') + '</button>' +
       '<strong class="tm-mh-addr" title="' + esc(addr) + '">' + esc(addr) + '</strong>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-tm-action="show-qr" title="邮箱地址二维码" aria-label="显示邮箱地址二维码">' + I('qr', 'ic-sm') + '</button>' +
       '<button type="button" class="btn btn-secondary btn-sm" data-tm-action="copy-address">' + I('copy', 'ic-sm') + '复制地址</button>' +
       '</div>' +
       '<div class="tm-mh-actions">' +
@@ -594,6 +841,75 @@
     }
   }
 
+  function renderMsgTools() {
+    const el = $id('tm-msg-tools');
+    if (!el) return;
+    const tm = tmState();
+    if (!tm.mailboxId) { setHtml(el, ''); return; }
+    const f = tm.msgFilter || 'all';
+    const chip = (key, label) => '<button type="button" class="tm-chip' + (f === key ? ' active' : '') +
+      '" data-tm-action="filter-messages" data-filter="' + key + '" aria-pressed="' + (f === key ? 'true' : 'false') + '">' + label + '</button>';
+    const densityLabel = tm.density === 'compact' ? '舒适列表' : '紧凑列表';
+    const html = '<div class="tm-tools-row">' +
+      '<input class="input tm-search" id="tm-msg-search" type="search" placeholder="搜索主题、发件人或验证码" aria-label="搜索邮件" autocomplete="off" spellcheck="false">' +
+      '<button type="button" class="btn btn-ghost btn-sm tm-density-btn" data-tm-action="toggle-density" title="' + densityLabel + '" aria-label="' + densityLabel + '">' + I('list', 'ic-sm') + '</button>' +
+      '</div>' +
+      '<div class="tm-chips" role="group" aria-label="筛选邮件">' + chip('all', '全部') + chip('unread', '未读') + chip('code', '含验证码') + '</div>';
+    setHtml(el, html);
+    const inp = el.querySelector ? el.querySelector('#tm-msg-search') : null;
+    if (inp && inp.value !== (tm.msgQuery || '') && document.activeElement !== inp) inp.value = tm.msgQuery || '';
+  }
+
+  function qrSvg(text) {
+    const QR = window.XMQRCode;
+    if (typeof QR !== 'function' || !text) return '';
+    try {
+      const qr = QR(0, 'M');
+      qr.addData(text);
+      qr.make();
+      const n = qr.getModuleCount();
+      const quiet = 4;
+      const size = n + quiet * 2;
+      let path = '';
+      for (let r = 0; r < n; r += 1) {
+        for (let c = 0; c < n; c += 1) {
+          if (qr.isDark(r, c)) path += 'M' + (c + quiet) + ',' + (r + quiet) + 'h1v1h-1z';
+        }
+      }
+      return '<svg class="tm-qr-svg" viewBox="0 0 ' + size + ' ' + size + '" shape-rendering="crispEdges" role="img" aria-label="邮箱地址二维码">' +
+        '<rect width="' + size + '" height="' + size + '" fill="#fff"/>' +
+        '<path fill="#10231a" d="' + path + '"/></svg>';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function renderQrModal() {
+    const el = $id('tm-qr-modal');
+    if (!el) return;
+    const tm = tmState();
+    const addr = tm.qrOpen ? addressOf(tm.mailboxId) : '';
+    if (!addr) {
+      if (el.hidden !== true) el.hidden = true;
+      setHtml(el, '');
+      return;
+    }
+    const svg = qrSvg(addr);
+    const body = svg ? '<div class="tm-qr-wrap">' + svg + '</div>' : '<p class="tm-qr-error">二维码生成失败：缺少二维码组件</p>';
+    const html = '<div class="tm-modal-backdrop" data-tm-action="close-qr"></div>' +
+      '<div class="tm-modal-card" role="dialog" aria-modal="true" aria-label="邮箱地址二维码">' +
+        '<div class="tm-modal-head"><strong>邮箱地址二维码</strong>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-tm-action="close-qr" aria-label="关闭">' + I('x', 'ic-sm') + '</button></div>' +
+        body +
+        '<div class="tm-qr-addr">' + esc(addr) + '</div>' +
+        '<div class="tm-modal-actions">' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-tm-action="copy-address">' + I('copy', 'ic-sm') + '复制地址</button>' +
+        '</div>' +
+      '</div>';
+    el.hidden = false;
+    setHtml(el, html);
+  }
+
   function messageRowHtml(m, tm) {
     const id = String(m.id || '');
     const unread = !m.read_at;
@@ -601,7 +917,7 @@
     const code = String(m.verification_code || '');
     const attCount = Number(m.attachment_count) || 0;
     let meta = '';
-    if (code) meta += '<span class="tm-code-chip" title="验证码">' + esc(code) + '</span>';
+    if (code) meta += '<span class="tm-code-chip" data-tm-copy-code="' + esc(code) + '" role="button" tabindex="0" title="点击复制验证码">' + esc(code) + '</span>';
     if (attCount) meta += '<span class="tm-att-chip" title="附件">' + I('paperclip', 'ic-sm') + attCount + '</span>';
     return '<button type="button" class="tm-msg' + (unread ? ' unread' : '') + (active ? ' active' : '') + '" data-tm-action="open-message" data-id="' + esc(id) + '"' + (active ? ' aria-current="true"' : '') + '>' +
       '<span class="tm-msg-top">' + (unread ? '<span class="tm-unread-dot" aria-hidden="true"></span>' : '') +
@@ -620,17 +936,28 @@
       setHtml(el, '<div class="tm-placeholder"><p>选择或新建一个临时邮箱</p></div>');
       return;
     }
+    const all = tm.messages;
+    const filtering = hasActiveMsgFilter();
+    const list = filterMessages();
     let html = '';
     if (tm.messagesError) {
       html += '<div class="tm-error-box">' + I('alert-circle', 'ic-sm') + '<span>' + esc(tm.messagesError) + '</span>' +
         '<button type="button" class="btn btn-secondary btn-sm" data-tm-action="reload-messages">重试</button></div>';
     }
-    if (tm.messagesLoading && !tm.messages.length) {
+    if (tm.messagesLoading && !all.length) {
       html += '<div class="tm-loading">' + I('loader', 'ic-sm spin') + '<span>正在加载邮件…</span></div>';
-    } else if (!tm.messages.length && !tm.messagesError && tm.messagesLoaded) {
+    } else if (!all.length && !tm.messagesError && tm.messagesLoaded) {
       html += '<div class="tm-placeholder"><p>还没有邮件</p><p class="tm-placeholder-sub">把地址 ' + esc(addressOf(tm.mailboxId)) + ' 填到需要的地方，新邮件会自动出现在这里。</p></div>';
+    } else {
+      if (filtering) {
+        html += '<div class="tm-filter-note"><span>已加载 ' + all.length + ' 封，筛选出 ' + list.length + ' 封</span>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-tm-action="clear-msg-filter">清除筛选</button></div>';
+      }
+      list.forEach((m) => { if (m) html += messageRowHtml(m, tm); });
+      if (filtering && !list.length) {
+        html += '<div class="tm-placeholder"><p>没有匹配的邮件</p><p class="tm-placeholder-sub">搜索只覆盖已加载的邮件，可先「加载更多」再试。</p></div>';
+      }
     }
-    tm.messages.forEach((m) => { if (m) html += messageRowHtml(m, tm); });
     if (tm.hasMore) {
       html += '<div class="tm-more"><button type="button" class="btn btn-secondary btn-sm" data-tm-action="load-more"' + (tm.loadingMore ? ' disabled' : '') + '>' +
         (tm.loadingMore ? '加载中…' : '加载更多') + '</button></div>';
@@ -743,12 +1070,17 @@
       tm.hasMore = false;
       tm.nextBefore = null;
       tm.messagesError = '';
+      tm.msgQuery = '';
+      tm.msgFilter = 'all';
+      tm.qrOpen = false;
       tm.seq++;
       tm.detailSeq++;
     }
     tm.mailboxId = id;
+    tm.qrOpen = false;
     tm.mobilePane = 'msgs';
     renderTempMail();
+    renderTempMailHeader();
     if (XM.syncUrlState) XM.syncUrlState();
     fetchMessages(id, { silent: !!opts.silent });
   }
@@ -886,6 +1218,8 @@
       danger: true,
     });
     if (!ok) return;
+    const order = visibleMailboxes().map(idOf);
+    const idx = order.indexOf(id);
     try {
       await XM.api('/api/temp-mail/mailboxes/' + enc(id), { method: 'DELETE' });
     } catch (e) {
@@ -894,16 +1228,34 @@
       return;
     }
     toast('已删除临时邮箱', 'success', 2000);
+    const pinIdx = tm.pins.indexOf(id);
+    if (pinIdx >= 0) { tm.pins.splice(pinIdx, 1); savePins(); }
     tm.mailboxId = '';
     tm.messageId = '';
     tm.detail = null;
     tm.detailError = '';
+    tm.detailLoading = false;
     tm.messages = [];
     tm.messagesLoaded = false;
     tm.messagesMailbox = '';
+    tm.hasMore = false;
+    tm.nextBefore = null;
+    tm.messagesError = '';
+    tm.qrOpen = false;
     tm.seq++;
     tm.detailSeq++;
     await fetchMailboxes();
+    // 删除后自动选中下一个（原位置优先，其次前一个），没有其它邮箱时回到空态
+    const list = visibleMailboxes();
+    let nextId = '';
+    if (list.length) {
+      const pick = list[Math.min(Math.max(idx, 0), list.length - 1)];
+      nextId = idOf(pick);
+    }
+    if (nextId) {
+      selectMailbox(nextId, { force: true });
+      return;
+    }
     renderTempMail();
     renderTempMailHeader();
     if (XM.syncUrlState) XM.syncUrlState();
@@ -932,15 +1284,35 @@
       return;
     }
     if (action === 'open-privacy-settings') { if (XM.openSettings) XM.openSettings('appearance'); return; }
-    if (action === 'refresh-mailbox') {
-      syncTempMail(tm.mailboxId || '').then((res) => {
-        if (res && tm.mailboxId && findMailbox(tm.mailboxId) && !applySyncActive(res)) {
-          fetchMessages(tm.mailboxId, {});
-        }
-        renderTempMail();
-        renderTempMailHeader();
-        if (tm.messageId && tm.mailboxId) fetchDetail(tm.mailboxId, tm.messageId, { silent: true });
-      });
+    if (action === 'refresh-mailbox') { refreshTempMail(); return; }
+    if (action === 'show-qr') { tm.qrOpen = true; renderQrModal(); return; }
+    if (action === 'close-qr') { tm.qrOpen = false; renderQrModal(); return; }
+    if (action === 'toggle-pin') { togglePin(el && el.dataset ? el.dataset.id || '' : ''); return; }
+    if (action === 'toggle-density') {
+      tm.density = tm.density === 'compact' ? 'cozy' : 'compact';
+      storageSet(STORE_DENSITY, tm.density);
+      renderTempMail();
+      return;
+    }
+    if (action === 'filter-messages') {
+      const f = String((el && el.dataset && el.dataset.filter) || 'all');
+      tm.msgFilter = (f === 'unread' || f === 'code') ? f : 'all';
+      renderMsgTools();
+      renderMsgList();
+      return;
+    }
+    if (action === 'clear-msg-filter') {
+      tm.msgQuery = '';
+      tm.msgFilter = 'all';
+      const inp = $id('tm-msg-search');
+      if (inp) inp.value = '';
+      renderMsgTools();
+      renderMsgList();
+      return;
+    }
+    if (action === 'clear-mailbox-search') {
+      tm.mailboxQuery = '';
+      renderMailboxList();
       return;
     }
     if (action === 'rename-mailbox') {
@@ -967,6 +1339,15 @@
   function onTempClick(e) {
     const t = e && e.target;
     if (!t || !t.closest) return;
+    const codeEl = t.closest('[data-tm-copy-code]');
+    if (codeEl) {
+      // 列表里的验证码点一下直接复制，不打开邮件
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      const code = (codeEl.getAttribute && codeEl.getAttribute('data-tm-copy-code')) || '';
+      if (code) XM.copyText(String(code), '验证码已复制');
+      return;
+    }
     const el = t.closest('[data-tm-action]');
     if (!el) return;
     const action = el.dataset.tmAction || '';
@@ -978,6 +1359,28 @@
       return;
     }
     handleAction(action, el);
+  }
+
+  function onTempInput(e) {
+    const t = e && e.target;
+    if (!t || !t.id) return;
+    const tm = tmState();
+    if (t.id === 'tm-mailbox-search') {
+      tm.mailboxQuery = String(t.value || '');
+      renderMailboxList();
+      return;
+    }
+    if (t.id === 'tm-msg-search') {
+      tm.msgQuery = String(t.value || '');
+      renderMsgList();
+    }
+  }
+
+  function onTempKeydown(e) {
+    if (!e || e.key !== 'Escape') return;
+    if (S.view !== 'temp-mail') return;
+    const tm = tmState();
+    if (tm.qrOpen) { tm.qrOpen = false; renderQrModal(); }
   }
 
   function onTempSubmit(e) {
@@ -993,6 +1396,12 @@
     root.__tmBound = true;
     root.addEventListener('click', onTempClick);
     root.addEventListener('submit', onTempSubmit);
+    root.addEventListener('input', onTempInput);
+    root.addEventListener('keydown', onTempKeydown);
+    // Esc 关闭二维码弹窗：焦点可能在页面任意位置，挂在 document 上更稳
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onTempKeydown);
+    }
   }
 
   /* ---------- URL 状态 ---------- */
@@ -1179,6 +1588,8 @@
         readUrl: (p) => readTempUrl(p),
         writeUrl: (p) => writeTempUrl(p),
         onExit: () => stopPolling(),
+        onSync: () => refreshTempMail(),
+        syncLabel: () => '刷新临时邮箱',
       },
     });
   }
@@ -1198,6 +1609,17 @@
         if (action === 'tm-settings-test') { testTempSettings(btn); return true; }
         return false;
       },
+    });
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      if (S.view !== 'temp-mail') return;
+      const tm = tmState();
+      if (!tm.status || !tm.status.configured) return;
+      tm.pollBackoffUntil = 0;
+      refreshTempMail();
     });
   }
 
@@ -1222,5 +1644,8 @@
     load: loadTempMail,
     selectMailbox,
     stopPolling,
+    refresh: refreshTempMail,
+    handleAction,
+    poll: pollTick,
   };
 })();

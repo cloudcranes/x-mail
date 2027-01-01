@@ -874,6 +874,9 @@
   function updateSyncBtn() {
     const btn = $id('sync-btn');
     if (!btn) return;
+    const def = currentViewDef() || {};
+    const hooks = def.hooks || {};
+    const customLabel = typeof hooks.syncLabel === 'function' ? String(hooks.syncLabel() || '') : '';
     const sync = S.overview.sync || {};
     const hasAcc = S.accountId != null;
     const acc = hasAcc ? accountById(S.accountId) : null;
@@ -881,8 +884,9 @@
     const syncIds = [...((sync.syncing) || []), ...((sync.pending) || [])].map(Number);
     const accountSyncing = hasAcc ? syncIds.includes(Number(S.accountId)) : syncIds.length > 0;
     const manualIds = S.manualSyncIds || new Set();
-    const syncing = manualIds.has(scopeKey) || accountSyncing;
-    const idleLabel = hasAcc ? '同步此邮箱' : '同步全部邮箱';
+    // 自定义视图（如临时邮箱）自己管刷新状态，不显示 IMAP 同步转圈
+    const syncing = customLabel ? false : (manualIds.has(scopeKey) || accountSyncing);
+    const idleLabel = customLabel || (hasAcc ? '同步此邮箱' : '同步全部邮箱');
     btn.innerHTML = I('refresh', syncing ? 'spin' : '');
     btn.title = syncing ? '正在同步…' : idleLabel;
     btn.setAttribute('aria-label', syncing ? '正在同步' : idleLabel);
@@ -1958,6 +1962,12 @@
   }
 
   async function manualSync() {
+    const def = currentViewDef() || {};
+    if (def.hooks && typeof def.hooks.onSync === 'function') {
+      // 自定义视图（如临时邮箱）接管顶部同步按钮：刷新自己的数据，不走 IMAP 同步
+      try { await def.hooks.onSync(); } catch (e) { /* ignore */ }
+      return;
+    }
     const accounts = S.overview.accounts || [];
     if (accounts.length === 0) { XM.openWizard(); return; }
     const acc = S.accountId != null ? accountById(S.accountId) : null;

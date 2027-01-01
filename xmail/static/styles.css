@@ -2815,6 +2815,61 @@ button.dash-kpi:hover { border-color: var(--accent-line); background: var(--acce
 .tm-more { padding: 8px 0; text-align: center; }
 .tm-back { display: none; }
 
+/* 临时邮箱：搜索 / 置顶 / 筛选 / 紧凑列表 / 二维码 */
+.tm-side-search { padding: 0 10px 8px; }
+.tm-search { width: 100%; min-width: 0; height: 30px; padding: 0 8px; font-size: 12px; }
+.tm-mb-item { display: flex; align-items: stretch; gap: 2px; border-radius: 10px; }
+.tm-mb-item > .tm-mb { flex: 1; min-width: 0; }
+.tm-pin-btn {
+  flex-shrink: 0; align-self: flex-start; margin-top: 4px; width: 26px; height: 26px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 8px; background: transparent; color: var(--faint); cursor: pointer;
+  opacity: .55;
+}
+.tm-mb-item:hover .tm-pin-btn, .tm-pin-btn:focus-visible, .tm-pin-btn.on { opacity: 1; }
+.tm-pin-btn:hover { background: var(--paper-3); color: var(--ink-2); }
+.tm-pin-btn.on { color: var(--accent-2); }
+.tm-mb-item.pinned .tm-mb { border-color: var(--line); }
+
+.tm-msg-tools { padding: 8px 10px 6px; border-bottom: 1px solid var(--line-2); display: flex; flex-direction: column; gap: 6px; }
+.tm-msg-tools:empty { display: none; }
+.tm-tools-row { display: flex; align-items: center; gap: 6px; }
+.tm-tools-row .tm-search { flex: 1; }
+.tm-density-btn { flex-shrink: 0; padding: 4px 6px; }
+.tm-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.tm-chip {
+  padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--paper); color: var(--ink-2); font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.tm-chip:hover { background: var(--paper-3); }
+.tm-chip.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-ink); font-weight: 600; }
+.tm-filter-note { display: flex; align-items: center; gap: 6px; padding: 2px 4px 4px; font-size: 11px; color: var(--muted); }
+.tm-filter-note .btn { margin-left: auto; }
+.tm-code-chip { cursor: pointer; }
+
+.tm-view.compact .tm-msg-list { gap: 2px; padding: 4px 6px 10px; }
+.tm-view.compact .tm-msg { padding: 5px 8px; gap: 1px; border-radius: 7px; }
+.tm-view.compact .tm-msg-from, .tm-view.compact .tm-msg-subject { font-size: 12px; }
+.tm-view.compact .tm-mb { padding: 6px 8px; }
+.tm-view.compact .tm-mb-item .tm-pin-btn { margin-top: 2px; }
+
+.tm-modal { position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.tm-modal[hidden] { display: none; }
+.tm-modal-backdrop { position: absolute; inset: 0; background: rgba(8, 18, 14, .45); }
+.tm-modal-card {
+  position: relative; width: min(320px, 100%); max-height: 90vh; overflow: auto;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 16px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--paper); color: var(--ink); box-shadow: 0 18px 48px rgba(0, 0, 0, .22);
+}
+.tm-modal-head { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.tm-modal-head strong { font-size: 13.5px; }
+.tm-qr-wrap { padding: 8px; border: 1px solid var(--line-2); border-radius: 10px; background: #fff; }
+.tm-qr-svg { display: block; width: 220px; height: 220px; max-width: 100%; }
+.tm-qr-addr { font-size: 12px; color: var(--ink-2); word-break: break-all; text-align: center; }
+.tm-qr-error { margin: 0; font-size: 12px; color: var(--terra); }
+.tm-modal-actions { display: flex; gap: 6px; }
+
 @media (max-width: 1180px) {
   .app.temp-mail-mode { grid-template-columns: 224px minmax(0, 1fr); }
   .tm-view { grid-template-columns: 208px minmax(0, 300px) minmax(0, 1fr); }

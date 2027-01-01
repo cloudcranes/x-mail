@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import urllib.parse
 from typing import Any
 
@@ -33,6 +34,7 @@ _CTYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+-]*/[A-Za-z0-9][A-Za-z0-9.+-]*$
 _EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+_TOKEN_LOCK_GUARD = threading.Lock()
 
 
 class TempMailMixin:
@@ -162,16 +164,32 @@ class TempMailMixin:
 
     def _tempmail_token_cache(self) -> dict[str, Any]:
         state = getattr(self, "_tempmail_session", None)
-        if not isinstance(state, dict):
-            state = {"token": "", "expires_at": 0, "api_base": ""}
-            self._tempmail_session = state
-        return state
+        if isinstance(state, dict):
+            return state
+        with _TOKEN_LOCK_GUARD:
+            state = getattr(self, "_tempmail_session", None)
+            if not isinstance(state, dict):
+                state = {"token": "", "expires_at": 0, "api_base": ""}
+                self._tempmail_session = state
+            return state
+
+    def _tempmail_token_lock(self) -> threading.Lock:
+        """串行化上游登录：并发请求共用一次登录令牌，避免重复登录触发上游限流。"""
+        lock = getattr(self, "_tempmail_login_lock", None)
+        if lock is None:
+            with _TOKEN_LOCK_GUARD:
+                lock = getattr(self, "_tempmail_login_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._tempmail_login_lock = lock
+        return lock
 
     def _tempmail_reset_token(self) -> None:
-        state = self._tempmail_token_cache()
-        state["token"] = ""
-        state["expires_at"] = 0
-        state["api_base"] = ""
+        with self._tempmail_token_lock():
+            state = self._tempmail_token_cache()
+            state["token"] = ""
+            state["expires_at"] = 0
+            state["api_base"] = ""
 
     def _tempmail_login(self, password: str) -> tuple[str, int]:
         resp = self._tempmail_http("POST", "/api/session", json_body={"password": password}, timeout=15.0)
@@ -192,7 +210,12 @@ class TempMailMixin:
         expires_at = self._tempmail_int(payload.get("expiresAt"), 0)
         return token, expires_at
 
-    def _tempmail_token(self, *, force: bool = False) -> str:
+    def _tempmail_token(self, *, force: bool = False, stale: str = "") -> str:
+        """取上游会话令牌；并发时只登录一次。
+
+        force=True 表示调用方刚用 stale 令牌收到了 401：拿到锁后若别的线程已经
+        换上了新令牌（与 stale 不同），直接复用它，不再重复登录。
+        """
         password = self._tempmail_password()
         if not password:
             raise ApiError("请先在「设置 → 临时邮箱」填写访问密码", 400, "tempmail_not_configured")
@@ -206,11 +229,22 @@ class TempMailMixin:
             and self._tempmail_int(state.get("expires_at"), 0) - 120 > now
         ):
             return str(state["token"])
-        token, expires_at = self._tempmail_login(password)
-        if expires_at <= now:
-            expires_at = now + 3600
-        state.update({"token": token, "expires_at": expires_at, "api_base": base})
-        return token
+        with self._tempmail_token_lock():
+            state = self._tempmail_token_cache()
+            now = self._now()
+            cached = str(state.get("token") or "")
+            valid = (
+                bool(cached)
+                and state.get("api_base") == base
+                and self._tempmail_int(state.get("expires_at"), 0) - 120 > now
+            )
+            if valid and (not force or (stale and cached != stale)):
+                return cached
+            token, expires_at = self._tempmail_login(password)
+            if expires_at <= now:
+                expires_at = now + 3600
+            state.update({"token": token, "expires_at": expires_at, "api_base": base})
+            return token
 
     # ---------- 上游 HTTP（统一走 net_guard） ----------
 
@@ -288,7 +322,7 @@ class TempMailMixin:
         token = self._tempmail_token()
         resp = self._tempmail_http(method, path, json_body=json_body, token=token, timeout=timeout, max_bytes=max_bytes)
         if resp.status == 401:
-            token = self._tempmail_token(force=True)
+            token = self._tempmail_token(force=True, stale=token)
             resp = self._tempmail_http(method, path, json_body=json_body, token=token, timeout=timeout, max_bytes=max_bytes)
         if resp.status >= 400:
             raise self._tempmail_upstream_error(resp, self._tempmail_body_json(resp))
@@ -311,11 +345,13 @@ class TempMailMixin:
         password = self._tempmail_password()
         if not password:
             raise ApiError("请先填写临时邮箱访问密码", 400, "tempmail_not_configured")
-        token, expires_at = self._tempmail_login(password)
-        now = self._now()
-        if expires_at <= now:
-            expires_at = now + 3600
-        self._tempmail_token_cache().update({"token": token, "expires_at": expires_at, "api_base": self._tempmail_api_base()})
+        base = self._tempmail_api_base()
+        with self._tempmail_token_lock():
+            token, expires_at = self._tempmail_login(password)
+            now = self._now()
+            if expires_at <= now:
+                expires_at = now + 3600
+            self._tempmail_token_cache().update({"token": token, "expires_at": expires_at, "api_base": base})
         mailbox_count = 0
         try:
             mailbox_count = len(self.tempmail_sync().get("mailboxes") or [])
@@ -554,7 +590,7 @@ class TempMailMixin:
         token = self._tempmail_token()
         resp = self._tempmail_http("GET", path, token=token, timeout=45.0, max_bytes=MAX_ATTACHMENT_BYTES)
         if resp.status == 401:
-            token = self._tempmail_token(force=True)
+            token = self._tempmail_token(force=True, stale=token)
             resp = self._tempmail_http("GET", path, token=token, timeout=45.0, max_bytes=MAX_ATTACHMENT_BYTES)
         if resp.status >= 400:
             raise self._tempmail_upstream_error(resp, self._tempmail_body_json(resp))
