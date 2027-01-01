@@ -90,6 +90,24 @@ class FakeWorker:
             self.token_rejects -= 1
             return 401, json.dumps({"error": "session expired"}).encode(), JSON_HEADERS
 
+        if route in ("/api/bootstrap", "/api/sync") and method == "GET":
+            qs = parse_qs(query)
+            mb_id = (qs.get("mailboxId") or [""])[0]
+            if "before" in qs:
+                page = {"messages": [], "total": 2, "unreadCount": 1, "codeCount": 1,
+                        "expiresAt": None, "hasMore": False, "nextBefore": None}
+            else:
+                page = {"messages": self.messages, "total": 2, "unreadCount": 1, "codeCount": 1,
+                        "expiresAt": None, "hasMore": True, "nextBefore": 1700000100}
+            mailbox = next((mb for mb in self.mailboxes if mb["mailboxId"] == mb_id), None) if mb_id else None
+            if route == "/api/bootstrap" and not mb_id and self.mailboxes:
+                mailbox = self.mailboxes[0]
+            active = {"mailboxId": mailbox["mailboxId"], **page} if mailbox else None
+            out = {"mailboxes": self.mailboxes, "active": active}
+            if route == "/api/bootstrap":
+                out["domains"] = ["mail.test", "mail.test2"]
+            return 200, json.dumps(out).encode(), JSON_HEADERS
+
         if route == "/api/mailboxes" and method == "GET":
             return 200, json.dumps({"mailboxes": self.mailboxes}).encode(), JSON_HEADERS
         if route == "/api/mailboxes" and method == "POST":
@@ -348,6 +366,51 @@ def test_list_messages_normalizes_and_pages(service):
     assert ei.value.code == "tempmail_bad_id"
 
 
+def test_bootstrap_and_sync_aggregate(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    boot = svc.tempmail_bootstrap("mb1", limit="10")
+    path = w.calls[-1]["path"]
+    assert path.startswith("/api/bootstrap?") and "limit=10" in path and "mailboxId=mb1" in path
+    assert boot["domains"] == ["mail.test", "mail.test2"]
+    assert [m["id"] for m in boot["mailboxes"]] == ["mb1"]
+    assert boot["active"]["mailbox_id"] == "mb1"
+    assert boot["active"]["messages"][0]["verification_code"] == "123456"
+    assert boot["active"]["total"] == 2 and boot["active"]["unread_count"] == 1
+    assert boot["active"]["has_more"] is True and boot["active"]["next_before"] == 1700000100
+
+    # 不传 mailbox_id：上游按第一个邮箱返回 active
+    boot2 = svc.tempmail_bootstrap()
+    assert "mailboxId" not in w.calls[-1]["path"]
+    assert boot2["active"]["mailbox_id"] == "mb1"
+
+    # 邮箱不存在 → active 为 None（前端据此收敛到其它邮箱）
+    boot3 = svc.tempmail_bootstrap("mb-gone")
+    assert boot3["active"] is None and [m["id"] for m in boot3["mailboxes"]] == ["mb1"]
+
+    sync = svc.tempmail_sync("mb1", limit="50")
+    assert w.calls[-1]["path"].startswith("/api/sync?") and "mailboxId=mb1" in w.calls[-1]["path"]
+    assert sync["mailboxes"][0]["id"] == "mb1"
+    assert sync["active"]["mailbox_id"] == "mb1" and sync["active"]["messages"][0]["id"] == "m1"
+
+    sync2 = svc.tempmail_sync("mb1", before=1700000100)
+    assert "before=1700000100" in w.calls[-1]["path"]
+    assert sync2["active"]["has_more"] is False
+
+    sync3 = svc.tempmail_sync()
+    assert "mailboxId" not in w.calls[-1]["path"]
+    assert sync3["active"] is None and sync3["mailboxes"][0]["id"] == "mb1"
+
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_sync("bad id")
+    assert ei.value.code == "tempmail_bad_id"
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_bootstrap("mb1", before="abc")
+    assert ei.value.code == "tempmail_bad_before"
+
+
 def test_get_message_renders_html_and_image_policy(service):
     svc = service
     _install(svc)
@@ -463,6 +526,21 @@ def test_http_routes_end_to_end(web):
     r = s.get(base + "/api/temp-mail/mailboxes")
     assert r.status_code == 200 and r.json()["mailboxes"][0]["id"] == "mb1"
 
+    r = s.get(base + "/api/temp-mail/bootstrap?mailbox_id=mb1&limit=10")
+    assert r.status_code == 200
+    b = r.json()
+    assert b["domains"] == ["mail.test", "mail.test2"]
+    assert b["mailboxes"][0]["id"] == "mb1"
+    assert b["active"]["mailbox_id"] == "mb1" and b["active"]["messages"][0]["id"] == "m1"
+
+    r = s.get(base + "/api/temp-mail/sync?mailbox_id=mb1")
+    assert r.status_code == 200
+    y = r.json()
+    assert y["mailboxes"][0]["id"] == "mb1" and y["active"]["mailbox_id"] == "mb1"
+
+    r = s.get(base + "/api/temp-mail/bootstrap?mailbox_id=bad%20id")
+    assert r.status_code == 400 and _err_code(r.json()) == "tempmail_bad_id"
+
     r = s.post(base + "/api/temp-mail/mailboxes", json={"local_part": "beta"})
     assert r.status_code == 200 and r.json()["address"] == "beta@mail.test"
 
@@ -509,6 +587,8 @@ def test_http_temp_mail_feature_flag(web):
 
     for method, path in [
         ("GET", "/api/temp-mail/status"),
+        ("GET", "/api/temp-mail/bootstrap"),
+        ("GET", "/api/temp-mail/sync"),
         ("GET", "/api/temp-mail/mailboxes"),
         ("POST", "/api/temp-mail/test"),
         ("PUT", "/api/temp-mail/settings"),
@@ -565,7 +645,26 @@ function createEnv() {
       const u = String(url);
       urls.push(u);
       let data = {};
-      if (u.indexOf('/messages') >= 0) {
+      if (u.indexOf('/api/temp-mail/bootstrap') === 0) {
+        data = {
+          domains: ['mail.test'],
+          mailboxes: [{ id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent',
+            messageCount: 1, unreadCount: 1 }],
+          active: {
+            mailbox_id: 'mb1',
+            messages: [{ id: 'm1', from_addr: 'Shop <no-reply@shop.example>', subject: '您的验证码',
+              received_at: 1700000200, verification_code: '123456', read_at: null, attachment_count: 1 }],
+            total: 1, unread_count: 1, code_count: 1, has_more: false, next_before: null,
+          },
+        };
+      } else if (u.indexOf('/api/temp-mail/sync') === 0) {
+        data = {
+          mailboxes: [{ id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent',
+            messageCount: 1, unreadCount: 1 }],
+          active: { mailbox_id: 'mb1', messages: [], total: 1, unread_count: 1, code_count: 1,
+            has_more: false, next_before: null },
+        };
+      } else if (u.indexOf('/messages') >= 0) {
         data = {
           messages: [{ id: 'm1', from_addr: 'Shop <no-reply@shop.example>', subject: '您的验证码',
             received_at: 1700000200, verification_code: '123456', read_at: null, attachment_count: 1 }],
@@ -663,6 +762,12 @@ function createEnv() {
   assert.strictEqual(tm.mailboxId, 'mb1', '自动选中第一个邮箱');
   assert.strictEqual(tm.messages.length, 1);
   assert.strictEqual(tm.messages[0].verification_code, '123456');
+  assert(env.urls.some((u) => u.indexOf('/api/temp-mail/bootstrap') === 0), '首屏应走 bootstrap');
+  assert(!env.urls.some((u) => u.indexOf('/api/temp-mail/mailboxes') === 0), '首屏不应再单独拉邮箱列表');
+  const bootCount = env.urls.filter((u) => u.indexOf('/api/temp-mail/bootstrap') === 0).length;
+  await XM.TempMail.load({ silent: true });
+  assert.strictEqual(env.urls.filter((u) => u.indexOf('/api/temp-mail/bootstrap') === 0).length, bootCount,
+    '静默刷新且缓存新鲜时不应重复 bootstrap');
   const mbHtml = elements.get('tm-mailbox-list').innerHTML;
   assert(mbHtml.includes('alpha@mail.test') && mbHtml.includes('tm-mb active'));
   const headHtml = elements.get('tm-msg-head').innerHTML;

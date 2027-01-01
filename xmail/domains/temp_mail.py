@@ -2,7 +2,8 @@
 
 上游 API（api.mail.mintmac.com，Cloudflare Worker）：
 - 公开：GET /api/domains、POST /api/session（{password} -> {token, expiresAt}）
-- Bearer：/api/mailboxes、/api/mailboxes/<id>/messages、.../messages/<mid>、.../messages/<mid>/read、
+- Bearer：GET /api/bootstrap（域名 + 邮箱列表 + 当前邮箱邮件）、GET /api/sync（邮箱列表 + 当前邮箱邮件）、
+  /api/mailboxes、/api/mailboxes/<id>/messages、.../messages/<mid>、.../messages/<mid>/read、
   /api/mailboxes/<id>/attachments/<aid>
 
 访问密码与接口地址保存在服务端（meta 表加密存储 / 环境变量），浏览器只与 X-Mail 通信，不直连上游。
@@ -397,22 +398,34 @@ class TempMailMixin:
 
     # ---------- 邮件 ----------
 
-    def tempmail_list_messages(self, mailbox_id: str, limit: Any = None, before: Any = None) -> dict[str, Any]:
-        mailbox_id = self._tempmail_clean_id(mailbox_id, "临时邮箱 ID ")
+    def _tempmail_parse_page_args(self, limit: Any, before: Any) -> tuple[int, int | None]:
         lim = self._tempmail_int(limit, 50) if limit not in (None, "") else 50
         lim = max(1, min(200, lim))
-        query = f"?limit={lim}"
+        before_value: int | None = None
         if before not in (None, ""):
             b = self._tempmail_int(before, -1)
             if b < 0:
                 raise ApiError("分页参数无效", 400, "tempmail_bad_before")
             if b > 0:
-                query += f"&before={b}"
-        payload = self._tempmail_call("GET", f"/api/mailboxes/{mailbox_id}/messages{query}")
+                before_value = b
+        return lim, before_value
+
+    def _tempmail_state_query(self, mailbox_id: Any, limit: Any, before: Any) -> str:
+        lim, before_value = self._tempmail_parse_page_args(limit, before)
+        parts = [f"limit={lim}"]
+        mid = str(mailbox_id or "").strip()
+        if mid:
+            mid = self._tempmail_clean_id(mid, "临时邮箱 ID ")
+            parts.append("mailboxId=" + urllib.parse.quote(mid, safe=""))
+        if before_value:
+            parts.append(f"before={before_value}")
+        return "?" + "&".join(parts)
+
+    def _tempmail_page_payload(self, payload: Any, mailbox_id: str = "") -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ApiError("临时邮箱服务返回了无法解析的响应", 502, "tempmail_bad_response")
         messages = payload.get("messages")
-        return {
+        out: dict[str, Any] = {
             "messages": messages if isinstance(messages, list) else [],
             "total": self._tempmail_int(payload.get("total"), 0),
             "unread_count": self._tempmail_int(payload.get("unreadCount"), 0),
@@ -420,6 +433,47 @@ class TempMailMixin:
             "expires_at": payload.get("expiresAt"),
             "has_more": bool(payload.get("hasMore")),
             "next_before": payload.get("nextBefore"),
+        }
+        mb = str(payload.get("mailboxId") or mailbox_id or "")
+        if mb:
+            out["mailbox_id"] = mb
+        return out
+
+    def tempmail_list_messages(self, mailbox_id: str, limit: Any = None, before: Any = None) -> dict[str, Any]:
+        mailbox_id = self._tempmail_clean_id(mailbox_id, "临时邮箱 ID ")
+        lim, before_value = self._tempmail_parse_page_args(limit, before)
+        query = f"?limit={lim}"
+        if before_value:
+            query += f"&before={before_value}"
+        payload = self._tempmail_call("GET", f"/api/mailboxes/{mailbox_id}/messages{query}")
+        return self._tempmail_page_payload(payload, mailbox_id)
+
+    def tempmail_bootstrap(self, mailbox_id: Any = None, limit: Any = None, before: Any = None) -> dict[str, Any]:
+        """上游 GET /api/bootstrap：域名 + 邮箱列表 + 当前邮箱邮件（一次请求）。"""
+        path = "/api/bootstrap" + self._tempmail_state_query(mailbox_id, limit, before)
+        payload = self._tempmail_call("GET", path)
+        if not isinstance(payload, dict):
+            raise ApiError("临时邮箱服务返回了无法解析的响应", 502, "tempmail_bad_response")
+        domains = payload.get("domains")
+        mailboxes = payload.get("mailboxes")
+        active = payload.get("active")
+        return {
+            "domains": [str(d) for d in domains if isinstance(d, str) and d] if isinstance(domains, list) else [],
+            "mailboxes": mailboxes if isinstance(mailboxes, list) else [],
+            "active": self._tempmail_page_payload(active) if isinstance(active, dict) else None,
+        }
+
+    def tempmail_sync(self, mailbox_id: Any = None, limit: Any = None, before: Any = None) -> dict[str, Any]:
+        """上游 GET /api/sync：邮箱列表 + 当前邮箱邮件（轮询用，一次请求）。"""
+        path = "/api/sync" + self._tempmail_state_query(mailbox_id, limit, before)
+        payload = self._tempmail_call("GET", path)
+        if not isinstance(payload, dict):
+            raise ApiError("临时邮箱服务返回了无法解析的响应", 502, "tempmail_bad_response")
+        mailboxes = payload.get("mailboxes")
+        active = payload.get("active")
+        return {
+            "mailboxes": mailboxes if isinstance(mailboxes, list) else [],
+            "active": self._tempmail_page_payload(active) if isinstance(active, dict) else None,
         }
 
     def tempmail_get_message(

@@ -122,21 +122,52 @@
     }
   }
 
+  function applyMailboxes(list) {
+    const tm = tmState();
+    tm.mailboxes = (Array.isArray(list) ? list : []).filter((x) => x && (x.id || x.mailboxId));
+    tm.mailboxesLoaded = true;
+    tm.mailboxesError = '';
+  }
+
   async function fetchMailboxes() {
     const tm = tmState();
     tm.mailboxesLoading = true;
     try {
       const res = await XM.api('/api/temp-mail/mailboxes');
-      const list = res && Array.isArray(res.mailboxes) ? res.mailboxes : [];
-      tm.mailboxes = list.filter((x) => x && (x.id || x.mailboxId));
-      tm.mailboxesLoaded = true;
-      tm.mailboxesError = '';
+      applyMailboxes(res && res.mailboxes);
     } catch (e) {
       if (e && e.status === 401) return;
       tm.mailboxesError = (e && e.message) || '加载临时邮箱失败';
     } finally {
       tm.mailboxesLoading = false;
     }
+  }
+
+  function applyMessagesPage(mailboxId, res, append) {
+    const tm = tmState();
+    const list = res && Array.isArray(res.messages) ? res.messages : [];
+    tm.messages = append ? tm.messages.concat(list) : list;
+    tm.messagesMailbox = mailboxId;
+    tm.total = Number(res && res.total) || 0;
+    tm.unreadCount = Number(res && res.unread_count) || 0;
+    tm.hasMore = !!(res && res.has_more);
+    tm.nextBefore = res && res.next_before != null ? res.next_before : null;
+    tm.messagesLoaded = true;
+    tm.messagesError = '';
+    const mb = findMailbox(mailboxId);
+    if (mb) {
+      mb.unreadCount = tm.unreadCount;
+      mb.messageCount = tm.total;
+    }
+  }
+
+  function applyActiveIfMatch(active) {
+    const tm = tmState();
+    if (!active) return false;
+    const activeId = String(active.mailbox_id || active.mailboxId || '');
+    if (!activeId || activeId !== tm.mailboxId) return false;
+    applyMessagesPage(activeId, active, false);
+    return true;
   }
 
   async function fetchMessages(mailboxId, opts) {
@@ -157,20 +188,7 @@
       const res = await XM.api('/api/temp-mail/mailboxes/' + enc(mailboxId) + '/messages?' + params.toString());
       if (seq !== tm.seq) return;
       if (tm.mailboxId !== mailboxId) return;
-      const list = res && Array.isArray(res.messages) ? res.messages : [];
-      tm.messages = append ? tm.messages.concat(list) : list;
-      tm.messagesMailbox = mailboxId;
-      tm.total = Number(res && res.total) || 0;
-      tm.unreadCount = Number(res && res.unread_count) || 0;
-      tm.hasMore = !!(res && res.has_more);
-      tm.nextBefore = res && res.next_before != null ? res.next_before : null;
-      tm.messagesLoaded = true;
-      tm.messagesError = '';
-      const mb = findMailbox(mailboxId);
-      if (mb) {
-        mb.unreadCount = tm.unreadCount;
-        mb.messageCount = tm.total;
-      }
+      applyMessagesPage(mailboxId, res, append);
     } catch (e) {
       if (seq !== tm.seq) return;
       if (e && e.status === 401) return;
@@ -180,6 +198,55 @@
       if (seq === tm.seq) { tm.messagesLoading = false; tm.loadingMore = false; }
     }
     if (seq === tm.seq) renderTempMail();
+  }
+
+  // 首屏 / 刷新：一次 /api/temp-mail/bootstrap 拿域名、邮箱列表与当前邮箱邮件
+  async function bootstrapTempMail(mailboxId) {
+    const tm = tmState();
+    const qs = new URLSearchParams();
+    qs.set('limit', '50');
+    if (mailboxId) qs.set('mailbox_id', mailboxId);
+    let res;
+    try {
+      res = await XM.api('/api/temp-mail/bootstrap?' + qs.toString());
+    } catch (e) {
+      if (e && e.status === 401) return null;
+      tm.mailboxesError = (e && e.message) || '加载临时邮箱失败';
+      return null;
+    }
+    if (!res || !Array.isArray(res.mailboxes)) {
+      tm.mailboxesError = '临时邮箱返回异常响应';
+      return null;
+    }
+    return res;
+  }
+
+  // 轮询 / 手动刷新：一次 /api/temp-mail/sync 拿邮箱列表与当前邮箱邮件
+  async function syncTempMail(mailboxId) {
+    const tm = tmState();
+    const loaded = tm.messagesMailbox === mailboxId ? tm.messages.length : 0;
+    const qs = new URLSearchParams();
+    qs.set('limit', String(Math.min(200, Math.max(50, loaded))));
+    if (mailboxId) qs.set('mailbox_id', mailboxId);
+    try {
+      const res = await XM.api('/api/temp-mail/sync?' + qs.toString());
+      if (!res || !Array.isArray(res.mailboxes)) {
+        tm.mailboxesError = '临时邮箱返回异常响应';
+        return null;
+      }
+      applyMailboxes(res.mailboxes);
+      return res;
+    } catch (e) {
+      if (e && e.status === 401) return null;
+      tm.mailboxesError = (e && e.message) || '加载临时邮箱失败';
+      return null;
+    }
+  }
+
+  function applySyncActive(res) {
+    const tm = tmState();
+    if (!res || !tm.mailboxId || !findMailbox(tm.mailboxId)) return false;
+    return applyActiveIfMatch(res.active);
   }
 
   async function fetchDetail(mailboxId, messageId, opts) {
@@ -251,8 +318,15 @@
       renderTempMailHeader();
       return false;
     }
-    if (!tm.mailboxesLoaded || !opts.silent) {
-      await fetchMailboxes();
+    const fresh = !!(tm.mailboxId && tm.mailboxesLoaded && tm.messagesLoaded && tm.messagesMailbox === tm.mailboxId);
+    let boot = null;
+    if (!opts.silent || !fresh) {
+      // 首屏 / 刷新：一次 /api/temp-mail/bootstrap 拿域名、邮箱列表与当前邮箱邮件
+      boot = await bootstrapTempMail(tm.mailboxId || '');
+      if (boot) {
+        if (Array.isArray(boot.domains)) applyDomains(boot.domains);
+        applyMailboxes(boot.mailboxes);
+      }
     }
     if (!tm.mailboxesLoaded) {
       renderTempMail();
@@ -276,9 +350,12 @@
     }
     renderTempMail();
     if (tm.mailboxId) {
-      const fresh = tm.messagesLoaded && tm.messagesMailbox === tm.mailboxId;
-      if (!opts.silent || !fresh) {
-        await fetchMessages(tm.mailboxId, { silent: !!opts.silent });
+      const applied = boot ? applyActiveIfMatch(boot.active) : false;
+      if (!applied) {
+        const freshNow = tm.messagesLoaded && tm.messagesMailbox === tm.mailboxId;
+        if (!opts.silent || !freshNow) {
+          await fetchMessages(tm.mailboxId, { silent: !!opts.silent });
+        }
       }
     }
     if (tm.mailboxId && tm.messageId) {
@@ -337,9 +414,12 @@
     if (tm.creating || tm.renaming || S.modalType) return;
     tm.pollBusy = true;
     try {
-      await fetchMailboxes();
-      if (tm.mailboxId && findMailbox(tm.mailboxId)) {
-        await fetchMessages(tm.mailboxId, { silent: true });
+      // 一次 /api/temp-mail/sync 同时拿邮箱列表与当前邮箱邮件
+      const res = await syncTempMail(tm.mailboxId || '');
+      if (res && tm.mailboxId && findMailbox(tm.mailboxId)) {
+        if (!applySyncActive(res)) {
+          await fetchMessages(tm.mailboxId, { silent: true });
+        }
       }
       renderTempMail();
       renderTempMailHeader();
@@ -693,24 +773,30 @@
     }
   }
 
+  function applyDomains(list) {
+    const tm = tmState();
+    tm.domains = Array.isArray(list) ? list.filter((d) => typeof d === 'string' && d) : [];
+    tm.domainsLoaded = true;
+    tm.domainsError = '';
+    const sel = $id('tm-create-domain');
+    if (sel) {
+      const current = sel.value || '';
+      let opts = '<option value="">默认</option>';
+      tm.domains.forEach((d) => { opts += '<option value="' + esc(d) + '">' + esc(d) + '</option>'; });
+      sel.innerHTML = opts;
+      if (current && tm.domains.indexOf(current) >= 0) sel.value = current;
+    }
+  }
+
   async function loadDomains() {
     const tm = tmState();
     if (tm.domainsLoaded) return;
     try {
       const res = await XM.api('/api/temp-mail/domains');
-      tm.domains = res && Array.isArray(res.domains) ? res.domains : [];
-      tm.domainsLoaded = true;
-      tm.domainsError = '';
+      applyDomains(res && res.domains);
     } catch (e) {
       if (e && e.status === 401) return;
       tm.domainsError = (e && e.message) || '获取可用域名失败';
-      return;
-    }
-    const sel = $id('tm-create-domain');
-    if (sel) {
-      let opts = '<option value="">默认</option>';
-      tm.domains.forEach((d) => { if (d) opts += '<option value="' + esc(d) + '">' + esc(d) + '</option>'; });
-      sel.innerHTML = opts;
     }
   }
 
@@ -852,8 +938,12 @@
     }
     if (action === 'open-privacy-settings') { if (XM.openSettings) XM.openSettings('appearance'); return; }
     if (action === 'refresh-mailbox') {
-      fetchMailboxes().then(() => {
-        if (tm.mailboxId) fetchMessages(tm.mailboxId, {});
+      syncTempMail(tm.mailboxId || '').then((res) => {
+        if (res && tm.mailboxId && findMailbox(tm.mailboxId) && !applySyncActive(res)) {
+          fetchMessages(tm.mailboxId, {});
+        }
+        renderTempMail();
+        renderTempMailHeader();
         if (tm.messageId && tm.mailboxId) fetchDetail(tm.mailboxId, tm.messageId, { silent: true });
       });
       return;

@@ -22,6 +22,22 @@ def _domains(ctx: Ctx) -> None:
     ctx.json(ctx.svc.tempmail_domains())
 
 
+def _bootstrap(ctx: Ctx) -> None:
+    ctx.json(ctx.svc.tempmail_bootstrap(
+        mailbox_id=ctx.q1("mailbox_id", "") or None,
+        limit=ctx.q1("limit", ""),
+        before=ctx.q1("before", ""),
+    ))
+
+
+def _sync(ctx: Ctx) -> None:
+    ctx.json(ctx.svc.tempmail_sync(
+        mailbox_id=ctx.q1("mailbox_id", "") or None,
+        limit=ctx.q1("limit", ""),
+        before=ctx.q1("before", ""),
+    ))
+
+
 def _mailboxes(ctx: Ctx) -> None:
     ctx.json(ctx.svc.tempmail_list_mailboxes())
 
@@ -70,6 +86,8 @@ def register(r: Router) -> None:
     r.add("PUT", r"/api/temp-mail/settings", _settings_put, feature=F)
     r.add("POST", r"/api/temp-mail/test", _test, feature=F)
     r.add("GET", r"/api/temp-mail/domains", _domains, feature=F)
+    r.add("GET", r"/api/temp-mail/bootstrap", _bootstrap, feature=F)
+    r.add("GET", r"/api/temp-mail/sync", _sync, feature=F)
     r.add("GET", r"/api/temp-mail/mailboxes", _mailboxes, feature=F)
     r.add("POST", r"/api/temp-mail/mailboxes", _mailbox_create, feature=F)
     r.add("PATCH", rf"/api/temp-mail/mailboxes/{_ID}", _mailbox_update, feature=F)
