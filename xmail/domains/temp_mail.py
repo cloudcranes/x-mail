@@ -298,7 +298,11 @@ class TempMailMixin:
         if status == 401:
             return ApiError("临时邮箱访问密码不正确或会话已失效", 400, "tempmail_invalid_password")
         if status == 429:
-            return ApiError("临时邮箱请求过于频繁，请稍后再试", 429, "tempmail_rate_limited")
+            retry = self._tempmail_int(payload.get("retryAfter") if isinstance(payload, dict) else 0, 0)
+            msg = "临时邮箱请求过于频繁，请稍后再试"
+            if retry > 0:
+                msg = f"临时邮箱请求过于频繁，请 {retry} 秒后再试"
+            return ApiError(msg, 429, "tempmail_rate_limited")
         if status == 409 or "already exists" in low:
             return ApiError("该临时邮箱地址已存在", 409, "tempmail_conflict")
         if status == 410:
@@ -315,15 +319,23 @@ class TempMailMixin:
             return ApiError("临时邮箱服务拒绝了请求", 400, "tempmail_bad_request")
         return ApiError(f"临时邮箱服务返回错误（HTTP {status}）", 502, "tempmail_upstream")
 
-    def _tempmail_call(
+    def _tempmail_authed_http(
         self, method: str, path: str, *, json_body: Any = None,
         timeout: float = 20.0, max_bytes: int = 262144,
-    ) -> Any:
+    ) -> net_guard.NetResponse:
+        """带会话令牌的上游请求：401 时强制换一次令牌并重放。"""
         token = self._tempmail_token()
         resp = self._tempmail_http(method, path, json_body=json_body, token=token, timeout=timeout, max_bytes=max_bytes)
         if resp.status == 401:
             token = self._tempmail_token(force=True, stale=token)
             resp = self._tempmail_http(method, path, json_body=json_body, token=token, timeout=timeout, max_bytes=max_bytes)
+        return resp
+
+    def _tempmail_call(
+        self, method: str, path: str, *, json_body: Any = None,
+        timeout: float = 20.0, max_bytes: int = 262144,
+    ) -> Any:
+        resp = self._tempmail_authed_http(method, path, json_body=json_body, timeout=timeout, max_bytes=max_bytes)
         if resp.status >= 400:
             raise self._tempmail_upstream_error(resp, self._tempmail_body_json(resp))
         payload = self._tempmail_body_json(resp)
@@ -418,7 +430,12 @@ class TempMailMixin:
     # ---------- 邮件 ----------
 
     def _tempmail_parse_page_args(self, limit: Any, before: Any) -> tuple[int, int | None]:
-        lim = self._tempmail_int(limit, 50) if limit not in (None, "") else 50
+        if limit in (None, ""):
+            lim = 50
+        else:
+            lim = self._tempmail_int(limit, -1)
+            if lim < 0:
+                raise ApiError("分页参数无效", 400, "tempmail_bad_limit")
         lim = max(1, min(200, lim))
         before_value: int | None = None
         if before not in (None, ""):
@@ -525,8 +542,11 @@ class TempMailMixin:
         for item in payload.get("attachments") or []:
             if not isinstance(item, dict):
                 continue
+            attachment_id = str(item.get("id") or "")
+            if not _ID_RE.match(attachment_id):
+                continue
             attachments.append({
-                "id": str(item.get("id") or ""),
+                "id": attachment_id,
                 "filename": str(item.get("filename") or "attachment.bin"),
                 "mime_type": str(item.get("mime_type") or "application/octet-stream"),
                 "size": self._tempmail_int(item.get("size"), 0),
@@ -542,7 +562,7 @@ class TempMailMixin:
             "size": self._tempmail_int(payload.get("raw_size"), 0),
             "verification_code": str(payload.get("verification_code") or ""),
             "text_body": body_text,
-            "plain_text": body_text or strip_html(body_html)[:20000],
+            "plain_text": (body_text or strip_html(body_html))[:20000],
             "html": render_email_document(blocked_fragment, allow_remote=False, theme=theme),
             "theme": theme,
             "has_remote_images": remote_count > 0,
@@ -587,11 +607,7 @@ class TempMailMixin:
         mailbox_id = self._tempmail_clean_id(mailbox_id, "临时邮箱 ID ")
         attachment_id = self._tempmail_clean_id(attachment_id, "附件 ID ")
         path = f"/api/mailboxes/{mailbox_id}/attachments/{attachment_id}"
-        token = self._tempmail_token()
-        resp = self._tempmail_http("GET", path, token=token, timeout=45.0, max_bytes=MAX_ATTACHMENT_BYTES)
-        if resp.status == 401:
-            token = self._tempmail_token(force=True, stale=token)
-            resp = self._tempmail_http("GET", path, token=token, timeout=45.0, max_bytes=MAX_ATTACHMENT_BYTES)
+        resp = self._tempmail_authed_http("GET", path, timeout=45.0, max_bytes=MAX_ATTACHMENT_BYTES)
         if resp.status >= 400:
             raise self._tempmail_upstream_error(resp, self._tempmail_body_json(resp))
         ctype = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()

@@ -1,6 +1,6 @@
 """业务服务层：账户、邮件查询、操作、发信、附件。
 
-MailService 由 xmail/domains/ 下的 15 个业务域 Mixin 组合而成，共享同一 self。
+MailService 由 xmail/domains/ 下的 16 个业务域 Mixin 组合而成，共享同一 self。
 模块级符号（ApiError、MAX_UPLOAD、THUMBNAIL_MAX_BYTES 等）在此 re-export 以兼容既有引用与 monkeypatch。
 """
 from __future__ import annotations

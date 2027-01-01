@@ -852,6 +852,9 @@
     S.settingsRulesError = '';
     S.settingsRuleEdit = null;
     S.settingsRuleProgress = '';
+    if (XM.TempMail && typeof XM.TempMail.reset === 'function') {
+      try { XM.TempMail.reset(); } catch (e) { /* ignore */ }
+    }
     S.view = 'inbox';
     S.folder = '';
     S.category = '';

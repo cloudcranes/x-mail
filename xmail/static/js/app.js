@@ -6,7 +6,9 @@
   const { S } = XM;
 
   function modalOpen() {
-    return !!S.modalType;
+    if (S.modalType) return true;
+    // 临时邮箱二维码弹窗不走 #modal-root（不能用 S.modalType，否则 #app 会被 inert）
+    return !!(S.view === 'temp-mail' && S.tempMail && S.tempMail.qrOpen);
   }
 
   function isTyping(target) {
@@ -78,6 +80,11 @@
     if (document.querySelector('.confirm-modal')) return;
 
     if (e.key === 'Escape') {
+      if (S.view === 'temp-mail' && S.tempMail && S.tempMail.qrOpen) {
+        e.preventDefault();
+        if (XM.TempMail && XM.TempMail.closeQr) XM.TempMail.closeQr();
+        return;
+      }
       const readerMenu = document.querySelector('#reader-pane .reader-menu:not([hidden])');
       if (readerMenu) {
         e.preventDefault();

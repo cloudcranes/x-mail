@@ -2742,6 +2742,8 @@ button.dash-kpi:hover { border-color: var(--accent-line); background: var(--acce
 .tm-mb-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); }
 .tm-badge { padding: 1px 5px; border-radius: 5px; border: 1px solid var(--line); background: var(--paper); color: var(--ink-3); font-size: 10.5px; }
 .tm-badge.temp { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+.tm-badge.exp.soon { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+.tm-badge.exp.expired { border-color: var(--terra); color: var(--terra); background: var(--terra-soft); }
 .tm-mb-count { margin-left: auto; }
 
 .tm-msgs {
@@ -2844,6 +2846,7 @@ button.dash-kpi:hover { border-color: var(--accent-line); background: var(--acce
 .tm-chip:hover { background: var(--paper-3); }
 .tm-chip.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-ink); font-weight: 600; }
 .tm-filter-note { display: flex; align-items: center; gap: 6px; padding: 2px 4px 4px; font-size: 11px; color: var(--muted); }
+.tm-stats { padding: 2px 4px 6px; font-size: 11px; color: var(--muted); }
 .tm-filter-note .btn { margin-left: auto; }
 .tm-code-chip { cursor: pointer; }
 

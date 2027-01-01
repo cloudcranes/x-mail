@@ -486,6 +486,160 @@ def test_mark_read_and_attachment(service):
     ) == "报告.txt"
 
 
+def test_attachment_401_retry(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    w.token_rejects = 1  # 附件下载的 401 也要强制重登并重试一次
+    name, ctype, data = svc.tempmail_get_attachment("mb1", "a1")
+    assert name == "report.pdf" and ctype == "application/pdf" and data == b"%PDF-1.4 hello"
+    assert w.logins == 2
+
+
+def test_message_plain_text_cap_and_text_only(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    w.detail["text_body"] = "验证码" * 15000  # 45000 字符，超过 20000 上限
+    d = svc.tempmail_get_message("mb1", "m1")
+    assert len(d["plain_text"]) == 20000
+
+    w.detail["html_body"] = ""  # 纯文本邮件
+    w.detail["text_body"] = "<b>hi</b> " + "x" * 25000
+    d2 = svc.tempmail_get_message("mb1", "m1")
+    assert len(d2["plain_text"]) == 20000
+    assert "hi" in d2["html"] and "<b>" not in d2["html"]
+
+
+def test_message_attachments_skip_invalid_ids(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    w.detail["attachments"] = [
+        {"id": "a1", "filename": "ok.pdf", "mime_type": "application/pdf", "size": 3},
+        {"id": "bad id", "filename": "x.pdf"},
+        {"id": "", "filename": "empty.pdf"},
+        {"id": "a2", "filename": "two.txt"},
+        "not-a-dict",
+    ]
+    d = svc.tempmail_get_message("mb1", "m1")
+    assert [a["id"] for a in d["attachments"]] == ["a1", "a2"]
+
+
+def test_page_args_limit_validation(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    for bad in ("abc", "-1", "1.5"):
+        with pytest.raises(ApiError) as ei:
+            svc.tempmail_sync("mb1", limit=bad)
+        assert ei.value.status == 400 and ei.value.code == "tempmail_bad_limit", bad
+    svc.tempmail_sync("mb1", limit="0")
+    assert "limit=1" in w.calls[-1]["path"]
+    svc.tempmail_sync("mb1", limit="9999")
+    assert "limit=200" in w.calls[-1]["path"]
+    svc.tempmail_sync("mb1", limit="50")
+    assert "limit=50" in w.calls[-1]["path"]
+
+
+@pytest.mark.parametrize("status,payload,code,http_status", [
+    (401, {"error": "invalid"}, "tempmail_invalid_password", 400),
+    (409, {"error": "already exists"}, "tempmail_conflict", 409),
+    (410, {"error": "gone"}, "tempmail_gone", 410),
+    (404, {"error": "nope"}, "tempmail_not_found", 404),
+    (403, {"error": "forbidden"}, "tempmail_forbidden", 502),
+    (400, {"error": "Domain is not allowed"}, "tempmail_domain_not_allowed", 400),
+    (400, {"error": "bad request detail"}, "tempmail_bad_request", 400),
+    (400, {}, "tempmail_bad_request", 400),
+    (500, {"error": "boom"}, "tempmail_upstream", 502),
+])
+def test_upstream_error_mapping(service, status, payload, code, http_status):
+    svc = service
+    resp = SimpleNamespace(status=status, body=json.dumps(payload).encode(), headers={})
+    err = svc._tempmail_upstream_error(resp, payload)
+    assert err.status == http_status and err.code == code
+
+
+def test_upstream_429_carries_retry_after(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    svc.tempmail_sync()
+    assert w.logins == 1
+
+    def limited(target, method, headers, body, timeout):
+        if method == "POST" and target.path == "/api/session":
+            return w.connector(target, method, headers, body, timeout)
+        return 429, json.dumps({"error": "too many", "retryAfter": 42}).encode(), JSON_HEADERS
+
+    svc.net_connector = limited
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_sync()
+    assert ei.value.status == 429 and ei.value.code == "tempmail_rate_limited"
+    assert "42" in ei.value.message, "非登录路径的 429 也应带上 retryAfter 秒数"
+    assert w.logins == 1, "已有令牌时不应重新登录"
+
+    svc.net_connector = lambda target, method, headers, body, timeout: (
+        429, json.dumps({"error": "too many"}).encode(), JSON_HEADERS,
+    )
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_sync()
+    assert ei.value.message == "临时邮箱请求过于频繁，请稍后再试"
+
+
+def test_http_guard_error_mapping(service):
+    svc = service
+    _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+
+    svc.net_resolver = lambda host, port: ["127.0.0.1"]  # 私网地址被出站护栏拒绝
+    with pytest.raises(ApiError) as ei:
+        svc.tempmail_sync()
+    assert ei.value.status == 400 and ei.value.code == "tempmail_bad_base"
+
+    svc.net_resolver = lambda host, port: ["93.184.216.34"]
+    svc.net_connector = lambda target, method, headers, body, timeout: (
+        200, b"x" * 300, JSON_HEADERS,
+    )
+    with pytest.raises(ApiError) as ei:
+        svc._tempmail_http("GET", "/api/sync", max_bytes=100)
+    assert ei.value.status == 413 and ei.value.code == "tempmail_too_large"
+
+    def boom(target, method, headers, body, timeout):
+        raise OSError("connection refused")
+
+    svc.net_connector = boom
+    with pytest.raises(ApiError) as ei:
+        svc._tempmail_http("GET", "/api/sync")
+    assert ei.value.status == 502 and ei.value.code == "tempmail_unreachable"
+
+
+def test_api_base_change_forces_relogin(service):
+    svc = service
+    w = _install(svc)
+    svc.tempmail_save_settings({"password": "pw-123"})
+    svc.tempmail_sync()
+    assert w.logins == 1 and svc._tempmail_session["api_base"] == API_BASE
+
+    svc.tempmail_save_settings({"api_base": "https://alt.mail.test"})
+    assert svc._tempmail_session["token"] == "", "改接口地址应清掉旧令牌"
+
+    hosts: list[str] = []
+
+    def alt(target, method, headers, body, timeout):
+        hosts.append(target.host)
+        if method == "POST" and target.path == "/api/session":
+            return 200, json.dumps({"token": "tok-alt", "expiresAt": 4_000_000_000}).encode(), JSON_HEADERS
+        return 200, json.dumps({"mailboxes": [], "active": None}).encode(), JSON_HEADERS
+
+    svc.net_connector = alt
+    svc.tempmail_sync()
+    assert hosts[0] == "alt.mail.test", "换接口地址后应重新登录新上游"
+    assert svc._tempmail_session["token"] == "tok-alt"
+    assert w.logins == 1, "旧上游不应再收到请求"
+
+
 # ---------------- HTTP 路由 ----------------
 def _start_server(tmp_path):
     cfg = make_config(tmp_path, host="127.0.0.1", port=0)
@@ -603,10 +757,16 @@ def test_http_temp_mail_feature_flag(web):
 
     for method, path in [
         ("GET", "/api/temp-mail/status"),
+        ("PUT", "/api/temp-mail/settings"),
+        ("POST", "/api/temp-mail/test"),
         ("GET", "/api/temp-mail/bootstrap"),
         ("GET", "/api/temp-mail/sync"),
-        ("POST", "/api/temp-mail/test"),
-        ("PUT", "/api/temp-mail/settings"),
+        ("POST", "/api/temp-mail/mailboxes"),
+        ("PATCH", "/api/temp-mail/mailboxes/mb1"),
+        ("DELETE", "/api/temp-mail/mailboxes/mb1"),
+        ("POST", "/api/temp-mail/mailboxes/mb1/messages/m1/read"),
+        ("GET", "/api/temp-mail/mailboxes/mb1/messages/m1"),
+        ("GET", "/api/temp-mail/mailboxes/mb1/attachments/a1"),
     ]:
         resp = s.request(method, base + path, json={})
         assert resp.status_code == 403, (path, resp.text)
@@ -641,7 +801,8 @@ function createEnv() {
     };
   }
   ['temp-mail-center', 'tm-mailbox-list', 'tm-msg-head', 'tm-msg-tools', 'tm-msg-list', 'tm-detail',
-   'tm-qr-modal', 'tm-mailbox-search', 'list-title', 'list-subtitle'].forEach((id) => elements.set(id, makeEl(id)));
+   'tm-qr-modal', 'tm-mailbox-search', 'list-title', 'list-subtitle',
+   'tm-settings-base', 'tm-settings-password'].forEach((id) => elements.set(id, makeEl(id)));
   const docListeners = {};
   const doc = {
     hidden: false, title: '',
@@ -669,7 +830,9 @@ function createEnv() {
       ],
     },
   };
-  const state = { failSync: 0, activeNullOnce: 0, emptyMailboxesOnce: 0 };
+  const state = { failSync: 0, activeNullOnce: 0, emptyMailboxesOnce: 0, attachmentGone: 0, detailFail: 0, syncDefer: null };
+  const toasts = [];
+  const detailCalls = [];
   function activeFor(mb) {
     const msgs = db.messages[mb.id] || [];
     const unread = msgs.filter((m) => !m.read_at).length;
@@ -694,6 +857,11 @@ function createEnv() {
         headers: { get: () => 'application/json' },
         async text() { return JSON.stringify(data); }, async json() { return data; },
       });
+      if (u.indexOf('/api/temp-mail/sync') === 0 && state.syncDefer) {
+        const d = state.syncDefer;
+        state.syncDefer = null;
+        await d.promise;
+      }
       if (u.indexOf('/api/temp-mail/sync') === 0 && state.failSync > 0) {
         state.failSync -= 1;
         return reply({ error: 'upstream unavailable' }, 502);
@@ -716,6 +884,13 @@ function createEnv() {
         const qs = new URLSearchParams(u.slice(u.indexOf('?') + 1));
         const wanted = qs.get('mailbox_id') || '';
         const mb = db.mailboxes.find((x) => x.id === wanted);
+        if (qs.get('before')) {
+          const page = (db.moreMessages && db.moreMessages[wanted]) || [];
+          return reply({ mailboxes: db.mailboxes, active: {
+            mailbox_id: wanted, messages: page, total: 3, unread_count: 0, code_count: 0,
+            has_more: false, next_before: null,
+          } });
+        }
         return reply({ mailboxes: db.mailboxes, active: mb ? activeFor(mb) : null });
       }
       if (u.indexOf('/api/temp-mail/status') === 0) {
@@ -738,6 +913,38 @@ function createEnv() {
         db.mailboxes = db.mailboxes.filter((x) => x.id !== id);
         return reply({ ok: true, deletedAt: 1700000400 });
       }
+      const msgGet = u.match(/^\/api\/temp-mail\/mailboxes\/([^/?]+)\/messages\/([^/?]+)(\?|$)/);
+      if (msgGet && method === 'GET') {
+        const qs = new URLSearchParams(u.indexOf('?') >= 0 ? u.slice(u.indexOf('?') + 1) : '');
+        const images = qs.get('images') === '1';
+        const theme = qs.get('theme') || 'light';
+        const mid = decodeURIComponent(msgGet[2]);
+        detailCalls.push({ mailboxId: msgGet[1], messageId: mid, images, theme });
+        if (state.detailFail > 0) {
+          state.detailFail -= 1;
+          return reply({ error: 'upstream down' }, 502);
+        }
+        return reply({
+          id: mid, subject: '您的验证码', from_addr: 'Shop <no-reply@shop.example>',
+          received_at: 1700000200, size: 1024, verification_code: '123456',
+          html: '<p>code</p>', html_images: images ? '<img src="http://img.example/a.png">' : '',
+          remote_images_blocked: !images, remote_image_count: 1, has_remote_images: true,
+          images_loaded: images, theme,
+        });
+      }
+      const att = u.match(/^\/api\/temp-mail\/mailboxes\/([^/?]+)\/attachments\/([^/?]+)$/);
+      if (att) {
+        if (state.attachmentGone > 0) {
+          state.attachmentGone -= 1;
+          return reply({ error: '附件已过期或被清理' }, 410);
+        }
+        return { ok: true, status: 200, headers: { get: () => 'application/octet-stream' }, async blob() { return { size: 13 }; } };
+      }
+      if (u === '/api/temp-mail/settings' && method === 'PUT') {
+        return reply({ configured: true, has_password: true, api_base: 'https://alt.mail.test',
+          default_api_base: 'https://api.mail.mintmac.com', api_base_from_env: false,
+          password_from_env: false, api_base_error: '' });
+      }
       return reply({ error: 'not found' }, 404);
     },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -755,15 +962,16 @@ function createEnv() {
   const iconsSrc = fs.readFileSync(path.join(root, 'xmail/static/icons.js'), 'utf8');
   vm.runInContext(iconsSrc, sandbox);
   vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/vendor/qrcode.js'), 'utf8'), sandbox);
-  for (const f of ['core.js', 'temp-mail.js']) {
-    vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/js', f), 'utf8'), sandbox);
-  }
-  return { sandbox, XM: sandbox.XM, S: sandbox.XM.S, elements, urls, db, state, docListeners };
+  vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/js/core.js'), 'utf8'), sandbox);
+  // temp-mail.js 加载时捕获 XM.toast：先换成记录器，便于断言提示文案
+  sandbox.XM.toast = (msg, type) => { toasts.push({ msg: String(msg), type: type || '' }); return 0; };
+  vm.runInContext(fs.readFileSync(path.join(root, 'xmail/static/js/temp-mail.js'), 'utf8'), sandbox);
+  return { sandbox, XM: sandbox.XM, S: sandbox.XM.S, elements, urls, db, state, docListeners, toasts, detailCalls };
 }
 
 (async () => {
   const env = createEnv();
-  const { XM, S, elements } = env;
+  const { XM, S, elements, toasts } = env;
 
   // 视图 manifest
   const def = XM.views.get('temp-mail');
@@ -1142,6 +1350,244 @@ function createEnv() {
     preventDefault() {}, stopPropagation() {},
   });
   assert.strictEqual(copied, '654321', 'Enter 应复制验证码');
+
+  // —— 本轮新增：统计行 / 到期徽标 / 移动端面板 / 二维码 Esc / 详情保持 / 加载更多 / 附件提示 / 竞态守卫 ——
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+  // 统计行：共 N 封 · 未读 N · 含验证码 N
+  XM.TempMail.render();
+  assert(msgListEl.innerHTML.includes('tm-stats'), '邮件列表顶部应有统计行');
+  assert(msgListEl.innerHTML.includes('共 1 封') && msgListEl.innerHTML.includes('未读 1') && msgListEl.innerHTML.includes('含验证码 1'));
+
+  // 到期徽标：已过期 / 剩余 N 分钟 / 剩余 N 小时
+  const nowSec = Math.floor(Date.now() / 1000);
+  tm.mailboxes = [
+    { id: 'mb1', address: 'alpha@mail.test', mode: 'persistent' },
+    { id: 'mbx1', address: 'old@mail.test', mode: 'temp', expiresAt: nowSec - 60 },
+    { id: 'mbx2', address: 'soon@mail.test', mode: 'temp', expiresAt: nowSec + 1800 },
+    { id: 'mbx3', address: 'later@mail.test', mode: 'temp', expiresAt: nowSec + 7200 },
+  ];
+  XM.TempMail.render();
+  assert(mbListEl.innerHTML.includes('已过期') && mbListEl.innerHTML.includes('tm-badge exp expired'), '过期邮箱应显示已过期徽标');
+  assert(mbListEl.innerHTML.includes('剩余 30 分钟') && mbListEl.innerHTML.includes('tm-badge exp soon'), '一小时内到期应显示剩余分钟');
+  assert(mbListEl.innerHTML.includes('剩余 2 小时'), '一天内到期应显示剩余小时');
+  tm.mailboxes = env.db.mailboxes.slice();
+
+  // 移动端：返回邮箱列表后再点当前邮箱应回到邮件面板（不再直接 return）
+  tm.mailboxId = 'mb1';
+  tm.mobilePane = 'mailboxes';
+  XM.TempMail.selectMailbox('mb1');
+  assert.strictEqual(tm.mobilePane, 'msgs', '移动端再点当前邮箱应切回邮件面板');
+  await tick();
+
+  // 移动端：删掉最后一个邮箱后回到邮箱列表（不留在空邮件面板）
+  env.db.mailboxes = [{ id: 'mbz', address: 'z@mail.test', mode: 'persistent' }];
+  tm.mailboxes = env.db.mailboxes.slice();
+  tm.mailboxId = 'mbz';
+  tm.mobilePane = 'msgs';
+  XM.TempMail.handleAction('delete-mailbox', { dataset: {} });
+  await tick();
+  assert.strictEqual(tm.mailboxId, '', '删空后应无选中邮箱');
+  assert.strictEqual(tm.mobilePane, 'mailboxes', '删空后应回到邮箱列表面板');
+  env.db.mailboxes = [
+    { id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent', messageCount: 1, unreadCount: 1 },
+    { id: 'mb2', address: 'beta@mail.test', label: '工作', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+  ];
+  tm.mailboxes = env.db.mailboxes.slice();
+  tm.mailboxId = 'mb1';
+  tm.messageId = '';
+  tm.mobilePane = '';
+  XM.TempMail.render();
+
+  // 二维码弹窗：不设 S.modalType（否则 #app 会被 inert），Esc 关闭；app.js 的 modalOpen/Escape 应识别 qrOpen
+  S.modalType = null;
+  XM.TempMail.handleAction('show-qr', {});
+  assert.strictEqual(tm.qrOpen, true);
+  assert(!S.modalType, '二维码弹窗不应设置 S.modalType');
+  const appSrc = fs.readFileSync(path.join(root, 'xmail/static/js/app.js'), 'utf8');
+  assert(appSrc.includes('S.tempMail && S.tempMail.qrOpen'), 'app.js 的 modalOpen/Escape 应识别临时邮箱二维码弹窗');
+  env.docListeners.keydown({ key: 'Escape', defaultPrevented: true });
+  assert.strictEqual(tm.qrOpen, true, '已 preventDefault 的 Esc 不应重复处理');
+  env.docListeners.keydown({ key: 'Escape' });
+  assert.strictEqual(tm.qrOpen, false, 'Esc 应关闭二维码弹窗');
+  // Esc 依次取消重命名 / 收起创建表单
+  tm.renaming = 'mb1';
+  env.docListeners.keydown({ key: 'Escape' });
+  assert.strictEqual(tm.renaming, '', 'Esc 应取消重命名');
+  tm.creating = true;
+  env.docListeners.keydown({ key: 'Escape' });
+  assert.strictEqual(tm.creating, false, 'Esc 应收起创建表单');
+
+  // 详情：show-images 成功记住 imagesFor；主题切换重拉仍带 images=1
+  tm.mailboxId = 'mb1';
+  tm.messageId = 'm1';
+  tm.detail = {
+    id: 'm1', subject: '您的验证码', from_addr: 'Shop <no-reply@shop.example>', received_at: 1700000200,
+    html: '<p>old</p>', remote_images_blocked: true, remote_image_count: 1, has_remote_images: true,
+    images_loaded: false, attachments: [],
+  };
+  tm.detailLoading = false;
+  tm.detailError = '';
+  tm.imagesFor = '';
+  env.detailCalls.length = 0;
+  XM.TempMail.handleAction('show-images', {});
+  await tick();
+  assert.strictEqual(env.detailCalls.length, 1);
+  assert.strictEqual(env.detailCalls[0].images, true, 'show-images 应带 images=1');
+  assert.strictEqual(tm.imagesFor, 'm1', '成功后应记住已选图片的邮件');
+  assert.strictEqual(tm.detail.images_loaded, true);
+
+  env.detailCalls.length = 0;
+  XM.events.emit('theme:changed');
+  await tick();
+  assert.strictEqual(env.detailCalls.length, 1);
+  assert.strictEqual(env.detailCalls[0].images, true, '主题切换重拉应保留 images=1');
+  assert.strictEqual(env.detailCalls[0].theme, 'light');
+
+  // show-images 失败：保留原正文，并 toast 提示
+  env.state.detailFail = 1;
+  toasts.length = 0;
+  XM.TempMail.handleAction('show-images', {});
+  await tick();
+  assert.strictEqual(tm.detail.images_loaded, true, '图片加载失败应保留原正文');
+  assert(toasts.some((t) => t.type === 'error'), '图片加载失败应提示错误');
+
+  // 静默刷新失败：保留已显示的正文（不把详情打成错误态）
+  env.state.detailFail = 1;
+  toasts.length = 0;
+  await XM.TempMail.refresh();
+  await tick();
+  assert(tm.detail && String(tm.detail.id) === 'm1', '静默刷新失败应保留正文');
+  assert.strictEqual(tm.detailError, '', '静默刷新失败不应写 detailError');
+
+  // 静默刷新失败且没有正文：写 detailError 并显示重试（不再停在「正在加载邮件…」）
+  tm.detail = null;
+  tm.detailError = '';
+  tm.detailLoading = false;
+  env.state.detailFail = 1;
+  await XM.TempMail.refresh();
+  await tick();
+  assert(tm.detailError !== '', '没有正文时静默失败应写入错误');
+  assert(elements.get('tm-detail').innerHTML.includes('retry-detail'), '详情应显示重试按钮');
+  // 恢复：再刷新一次拿回正文
+  await XM.TempMail.refresh();
+  await tick();
+  assert(tm.detail && String(tm.detail.id) === 'm1', '恢复后应重新拿到正文');
+  assert.strictEqual(tm.detailError, '');
+
+  // 加载更多：追加按 id 去重；重渲染保持滚动位置
+  tm.messageId = '';
+  tm.detail = null;
+  tm.messagesMailbox = 'mb1';
+  tm.messagesLoaded = true;
+  tm.messages = [{ id: 'm1', from_addr: 'a', subject: 's1', received_at: 1700000200, read_at: null, verification_code: '', attachment_count: 0 }];
+  tm.hasMore = true;
+  tm.nextBefore = 100;
+  tm.loadingMore = false;
+  XM.TempMail.render();
+  const scrollEl = elements.get('tm-msg-list');
+  scrollEl.scrollTop = 123;
+  env.db.moreMessages = { mb1: [
+    { id: 'm1', from_addr: 'a', subject: 's1', received_at: 1700000200, read_at: null, verification_code: '', attachment_count: 0 },
+    { id: 'm2', from_addr: 'b', subject: 's2', received_at: 1700000100, read_at: null, verification_code: '', attachment_count: 0 },
+  ] };
+  XM.TempMail.handleAction('load-more', {});
+  await tick();
+  assert.strictEqual(tm.messages.length, 2, '加载更多应按 id 去重');
+  assert.strictEqual(tm.messages[0].id, 'm1');
+  assert.strictEqual(tm.messages[1].id, 'm2');
+  assert.strictEqual(scrollEl.scrollTop, 123, '重渲染应保持滚动位置');
+  assert.strictEqual(tm.hasMore, false);
+  assert.strictEqual(tm.nextBefore, null);
+  delete env.db.moreMessages;
+
+  // 已加载超过 200 封：轮询返回的 200 条页不应截断已加载的旧页；新邮件应提示
+  const many = [];
+  for (let i = 0; i < 250; i += 1) {
+    many.push({ id: 'p' + i, from_addr: 'x@mail.test', subject: 's' + i, received_at: 1700000000 - i, read_at: null, verification_code: '', attachment_count: 0 });
+  }
+  const freshPage = [{ id: 'pnew', from_addr: 'y@mail.test', subject: '新邮件', received_at: 1700000900, read_at: null, verification_code: '', attachment_count: 0 }]
+    .concat(many.slice(0, 199));
+  const savedMb1Msgs = env.db.messages.mb1;
+  env.db.messages.mb1 = freshPage;
+  tm.mailboxId = 'mb1';
+  tm.messagesMailbox = 'mb1';
+  tm.messagesLoaded = true;
+  tm.messages = many.slice();
+  tm.messageId = '';
+  toasts.length = 0;
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.messages.length, 251, '已加载 250 封时轮询页应合并而不是截断');
+  assert.strictEqual(tm.messages[0].id, 'pnew');
+  assert(tm.messages.some((m) => m.id === 'p249'), '旧页尾部的邮件应保留');
+  assert(toasts.some((t) => t.msg === '收到 1 封新邮件'), '出现新邮件应 toast 提示');
+  env.db.messages.mb1 = savedMb1Msgs;
+  tm.messages = savedMb1Msgs.slice();
+  tm.total = 1;
+  tm.unreadCount = 1;
+  tm.codeCount = 1;
+  tm.hasMore = false;
+  tm.nextBefore = null;
+  tm.messagesLoaded = true;
+  tm.messagesMailbox = 'mb1';
+  XM.TempMail.render();
+
+  // 附件下载：410 时解析 JSON error 走 toast（不把错误 JSON 当附件下载）
+  env.state.attachmentGone = 1;
+  toasts.length = 0;
+  XM.TempMail.handleAction('download-attachment', { dataset: { url: '/api/temp-mail/mailboxes/mb1/attachments/a1', name: 'report.pdf' } });
+  await tick();
+  assert(toasts.some((t) => t.type === 'error' && t.msg.includes('附件已过期')), '附件 410 应 toast 提示错误');
+  // 点击附件链接应拦截默认下载
+  let attPrevented = false;
+  const attEl = {
+    dataset: { tmAction: 'download-attachment', url: '/api/temp-mail/mailboxes/mb1/attachments/a1', name: 'report.pdf' },
+    closest(sel) { return sel === '[data-tm-action]' ? attEl : null; },
+  };
+  rootListeners.click({ target: attEl, preventDefault() { attPrevented = true; }, stopPropagation() {} });
+  await tick();
+  assert.strictEqual(attPrevented, true, '附件链接点击应 preventDefault 走自研下载');
+
+  // 迟到的 sync 响应不应覆盖较新的邮箱列表（listEpoch 守卫）
+  tm.mailboxId = 'mb1';
+  tm.mailboxes = env.db.mailboxes.slice();
+  let releaseStale;
+  env.state.syncDefer = { promise: new Promise((resolve) => { releaseStale = resolve; }) };
+  const staleRefresh = XM.TempMail.refresh();
+  await tick();
+  tm.mailboxes = [{ id: 'mb9', address: 'fresh@mail.test', mode: 'persistent' }];
+  tm.listEpoch += 1;
+  releaseStale();
+  const staleOk = await staleRefresh;
+  assert.strictEqual(staleOk, false, '迟到的 sync 应被判为过期');
+  assert.strictEqual(tm.mailboxes.length, 1, '迟到的 sync 不应覆盖较新的邮箱列表');
+  assert.strictEqual(tm.mailboxes[0].id, 'mb9');
+  tm.mailboxes = env.db.mailboxes.slice();
+
+  // 保存设置后应重置临时邮箱状态（含 domains / 图片选择 / 退避等）
+  S.view = 'inbox';
+  tm.domains = ['mail.test'];
+  tm.imagesFor = 'm1';
+  tm.qrOpen = true;
+  tm.mobilePane = 'msgs';
+  tm.codeCount = 3;
+  tm.pollFailures = 2;
+  tm.pollBackoffUntil = 999;
+  tm.loadingMore = true;
+  tm.detailLoading = true;
+  elements.get('tm-settings-base').value = 'https://alt.mail.test';
+  tab.onAction('tm-settings-save', null);
+  await tick();
+  assert.strictEqual(tm.domains.length, 0, '保存设置后应清掉域名列表');
+  assert.strictEqual(tm.imagesFor, '');
+  assert.strictEqual(tm.qrOpen, false);
+  assert.strictEqual(tm.mobilePane, '');
+  assert.strictEqual(tm.codeCount, 0);
+  assert.strictEqual(tm.pollFailures, 0);
+  assert.strictEqual(tm.pollBackoffUntil, 0);
+  assert.strictEqual(tm.loadingMore, false);
+  assert.strictEqual(tm.detailLoading, false);
+  S.view = 'temp-mail';
 
   // 设置页（tab.load → tab.render）
   await tab.load();

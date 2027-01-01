@@ -40,7 +40,7 @@ def test_mail_service_mixin_structure_and_completeness():
     own_defs = [n.name for n in svc_cls.body if isinstance(n, ast.FunctionDef)]
     assert sorted(own_defs) == ["__init__", "_now"]
 
-    # 136 个业务方法全部可由各域 Mixin 提供（每个恰好归属一个 Mixin）
+    # 179 个业务方法全部可由各域 Mixin 提供（每个恰好归属一个 Mixin）
     domain_dir = ROOT / "xmail" / "domains"
     method_owners: dict[str, list[str]] = {}
     const_owners: dict[str, list[str]] = {}
