@@ -44,8 +44,6 @@
         creating: false,
         createBusy: false,
         domains: [],
-        domainsLoaded: false,
-        domainsError: '',
         renaming: '',
         mobilePane: '',
         seq: 0,
@@ -777,7 +775,6 @@
     tm.creating = next;
     if (form) form.hidden = !next;
     if (next) {
-      loadDomains();
       setTimeout(() => {
         const inp = $id('tm-create-local');
         if (inp) { try { inp.focus(); } catch (e) { /* ignore */ } }
@@ -788,8 +785,6 @@
   function applyDomains(list) {
     const tm = tmState();
     tm.domains = Array.isArray(list) ? list.filter((d) => typeof d === 'string' && d) : [];
-    tm.domainsLoaded = true;
-    tm.domainsError = '';
     const sel = $id('tm-create-domain');
     if (sel) {
       const current = sel.value || '';
@@ -797,18 +792,6 @@
       tm.domains.forEach((d) => { opts += '<option value="' + esc(d) + '">' + esc(d) + '</option>'; });
       sel.innerHTML = opts;
       if (current && tm.domains.indexOf(current) >= 0) sel.value = current;
-    }
-  }
-
-  async function loadDomains() {
-    const tm = tmState();
-    if (tm.domainsLoaded) return;
-    try {
-      const res = await XM.api('/api/temp-mail/domains');
-      applyDomains(res && res.domains);
-    } catch (e) {
-      if (e && e.status === 401) return;
-      tm.domainsError = (e && e.message) || '获取可用域名失败';
     }
   }
 
