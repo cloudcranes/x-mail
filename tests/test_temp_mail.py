@@ -669,7 +669,7 @@ function createEnv() {
       ],
     },
   };
-  const state = { failSync: 0 };
+  const state = { failSync: 0, activeNullOnce: 0, emptyMailboxesOnce: 0 };
   function activeFor(mb) {
     const msgs = db.messages[mb.id] || [];
     const unread = msgs.filter((m) => !m.read_at).length;
@@ -705,6 +705,14 @@ function createEnv() {
         return reply({ domains: ['mail.test'], mailboxes: db.mailboxes, active: mb ? activeFor(mb) : null });
       }
       if (u.indexOf('/api/temp-mail/sync') === 0) {
+        if (state.emptyMailboxesOnce > 0) {
+          state.emptyMailboxesOnce -= 1;
+          return reply({ mailboxes: [], active: null });
+        }
+        if (state.activeNullOnce > 0) {
+          state.activeNullOnce -= 1;
+          return reply({ mailboxes: db.mailboxes, active: null });
+        }
         const qs = new URLSearchParams(u.slice(u.indexOf('?') + 1));
         const wanted = qs.get('mailbox_id') || '';
         const mb = db.mailboxes.find((x) => x.id === wanted);
@@ -714,6 +722,15 @@ function createEnv() {
         return reply({ configured: true, has_password: true, api_base: 'https://api.mail.mintmac.com',
           default_api_base: 'https://api.mail.mintmac.com', api_base_from_env: false,
           password_from_env: false, api_base_error: '' });
+      }
+      if (u === '/api/temp-mail/mailboxes' && method === 'POST') {
+        let body = {};
+        try { body = JSON.parse((init && init.body) || '{}'); } catch (e) { body = {}; }
+        const id = 'mbc1';
+        const addr = String(body.local_part || 'new') + '@mail.test';
+        db.mailboxes.push({ id, address: addr, label: body.label || '', mode: body.mode || 'persistent', messageCount: 0, unreadCount: 0 });
+        db.messages[id] = [];
+        return reply({ id, mailboxId: id, address: addr, mode: body.mode || 'persistent' });
       }
       const del = u.match(/^\/api\/temp-mail\/mailboxes\/([^/?]+)$/);
       if (del && method === 'DELETE') {
@@ -1008,6 +1025,123 @@ function createEnv() {
   assert(env.urls.some((u) => u === '/api/temp-mail/mailboxes/mb1'), '应调用 DELETE 删除邮箱');
   assert.strictEqual(tm.mailboxId, 'mb2', '删除后应自动选中下一个邮箱');
   assert(!tm.pins.includes('mb1'), '删除的邮箱应同时移出置顶');
+
+  // —— 边界回归：创建表单提交 / 标题守卫 / renaming 清理 / active 缺失补拉 / 退避 / onExit / 键盘复制 ——
+
+  // 创建按钮的 click 不能 preventDefault（否则会取消表单 submit，创建永远不生效）
+  let clickPrevented = false;
+  const createBtn = {
+    dataset: { tmAction: 'create-mailbox' },
+    closest(sel) { return sel === '[data-tm-action]' ? createBtn : null; },
+  };
+  rootListeners.click({ target: createBtn, preventDefault() { clickPrevented = true; }, stopPropagation() {} });
+  assert.strictEqual(clickPrevented, false, 'create-mailbox 点击不应 preventDefault');
+  env.urls.length = 0;
+  rootListeners.submit({ target: { id: 'tm-create-form' }, preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert(env.urls.some((u) => u === '/api/temp-mail/mailboxes'), '提交创建表单应 POST /api/temp-mail/mailboxes');
+  assert(env.db.mailboxes.some((m) => m.id === 'mbc1'), '新邮箱应进入邮箱列表');
+  assert.strictEqual(tm.mailboxId, 'mbc1', '创建成功后应选中新邮箱');
+
+  // renderHeader 只在 temp-mail 视图生效（迟到的刷新不应覆盖其它视图标题）
+  S.view = 'inbox';
+  elements.get('list-title').textContent = '收件箱';
+  def.hooks.renderHeader();
+  assert.strictEqual(elements.get('list-title').textContent, '收件箱', '其它视图下不应改写列表标题');
+  S.view = 'temp-mail';
+
+  // 切换邮箱时清掉残留的 renaming（否则 pollTick 会一直跳过轮询）
+  env.db.mailboxes = [
+    { id: 'mb1', address: 'alpha@mail.test', label: '测试', mode: 'persistent', messageCount: 1, unreadCount: 1 },
+    { id: 'mb2', address: 'beta@mail.test', label: '工作', mode: 'persistent', messageCount: 2, unreadCount: 1 },
+  ];
+  tm.mailboxes = env.db.mailboxes.slice();
+  tm.renaming = 'mb2';
+  tm.mailboxId = 'mb2';
+  tm.messages = [];
+  tm.messagesLoaded = false;
+  tm.messagesMailbox = '';
+  XM.TempMail.selectMailbox('mb1', { force: true });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.strictEqual(tm.renaming, '', '切换邮箱应清掉重命名态');
+  assert.strictEqual(tm.mailboxId, 'mb1');
+
+  // 当前邮箱已不存在：refresh 应清掉 renaming 并优先选中置顶邮箱
+  tm.pins = ['mb2'];
+  tm.renaming = 'ghost';
+  tm.mailboxId = 'ghost';
+  tm.messages = [];
+  tm.messagesLoaded = true;
+  tm.messagesMailbox = 'ghost';
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.renaming, '', '邮箱消失时应清掉重命名态');
+  assert.strictEqual(tm.mailboxId, 'mb2', '应优先选中置顶邮箱');
+  tm.pins = [];
+
+  // sync 返回 active 为 null 但邮箱仍在：应补拉一次邮件列表
+  tm.mailboxId = 'mb1';
+  tm.messages = [];
+  tm.messagesLoaded = true;
+  tm.messagesMailbox = 'mb1';
+  env.urls.length = 0;
+  env.state.activeNullOnce = 1;
+  await XM.TempMail.refresh();
+  assert.strictEqual(env.urls.filter((u) => u.indexOf('/api/temp-mail/sync') === 0).length, 2,
+    'active 缺失时应补拉一次邮件');
+  assert.strictEqual(tm.mailboxId, 'mb1');
+  assert.strictEqual(tm.messages.length, 1, '补拉后应拿到当前邮箱邮件');
+  assert.strictEqual(tm.messages[0].id, 'm1');
+
+  // 空的邮箱列表是畸形响应，不应被当成"当前邮箱已删除"
+  tm.mailboxes = env.db.mailboxes.slice();
+  env.state.emptyMailboxesOnce = 1;
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.mailboxId, 'mb1', '空邮箱列表不应清空当前邮箱');
+  tm.mailboxes = env.db.mailboxes.slice();
+
+  // 仅带 mailboxId 字段的邮箱也要能匹配（findMailbox 用 idOf 兼容）
+  const savedMailboxes = tm.mailboxes;
+  tm.mailboxes = [{ mailboxId: 'mbx', address: 'x@mail.test', mode: 'persistent' }];
+  tm.mailboxId = 'mbx';
+  XM.TempMail.render();
+  assert(elements.get('tm-msg-head').innerHTML.includes('x@mail.test'), '只带 mailboxId 的邮箱应能渲染头部');
+  tm.mailboxes = savedMailboxes;
+  tm.mailboxId = 'mb1';
+  XM.TempMail.render();
+
+  // 手动刷新失败也要累计退避（成功后才清零）
+  tm.pollFailures = 0;
+  tm.pollBackoffUntil = 0;
+  env.state.failSync = 1;
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.pollFailures, 1, '刷新失败应累计失败次数');
+  env.state.failSync = 1;
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.pollFailures, 2);
+  assert(tm.pollBackoffUntil > Date.now(), '连续刷新失败应进入退避窗口');
+  await XM.TempMail.refresh();
+  assert.strictEqual(tm.pollFailures, 0);
+  assert.strictEqual(tm.pollBackoffUntil, 0);
+
+  // 离开临时邮箱视图应关闭二维码弹窗
+  tm.qrOpen = true;
+  def.hooks.onExit();
+  assert.strictEqual(tm.qrOpen, false, 'onExit 应关闭二维码弹窗');
+
+  // 键盘 Enter/Space 操作验证码 chip 等价于点击复制
+  copied = '';
+  rootListeners.keydown({
+    key: 'Enter',
+    target: {
+      closest(sel) {
+        return sel === '[data-tm-copy-code]'
+          ? { getAttribute: (n) => (n === 'data-tm-copy-code' ? '654321' : null) }
+          : null;
+      },
+    },
+    preventDefault() {}, stopPropagation() {},
+  });
+  assert.strictEqual(copied, '654321', 'Enter 应复制验证码');
 
   // 设置页（tab.load → tab.render）
   await tab.load();

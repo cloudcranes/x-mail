@@ -115,7 +115,7 @@
     if (!key) return null;
     for (let i = 0; i < tm.mailboxes.length; i++) {
       const mb = tm.mailboxes[i];
-      if (mb && String(mb.id) === key) return mb;
+      if (mb && idOf(mb) === key) return mb;
     }
     return null;
   }
@@ -409,9 +409,11 @@
     tm.nextBefore = null;
     tm.messagesError = '';
     tm.qrOpen = false;
+    tm.renaming = '';
     tm.seq++;
     tm.detailSeq++;
-    const first = tm.mailboxes.length ? idOf(tm.mailboxes[0]) : '';
+    const ordered = orderedMailboxes();
+    const first = ordered.length ? idOf(ordered[0]) : '';
     if (first) {
       selectMailbox(first, { force: true, silent: true });
       return;
@@ -421,15 +423,18 @@
     if (XM.syncUrlState) XM.syncUrlState();
   }
 
-  // 一次 sync 结果落到界面：命中当前邮箱就直接套用，不再补发第二次 sync
-  function applyPollResult(res) {
+  // 一次 sync 结果落到界面：命中当前邮箱就直接套用，不再补发第二次 sync；
+  // active 缺失/不匹配但邮箱仍在时，补拉一次邮件列表（与旧轮询行为一致）
+  async function applyPollResult(res) {
     const tm = tmState();
     if (!res || !tm.mailboxId) return false;
     if (applySyncActive(res)) return true;
     if (!findMailbox(tm.mailboxId)) {
-      handleMissingMailbox();
+      // 仅当邮箱列表非空且确实不含当前邮箱时，才视为已删除/过期（避免畸形响应误清空）
+      if (tm.mailboxes.length) handleMissingMailbox();
       return false;
     }
+    await fetchMessages(tm.mailboxId, { silent: true });
     return false;
   }
 
@@ -451,7 +456,6 @@
         renderTempMailHeader();
         return false;
       }
-      resetPollBackoff();
       const res = await syncTempMail(tm.mailboxId || '');
       if (!res) {
         notePollFailure();
@@ -459,7 +463,8 @@
         renderTempMailHeader();
         return false;
       }
-      applyPollResult(res);
+      resetPollBackoff();
+      await applyPollResult(res);
       if (tm.mailboxId && tm.messageId) fetchDetail(tm.mailboxId, tm.messageId, { silent: true });
       renderTempMail();
       renderTempMailHeader();
@@ -529,6 +534,7 @@
     if (S.view !== 'temp-mail') return false;
     const tm = tmState();
     startPolling();
+    bindTempMail();
     if (!tm.status) {
       await fetchStatus();
       renderTempMail();
@@ -555,7 +561,7 @@
       return false;
     }
     if (!tm.mailboxId || !findMailbox(tm.mailboxId)) {
-      const first = tm.mailboxes.length ? String(tm.mailboxes[0].id) : '';
+      const first = tm.mailboxes.length ? idOf(tm.mailboxes[0]) : '';
       if (tm.mailboxId !== first) {
         tm.messageId = '';
         tm.detail = null;
@@ -592,6 +598,8 @@
   }
 
   function renderTempMailHeader() {
+    // 迟到的轮询/刷新响应不应覆盖其它视图的列表标题与同步按钮
+    if (S.view !== 'temp-mail') return;
     if (XM.updateSyncBtn) XM.updateSyncBtn();
     const titleEl = $id('list-title');
     if (!titleEl) return;
@@ -641,7 +649,7 @@
       const res = await syncTempMail(tm.mailboxId || '');
       if (res) {
         resetPollBackoff();
-        applyPollResult(res);
+        await applyPollResult(res);
       } else {
         notePollFailure();
       }
@@ -805,7 +813,7 @@
     const tm = tmState();
     const mb = findMailbox(tm.mailboxId);
     if (!mb) { setHtml(el, ''); return; }
-    if (tm.renaming && tm.renaming === String(mb.id) && el.querySelector('#tm-rename-form')) return;
+    if (tm.renaming && tm.renaming === idOf(mb) && el.querySelector('#tm-rename-form')) return;
     const addr = String(mb.address || '');
     const bits = [];
     if (mb.label) bits.push(mb.label);
@@ -825,7 +833,7 @@
         '<button type="button" class="btn btn-danger-ghost btn-sm" data-tm-action="delete-mailbox">' + I('trash', 'ic-sm') + '删除</button>' +
       '</div>' +
       '<div class="tm-mh-sub">' + esc(bits.join(' · ')) + '</div>';
-    if (tm.renaming && tm.renaming === String(mb.id)) {
+    if (tm.renaming && tm.renaming === idOf(mb)) {
       html += '<form class="tm-rename" id="tm-rename-form" autocomplete="off">' +
         '<input class="input" id="tm-rename-input" type="text" maxlength="40" placeholder="备注（留空清除）" value="' + esc(mb.label || '') + '" aria-label="邮箱备注">' +
         '<button type="submit" class="btn btn-primary btn-sm">保存</button>' +
@@ -833,7 +841,7 @@
         '</form>';
     }
     const changed = setHtml(el, html);
-    if (changed && tm.renaming && tm.renaming === String(mb.id)) {
+    if (changed && tm.renaming && tm.renaming === idOf(mb)) {
       setTimeout(() => {
         const inp = $id('tm-rename-input');
         if (inp) { try { inp.focus(); inp.select(); } catch (e) { /* ignore */ } }
@@ -1073,6 +1081,7 @@
       tm.msgQuery = '';
       tm.msgFilter = 'all';
       tm.qrOpen = false;
+      tm.renaming = '';
       tm.seq++;
       tm.detailSeq++;
     }
@@ -1242,6 +1251,7 @@
     tm.nextBefore = null;
     tm.messagesError = '';
     tm.qrOpen = false;
+    tm.renaming = '';
     tm.seq++;
     tm.detailSeq++;
     await fetchMailboxes();
@@ -1353,9 +1363,7 @@
     const action = el.dataset.tmAction || '';
     if (!action) return;
     if (action === 'create-mailbox') {
-      // 由表单 submit 统一处理，避免 click + submit 双触发
-      const form = el.closest('form');
-      if (form) e.preventDefault();
+      // 交给表单 submit 统一处理；不能在这里 preventDefault，否则会取消 submit 默认行为
       return;
     }
     handleAction(action, el);
@@ -1377,8 +1385,20 @@
   }
 
   function onTempKeydown(e) {
-    if (!e || e.key !== 'Escape') return;
-    if (S.view !== 'temp-mail') return;
+    if (!e || S.view !== 'temp-mail') return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      // 键盘操作验证码 chip 等价于点击（复制，不打开邮件）
+      const t = e.target;
+      const codeEl = t && t.closest ? t.closest('[data-tm-copy-code]') : null;
+      if (codeEl) {
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        const code = (codeEl.getAttribute && codeEl.getAttribute('data-tm-copy-code')) || '';
+        if (code) XM.copyText(String(code), '验证码已复制');
+      }
+      return;
+    }
+    if (e.key !== 'Escape') return;
     const tm = tmState();
     if (tm.qrOpen) { tm.qrOpen = false; renderQrModal(); }
   }
@@ -1587,7 +1607,7 @@
         bind: () => bindTempMail(),
         readUrl: (p) => readTempUrl(p),
         writeUrl: (p) => writeTempUrl(p),
-        onExit: () => stopPolling(),
+        onExit: () => { stopPolling(); tmState().qrOpen = false; },
         onSync: () => refreshTempMail(),
         syncLabel: () => '刷新临时邮箱',
       },
