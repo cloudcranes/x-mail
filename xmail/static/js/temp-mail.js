@@ -133,7 +133,8 @@
     const tm = tmState();
     tm.mailboxesLoading = true;
     try {
-      const res = await XM.api('/api/temp-mail/mailboxes');
+      // 走聚合接口 /api/temp-mail/sync：不带 mailbox_id 时只取邮箱列表（active 为 null）
+      const res = await XM.api('/api/temp-mail/sync?limit=50');
       applyMailboxes(res && res.mailboxes);
     } catch (e) {
       if (e && e.status === 401) return;
@@ -184,11 +185,22 @@
     try {
       const params = new URLSearchParams();
       params.set('limit', '50');
+      params.set('mailbox_id', mailboxId);
       if (append && tm.nextBefore != null) params.set('before', String(tm.nextBefore));
-      const res = await XM.api('/api/temp-mail/mailboxes/' + enc(mailboxId) + '/messages?' + params.toString());
+      // 走聚合接口 /api/temp-mail/sync：一次请求同时刷新邮箱列表与当前邮箱邮件页
+      const res = await XM.api('/api/temp-mail/sync?' + params.toString());
       if (seq !== tm.seq) return;
       if (tm.mailboxId !== mailboxId) return;
-      applyMessagesPage(mailboxId, res, append);
+      if (res && Array.isArray(res.mailboxes)) applyMailboxes(res.mailboxes);
+      const active = res && res.active;
+      if (active && String(active.mailbox_id || active.mailboxId || '') === mailboxId) {
+        applyMessagesPage(mailboxId, active, append);
+      } else {
+        if (!append) { tm.messages = []; tm.messagesMailbox = mailboxId; tm.messagesLoaded = true; }
+        tm.hasMore = false;
+        tm.nextBefore = null;
+        tm.messagesError = '临时邮箱不存在或已删除';
+      }
     } catch (e) {
       if (seq !== tm.seq) return;
       if (e && e.status === 401) return;
@@ -1225,6 +1237,7 @@
     state: tmState,
     render: renderTempMail,
     load: loadTempMail,
+    selectMailbox,
     stopPolling,
   };
 })();

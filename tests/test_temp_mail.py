@@ -776,6 +776,15 @@ function createEnv() {
   assert(msgHtml.includes('123456') && msgHtml.includes('tm-unread-dot'));
   assert(rootEl.innerHTML.includes('tm-view'));
 
+  // 切换邮箱 → 走 /api/temp-mail/sync（不再调用旧的 messages 列表接口）
+  env.urls.length = 0;
+  XM.TempMail.selectMailbox('mb1', { force: true });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert(env.urls.some((u) => u.indexOf('/api/temp-mail/sync') === 0 && u.indexOf('mailbox_id=mb1') >= 0),
+    '切换邮箱应走 sync 并带 mailbox_id');
+  assert(!env.urls.some((u) => u.indexOf('/api/temp-mail/mailboxes/') === 0),
+    '切换邮箱不应再调用旧 messages 列表接口');
+
   // 打开邮件 → 详情 + iframe 骨架
   tm.messageId = 'm1';
   tm.detail = {
